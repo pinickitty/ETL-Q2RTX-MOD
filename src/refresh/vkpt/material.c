@@ -3394,6 +3394,32 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 			Q_strlcpy(mat->filename_mask, mat->image_mask->name, sizeof(mat->filename_mask));
 	}
 
+	/* AN ALPHA SHADOW (2026-12-10; map_et_alpha_shadow, 0 = off - NOT
+	   VERIFIED, see HANDOVER.md item 7). An Enemy
+	   Territory pane drawn by its stages (bsp_q3.c A PANE BY ITS STAGES) whose
+	   shader says "surfaceparm alphashadow": q3map2 cast the sun through it
+	   shadowed by its image's alpha, and that pattern is in the lightmap -
+	   etl_bergen's glass roof over the generator room (textures/sfx/
+	   safety_glass, common/s_glass.tga, alpha 58 to 247 with the frame bars
+	   near opaque) lays stripes of sun and shadow on the floor. Our shadow
+	   rays pass every see-through face. A mask from the image's alpha (kept
+	   where it is at least half) puts the face's copy in the masked group
+	   (bsp_mesh.c filter_static_masked keeps one for a TRANSPARENT face with a
+	   mask), whose hit test stops the sun on the bars and lets it through the
+	   glass. Left off: in etl_bergen our sun does not reach that floor at all
+	   (the light-only view is the same with pt_q3_sun 0), so nothing could
+	   show; and the mask's copy is solid to the primary ray too, which on a
+	   pane like etl_sp_delivery's tramglass2 (alpha 93 to 147) would make
+	   blotches of it solid. */
+	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_MASK) && !mat->image_mask && program && mat->image_base
+		&& (q3->surface_flags & Q3_SURF_ALPHASHADOW) && BSP_Q3_GlassByStages(q3)
+		&& Cvar_Get("map_et_alpha_shadow", "0", 0)->integer)
+	{
+		mat->image_mask = vkpt_alpha_mask_texture(mat->image_base, Q3ALPHA_GE128);
+		if (mat->image_mask)
+			Q_strlcpy(mat->filename_mask, mat->image_mask->name, sizeof(mat->filename_mask));
+	}
+
 	/* A DARK CUT-OUT (q3shader.c dark_cutout): one image that darkens what is
 	   behind it by its own colour - Team Arena's trees, models/mapobjects/
 	   tree2/branch2, white twigs on black under blendFunc GL_ZERO
