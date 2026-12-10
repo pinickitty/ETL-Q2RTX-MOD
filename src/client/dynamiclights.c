@@ -1022,8 +1022,20 @@ typedef struct {
     float   org[3], inv[3], step;
     const byte *lm;             // the surface's lightmap, RGB
     int     lm_w, lm_h;
+    bool    two_sided;          // the surface's shader is "cull none": its lightmap is its back's too
     size_t  samples;
 } et_bake_t;
+
+/* BOTH SIDES OF A TWO-SIDED SURFACE (cl_et_bake_two_sided, 2026-12-10). The
+   game draws a "cull none" surface's one lightmap on both its faces. railgun's
+   camouflage net (textures/snow_sd/mesh_c03_snow, a curve facing up) has the
+   sky's light in it, and from below, where limbo camera 2 sees it, the game
+   shows that bright snow-white net. Gathered only for the way it faces, the
+   underside found nothing in the picture for "down" and was lit by the trace
+   alone - by what the ground throws back up: grey, and with the HD pack 2.6's
+   white camouflage image the whole view went from 0.96 to 0.88 of the game's.
+   So such a surface goes into the opposite way's picture as well. 0 = off. */
+static cvar_t *cl_et_bake_two_sided;
 
 // one triangle of a lightmapped surface (three drawverts of the file) into the volume
 static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const byte *v2)
@@ -1052,7 +1064,7 @@ static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const
     // its share of the way being gathered
     const int axis = b->way / 2;
     const float share = nm[axis] * nm[axis];
-    if (share <= 1e-4f || (nm[axis] < 0.f) != ((b->way & 1) != 0))
+    if (share <= 1e-4f || (!b->two_sided && (nm[axis] < 0.f) != ((b->way & 1) != 0)))
         return;
 
     vec3_t e3;
@@ -1119,7 +1131,10 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     if (!cl_et_bake_fill) {
         cl_et_bake_fill = Cvar_Get("cl_et_bake_fill", "4", 0);
         cl_et_bake_fill_points = Cvar_Get("cl_et_bake_fill_points", "8", 0);
+        cl_et_bake_two_sided = Cvar_Get("cl_et_bake_two_sided", "1", 0);
     }
+    // the shaders of the file that are drawn on both faces (looked up once, not six times)
+    bool two_sided_shader[4096] = { false };
     if (cl_et_bake_fill->integer <= 0)
         return;
     const size_t most = (size_t)(max(0.25f, min(cl_et_bake_fill_points->value, 32.f)) * 1e6f);
@@ -1166,6 +1181,14 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     // lumps: 1 shaders (72 bytes), 10 vertices (44), 11 indexes (4), 13 surfaces (104), 14 lightmaps (128 x 128 x 3)
     const int num_shaders = len[1] / 72, num_verts = len[10] / 44, num_indexes = len[11] / 4, num_surfaces = len[13] / 104;
     const int internal = len[14] / (128 * 128 * 3);
+    if (cl_et_bake_two_sided->integer)
+        for (int i = 0; i < num_shaders && i < (int)q_countof(two_sided_shader); i++) {
+            char name[65];
+            memcpy(name, file + ofs[1] + (size_t)i * 72, 64);
+            name[64] = 0;
+            const q3shader_t *sh = Q3Shader_Find(name);
+            two_sided_shader[i] = sh && sh->cull == Q3CULL_NONE;
+        }
     char base[MAX_QPATH];
     Q_strlcpy(base, bsp->name, sizeof(base));
     char *dot = strrchr(base, '.');
@@ -1226,6 +1249,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         b.lm_h = lm_h[lm];
         }
 
+        b.two_sided = shader < (int)q_countof(two_sided_shader) && two_sided_shader[shader];
         const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
         if (type == 2) {
             // a curve: its control points, as a mesh
