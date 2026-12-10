@@ -3188,6 +3188,9 @@ get_material(
 	   pass over the program, for the few that have them (see
 	   q3_program_material's want_props). */
 	float specular_own = minfo.specular_factor;
+	// ... and its specular only where the reflection map showed (pt_q3_shine_specular_share, global_ubo.h)
+	if (q3_program && q3_shine_on && !q3_shine_metal && global_ubo.pt_q3_shine_specular_share > 0.0)
+		specular_own *= mix(1.0, q3_shine, clamp(global_ubo.pt_q3_shine_specular_share, 0.0, 1.0));
 	/* get_material_stage_props false (indirect_lighting.rgen, the second bounce):
 	   not there. This second pass over the program is what takes indirect
 	   lighting past 96 registers with the Quake III code in (12-03, Matt:
