@@ -13,14 +13,17 @@ These are Wolfenstein: Enemy Territory's own data packs, which ET: Legacy instal
 Install ET: Legacy (2.86.2 is what this project targets) and copy `pak0.pk3`, `pak1.pk3` and `pak2.pk3`
 from its `etmain` folder.
 
-## HD textures: `z_hdet2.6.pk3` and `z_axis.pk3`
+## HD textures: `z_et_4x_AI_UpScale.pk3`
 
-Splatterladder Wolf:ET HD Pack, Beta 2.6 (textures, weapon and uniform skins only; no game models).
+Wolfenstein: ET 4x AI Upscale: the game's own textures, model skins and sprites upscaled four times
+(981 pictures, 1.4 GB; pictures only, no shaders or models).
 
-- Download (zip): https://wolffiles.eu/files/sl-hdet26
-- The zip `sl-hdet2.6.zip` holds `z_hdet2.6.pk3` (637 MB), `z_axis.pk3` (14 MB) and `READ-ME-INFO.txt`.
+- Download: https://www.moddb.com/mods/wolfenstein-et-4xai-upscale/downloads/wolfenstein-et-4x-ai-upscale
 
-Put both `.pk3` files in `etmain/`. They replace the older `z_hdet.pk3`; don't keep both.
+Put `z_et_4x_AI_UpScale.pk3` in `etmain/`, for stock ET: Legacy too when comparing pictures with it.
+It replaces the Splatterladder HD Pack (`z_hdet.pk3`, `z_hdet2.6.pk3`, `z_axis.pk3`), which this project
+used until 2026-12-10. Don't keep them alongside it: packs load in alphabetical order, so
+`z_hdet2.6.pk3` would cover nearly all of it.
 
 ## The ET: Legacy maps
 
