@@ -1134,6 +1134,8 @@ void V_MarkLightFixture(void);
 void V_SetLightId(uint32_t id);
 // the light most recently added is carried by the player: its shadows ignore his body and gun. See dlight_t.carried.
 void V_SetLightCarried(void);
+// the light most recently added falls off in a straight line and ends at this distance. See dlight_t.reach.
+void V_SetLightReach(float reach);
 void V_AddSpotLight(const vec3_t org, const vec3_t dir, float intensity, float r, float g, float b, float width_angle, float falloff_angle);
 void V_AddLightStyle(int style, float value);
 void V_AddFlashlightAt(const vec3_t org, const vec3_t dir, float r, float g, float b, uint32_t id,
@@ -1168,6 +1170,7 @@ typedef struct {
     float   q1_brightness;
     float   q1_light;
     float   emitter_radius; // the emitter's size a replacement inherits; 0 = the default
+    float   reach;          // an Enemy Territory lamp's: linear falloff ending here (dlight_t.reach); 0 none
 
     // a Doom 3 map's light (bsp_d3.c "_d3light": bsp_t.d3lights index + 1), 0
     // none: it, and a replacement of it, are as lit as the game has it now

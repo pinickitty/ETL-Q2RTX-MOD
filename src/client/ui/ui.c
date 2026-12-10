@@ -349,7 +349,8 @@ static bool UI_MapIsQuake3(const char *map)
         return false;
     q3 = len >= (int64_t)sizeof(header) &&
          FS_Read(header, sizeof(header), f) == (int)sizeof(header) &&
-         LittleLong(header[0]) == IDBSPHEADER && LittleLong(header[1]) == Q3_BSPVERSION;
+         LittleLong(header[0]) == IDBSPHEADER &&
+         (LittleLong(header[1]) == Q3_BSPVERSION || LittleLong(header[1]) == ET_BSPVERSION);
     FS_CloseFile(f);
     return q3;
 }

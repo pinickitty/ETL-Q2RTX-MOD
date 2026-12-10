@@ -120,7 +120,8 @@ projected_sphere_area(mat3 positions, vec3 p, vec3 n, vec3 V, float phong_exp, f
 	float irradiance = 2 * (1 - sqrt(max(0, 1 - square(sphere_radius * rdist))));
 	irradiance = min(irradiance, max_irradiance); //max solid angle
 
-	return irradiance * brdf * over;
+	// (a light with a reach: light_sampling.h sphere_light_reach)
+	return irradiance * brdf * over * sphere_light_reach(positions, dist);
 }
 
 float

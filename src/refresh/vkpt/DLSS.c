@@ -28,6 +28,8 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <unistd.h>
+#else
+#include <windows.h>	// GetModuleFileNameW (GetFolderPath)
 #endif
 
 DLSS dlssObj;

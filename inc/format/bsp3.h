@@ -33,6 +33,11 @@ on disk - every field is a 32-bit int or float, so there is no padding.
 
 #define Q3_BSPVERSION       46
 
+// Wolfenstein: Enemy Territory's maps are the same file with version 47 - the
+// same lumps and the same structures. What differs is in the surfaces: a fifth
+// type, Q3_MST_FOLIAGE, and lightmaps kept outside the file.
+#define ET_BSPVERSION       47
+
 #define Q3_LUMP_ENTITIES        0
 #define Q3_LUMP_SHADERS         1
 #define Q3_LUMP_PLANES          2
@@ -125,7 +130,12 @@ enum {
     Q3_MST_PLANAR,
     Q3_MST_PATCH,
     Q3_MST_TRIANGLE_SOUP,
-    Q3_MST_FLARE
+    Q3_MST_FLARE,
+    // Enemy Territory: one small mesh drawn many times over (grass, bushes).
+    // patchHeight is the mesh's vertex count and patchWidth how many times it
+    // is drawn; the mesh's vertices come first, then one more vertex for each
+    // place, whose xyz is where the mesh goes.
+    Q3_MST_FOLIAGE
 };
 
 typedef struct {

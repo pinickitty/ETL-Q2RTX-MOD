@@ -84,6 +84,8 @@ typedef struct {
     vec3_t      mins, maxs;
     vec3_t      color;
     float       distance;       // how far in it turns opaque
+    int         sky;            // 0: a brush. An Enemy Territory map's fog over the
+                                // whole map (bsp_q3.c): 1 = not over the sky, 2 = the sky too
 } mfogvolume_t;
 
 typedef struct {
@@ -412,6 +414,23 @@ typedef struct bsp_s {
 
     bool            extended;
     bool            q3;             // transcoded from a Quake III IBSP 46 (bsp_q3.c)
+    bool            et;             // q3, and an Enemy Territory map: IBSP 47 (bsp_q3.c)
+    // Its light grid (bsp_q3.c, BSP_Q3LightLevel): the baked light at each
+    // point of a grid over the map, 8 bytes a point - ambient rgb, directed
+    // rgb, the direction. NULL when the map has none.
+    const byte      *q3_lightgrid;
+    vec3_t          q3_lightgrid_origin, q3_lightgrid_size;
+    int             q3_lightgrid_bounds[3];
+    // the least light the map's compiler left anywhere: the worldspawn's
+    // "_minlight" or "ambient", the larger, in q3map_sun's units (bsp_q3.c)
+    float           q3_minlight;
+    // ... and its colour, brightest channel 1: the floor was "_minlight" x "_color"
+    vec3_t          q3_mincolor;
+    // the light its compiler added to every surface, in the same units: the
+    // worldspawn's "ambient" x "_color" and its "_floodlight" (bsp_q3.c); the
+    // floodlight alone, its colour (brightest channel 1) and its intensity
+    vec3_t          q3_addlight, q3_flood_rgb;
+    float           q3_floodlight;
     bool            q1;             // transcoded from a Quake 1 BSP 29 / BSP2 (bsp_q1.c)
     q1bsp_t         *q1d;           // its clip hulls and textures
     bool            d3;             // a Doom 3 map's .proc, for drawing (bsp_d3.c)
@@ -459,6 +478,10 @@ void BSP_Free(bsp_t *bsp);
 // does the validation and PVS work that follows for either format.
 int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen);
 void BSP_Q3_Init(void);
+// The game's own baked light at a point of a Quake III or Enemy Territory map,
+// from its light grid: 0 .. about 380, where 64 and over is a surface shown at
+// its texture's full brightness. Below 0: the map has no grid, or none there.
+float BSP_Q3LightLevel(const bsp_t *bsp, const vec3_t p);
 
 // A Doom 3 flicker: light style `style` is D3Material_Level(material, time,
 // parms) / full - the glow's own expression, or the expression of the light

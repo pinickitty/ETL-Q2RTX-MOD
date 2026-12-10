@@ -102,7 +102,28 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog)
 
 		vec2 uv = vec2(m.x * st.x + m.y * st.y + k.x,
 		               m.z * st.x + m.w * st.y + k.y);
-		vec4 src = global_textureLod(image, uv, 0.0) * colour;
+		vec4 src = global_textureLod(image, uv, 0.0);
+		/* A CLOUD IMAGE THAT COMES DECODED (2026-12-09, Q3_SKY_LAYER_SRGB). The
+		   layers blend in the picture's own numbers (above), but an image the
+		   cache already holds as sRGB - a map surface loaded it first, or a
+		   texture pack's copy - is read here as light. oasis's only layer is
+		   one: its sky came out as light, was then decoded again with the cube
+		   (pt_env_srgb), and showed 12 times too dark and gave a twelfth of
+		   its light, while its brightness was reckoned from the picture
+		   (main.c R_SetSky_RTX). Put back into the picture's numbers first.
+		   Only where the sky is decoded (pt_env_srgb, Enemy Territory): a
+		   Quake III sky stays as it has been. */
+		/* (By the sRGB curve itself, which is what decoded it - not a 2.2 power:
+		   the two part company in the dark, where sRGB is a straight line.
+		   etl_beach's night sky is 3 2 8 of 255; read back with the power it
+		   came out 16, 26 and 5 times its light, lit the sand four times too
+		   much and too red, and showed three times too bright.) */
+		if ((blend & Q3_SKY_LAYER_SRGB) != 0u && global_ubo.pt_env_srgb > 0)
+		{
+			vec3 lin = max(src.rgb, vec3(0.0));
+			src.rgb = mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, greaterThan(lin, vec3(0.0031308)));
+		}
+		src *= colour;
 
 		vec4 sf = q3_blend_factor(blend & 0xfu, src, dst);
 		vec4 df = q3_blend_factor((blend >> 4) & 0xfu, src, dst);

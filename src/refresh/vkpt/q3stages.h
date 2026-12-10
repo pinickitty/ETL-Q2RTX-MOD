@@ -274,6 +274,22 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time);
 // horizon.
 bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation);
 
+// The sky's own light (q3map_skylight, pt_q3_skylight) and how bright the sky looks beside
+// it (pt_q3_sky_match): what pt_env_scale and pt_sky_brightness are multiplied by. False,
+// and 1 and 1, when the sky states none or pt_q3_skylight is 0. See THE SKY'S OWN LIGHT.
+bool vkpt_q3_sky_levels(float env_scale, float *light_mul, float *seen_mul);
+
+// pt_q3_exposure: the scene brightness the exposure is held between (tm_min_luminance ..
+// tm_max_luminance), false when it adapts freely. See THE SKY'S OWN LIGHT.
+bool vkpt_q3_exposure(float *lo, float *hi);
+// An Enemy Territory map's least light ("_minlight" / "ambient", bsp_q3.c), and
+// what the shader's floor is for it (pt_q3_minlight; 0 = none): global_ubo.h pt_minlight.
+void vkpt_q3_set_minlight(float units, const vec3_t color);
+float vkpt_q3_minlight(void);
+void vkpt_q3_minlight_color(vec4_t out);    // its colour, w 1 when there is one (global_ubo.h q3_minlight_color)
+float vkpt_q3_compose_curve(void);  // ... AND WHERE: ON THE COMPOSED LIGHT (q3stages.c)
+float vkpt_q3_maxlight(void);       // THE GAME'S FULL LIGHT AS A CEILING (q3stages.c)
+
 // What the fog's sun term (pt_fog_scale_sun) is multiplied by under a Quake III sun, so the
 // haze keeps the sun's brightness at pt_q3_sun_scale 0.1 while pt_q3_sun_scale dims only
 // the light on surfaces (0.1 / pt_q3_sun_scale). pt_q3_sun_sky_tint colours both.
@@ -287,6 +303,17 @@ void vkpt_q3_sky_register(void);
 // The current Quake III sky's average colour (the baked cube map's), for the sun's tint.
 // Call after vkpt_q3_sky_set; it resets the tint.
 void vkpt_q3_sky_tint(const vec3_t avg);
+// the sky cube's average brightness with each pixel decoded from sRGB (pt_env_srgb)
+void vkpt_q3_sky_decoded(float lum);
+// ... and of its brightest channel alone (q3stages.c vkpt_q3_sky_levels)
+void vkpt_q3_sky_decoded_peak(float peak);
+// a sky picture's or fog colour's number as light (pt_env_srgb; q3stages.c)
+float vkpt_q3_picture_decode(float v);
+// ... of each channel, and the tint that gives the sky's light the colour the
+// map's bake had (pt_q3_sky_tint; out is left alone, false, where not known)
+void vkpt_q3_sky_decoded_rgb(float r, float g, float b);
+bool vkpt_q3_sky_light_tint(float *out);
+void vkpt_q3_sky_even(const float *tint, float *out);    // pt_q3_sky_even: the sky's light as an even dome
 
 /* QUAKE III QUAD DAMAGE (q3stages.c): the quad's look on a Quake III map, its
    powerups/quad stage glowing over the model (TEXTURE_FLAG_Q3_QUAD).

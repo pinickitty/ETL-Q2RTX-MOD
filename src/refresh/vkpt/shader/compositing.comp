@@ -88,6 +88,30 @@ main()
 		specular *= sparse_weight;
 	}
 
+	// the least light a surface shows (pt_minlight, global_ubo.h): not the sky
+	if (global_ubo.pt_minlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		float lit = dot(low_freq * global_ubo.flt_scale_lf + high_freq * global_ubo.flt_scale_hf, vec3(0.2126, 0.7152, 0.0722));
+		low_freq += vec3(max(global_ubo.pt_minlight - lit, 0.0)) / max(global_ubo.flt_scale_lf, 1e-3);
+	}
+
+	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
+	if (global_ubo.pt_maxlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		vec3 lit3 = max(low_freq * global_ubo.flt_scale_lf + high_freq * global_ubo.flt_scale_hf, vec3(0.0));
+		float peak = max(lit3.r, max(lit3.g, lit3.b));
+		// ... and the game's curve on what is under it (pt_light_curve, global_ubo.h)
+		if (peak > global_ubo.pt_maxlight || (global_ubo.pt_light_curve > 0.0 && peak > 0.0))
+		{
+			// (one factor for the three channels: see asvgf_atrous.comp)
+			float share = min(peak / global_ubo.pt_maxlight, 1.0);
+			float k = min(global_ubo.pt_maxlight / peak, 1.0)
+				* ((global_ubo.pt_light_curve > 0.0) ? pow(share, global_ubo.pt_light_curve - 1.0) : 1.0);
+			low_freq *= k;
+			high_freq *= k;
+		}
+	}
+
 	// Load the other image channels
 	vec3 base_color = texelFetch(TEX_PT_BASE_COLOR_A, ipos, 0).rgb;
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).rg;

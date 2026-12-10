@@ -1630,6 +1630,8 @@ static const struct {
 
 // nothing for the game to do: lights and misc_models are compiled into
 // the map, portals are the renderer's, the rest are bot or UI hints
+void SP_misc_model(edict_t *ent);
+
 static const char *const q3_dropped[] = {
     "light", "misc_model", "misc_portal_surface", "misc_portal_camera",
     "info_camp", "info_null", "info_firstplace", "info_secondplace",
@@ -1947,6 +1949,14 @@ void Q3_SpawnEntity(edict_t *ent)
     // its name and place for Team Arena's HUD, which names where everyone is
     if (!Q_stricmp(cn, "target_location"))
         TA_AddLocation(ent);
+
+    // an Enemy Territory map's placed models: the server hands them over as
+    // they are, with "scale" (server init.c et_entity_string). A model and a
+    // place, as misc_model is; nothing else of ET's game is here yet.
+    if (!Q_stricmp(cn, "misc_gamemodel")) {
+        SP_misc_model(ent);
+        return;
+    }
 
     for (i = 0; i < q_countof(q3_dropped); i++) {
         if (!Q_stricmp(cn, q3_dropped[i])) {

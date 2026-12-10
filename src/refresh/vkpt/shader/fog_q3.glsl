@@ -66,6 +66,9 @@ hard top.
    sits wholly under one, is left out at load (bsp_q3.c, map_q3_fog_in_liquid).
    Nothing else about the water changes. */
 bool q3_fog_leg_in_liquid = false;
+// (set by the caller: leave out an Enemy Territory map's fog over the whole map, which the
+// picture's own pass then blends as the game does - pt_fog_q3_exact, asvgf_atrous.comp)
+bool q3_fog_skip_whole_map = false;
 
 bool q3_fog_medium_is_liquid(int medium)
 {
@@ -89,7 +92,18 @@ float q3_fog_fade_integral(float u, float f)
 // a fog brush's colour at the luminance of white: its hue, the brightness taken out
 vec3 q3_fog_tint(vec3 color)
 {
+	// pt_fog_q3_level: the colour as it is (global_ubo.h)
+	if (global_ubo.pt_fog_q3_level > 0.0)
+		return color;
 	return color / max(dot(color, vec3(0.2126, 0.7152, 0.0722)), 1e-3);
+}
+
+// how bright a fog brush's own colour is drawn
+float q3_fog_level()
+{
+	if (global_ubo.pt_fog_q3_level > 0.0)
+		return global_ubo.pt_fog_q3_level;
+	return global_ubo.prev_adapted_luminance * max(global_ubo.pt_fog_q3_ambient, 0.0);
 }
 
 float q3_fog_at(vec3 p, out vec3 color)
@@ -180,6 +194,12 @@ float q3_fog_transmittance(vec3 origin, vec3 dir, float dist, out vec3 color)
 			break;
 		if (global_ubo.fog_volumes[i].is_active != 2u)
 			continue;
+		// an Enemy Territory map's fog over the whole map (fog.c): the sky
+		// shows clear of it unless the map says otherwise (density.y 2)
+		if (global_ubo.fog_volumes[i].density.y == 1.0 && dist >= float(PRIMARY_RAY_T_MAX) - 1.0)
+			continue;
+		if (q3_fog_skip_whole_map && global_ubo.fog_volumes[i].density.y != 0.0)
+			continue;
 		vec3 t1 = (global_ubo.fog_volumes[i].mins - origin) * inv_dir;
 		vec3 t2 = (global_ubo.fog_volumes[i].maxs - origin) * inv_dir;
 		vec3 tmin = min(t1, t2), tmax = max(t1, t2);
@@ -195,8 +215,32 @@ float q3_fog_transmittance(vec3 origin, vec3 dir, float dist, out vec3 color)
 				? (t_out - t_in) * q3_fog_fade(0.5 * (u0 + u1), f)
 				: (q3_fog_fade_integral(u1, f) - q3_fog_fade_integral(u0, f)) / (u1 - u0) * (t_out - t_in);
 			float o = global_ubo.fog_volumes[i].density.w * len;
+			// an Enemy Territory map's fog over the whole map is linear in
+			// distance (fog.c): gone by 1 / density.w
+			float k = 1.0;
+			if (global_ubo.fog_volumes[i].density.y != 0.0)
+			{
+				/* ...AND THE GAME BLENDS IT IN THE PICTURE'S NUMBERS (2026-12-09), a
+				   share f = distance / far of the fog's colour over 1 - f of the
+				   scene - not in light, where the same share is far more: a fifth
+				   of railgun's fog over its dark hut was the whole picture here and
+				   a light grey veil in the game (the limbo cameras showed it). So
+				   the fog's own light comes in as f ^ pt_fog_q3_curve - next to
+				   nothing up close, all of it at the far distance - and the scene
+				   goes out as it must for the two to add up to the fog's colour
+				   where the scene is as bright as the fog (a bright fog), or as
+				   (1 - f) ^ curve where the fog is dark and only hides (radar's).
+				   1 = the plain blend in light, as it was. */
+				float f = clamp(o, 0.0, 1.0);
+				float p = max(global_ubo.pt_fog_q3_curve, 1.0);
+				float g = pow(f, p);
+				float bright = clamp(dot(global_ubo.fog_volumes[i].color, vec3(0.2126, 0.7152, 0.0722)) / 0.2, 0.0, 1.0);
+				float t = clamp(mix(pow(1.0 - f, p), 1.0 - g, bright), 1e-4, 1.0);
+				o = -log(t);
+				k = (t < 1.0) ? g / (1.0 - t) : 0.0;
+			}
 			optical += o;
-			c += global_ubo.fog_volumes[i].color * o;
+			c += global_ubo.fog_volumes[i].color * o * k;
 		}
 	}
 	color = (optical > 0.0) ? c / optical : vec3(1.0);

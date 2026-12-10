@@ -1083,7 +1083,7 @@ main()
 		if (q3_t < 1.0)
 		{
 			vec3 q3_glow = (1.0 - q3_t) * q3_fog_tint(q3_color)
-			             * (global_ubo.prev_adapted_luminance * max(global_ubo.pt_fog_q3_ambient, 0.0));
+			             * q3_fog_level();
 			transparent = alpha_blend_premultiplied(transparent, vec4(q3_glow * throughput, 1.0 - q3_t));
 		}
 	}

@@ -473,6 +473,14 @@ bool q3_program_material(
 		c00 =s0 * q3_blend_factor(src_f, s0, c00) + c00 * q3_blend_factor(dst_f, s0, c00);
 		c10 = s1 * q3_blend_factor(src_f, s1, c10) + c10 * q3_blend_factor(dst_f, s1, c10);
 		c11 = s1 * q3_blend_factor(src_f, s1, c11) + c11 * q3_blend_factor(dst_f, s1, c11);
+		// a stage that doubles what is under it, as the game showed it (pt_q3_blend_2x, global_ubo.h)
+		if (global_ubo.pt_q3_blend_2x > 0.0 && src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_SRC_COLOR)
+		{
+			float twice = pow(2.0, global_ubo.pt_q3_blend_2x - 1.0);
+			c00.rgb *= twice;
+			c10.rgb *= twice;
+			c11.rgb *= twice;
+		}
 		if (props)
 			q3_stage_props(props_base + i * uint(Q3P_PROP_VEC4S), o, info, flags, src_f, dst_f, s1, c10_before, c10,
 				env ? env_st : tex_coord, position, env, mip_level, base_size, tex_coord_x, tex_coord_y);
@@ -484,6 +492,8 @@ bool q3_program_material(
 			else if ((flags & Q3P_STAGE_GLOW) != 0u)
 				sg.rgb = vec3(0);
 			cg = sg * q3_blend_factor(src_f, sg, cg) + cg * q3_blend_factor(dst_f, sg, cg);
+			if (global_ubo.pt_q3_blend_2x > 0.0 && src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_SRC_COLOR)
+				cg.rgb *= pow(2.0, global_ubo.pt_q3_blend_2x - 1.0);
 		}
 	}
 

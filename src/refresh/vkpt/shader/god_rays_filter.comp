@@ -420,7 +420,7 @@ void main()
 			// Quake III's fog is its colour whatever the light: what the fog takes
 			// away comes back as that colour, at pt_fog_q3_ambient times the
 			// exposure's level, its brightness taken out (see global_ubo.h)
-			float q3_level = global_ubo.prev_adapted_luminance * max(global_ubo.pt_fog_q3_ambient, 0.0);
+			float q3_level = q3_fog_level();
 			vec3 q3_color;
 
 			if (raw_view_depth >= 0.0)
@@ -428,8 +428,11 @@ void main()
 				// straight from the eye: the direction and distance are the camera ray's
 				// (none of it when the eye is in a liquid - no fog brush in the water)
 				q3_fog_leg_in_liquid = q3_fog_medium_is_liquid(global_ubo.medium);
+				// (the map's own fog is blended where the picture is composed: pt_fog_q3_exact)
+				q3_fog_skip_whole_map = global_ubo.pt_fog_q3_exact > 0.0 && global_ubo.pt_fog_q3_level > 0.0;
 				transmittance = q3_fog_transmittance(global_ubo.cam_pos.xyz, q3_dir, q3_leg.w, q3_color);
 				q3_fog_leg_in_liquid = false;
+				q3_fog_skip_whole_map = false;
 				q3_glow = (1.0 - transmittance) * q3_fog_tint(q3_color) * q3_level;
 			}
 			else

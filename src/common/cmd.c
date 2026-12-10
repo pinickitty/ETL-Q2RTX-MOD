@@ -1942,7 +1942,8 @@ Only the FIRST mapcvar for a given cvar in a given map latches, which is what
 makes that last case work.
 ===============
 */
-#define MAX_MAP_CVARS 32
+// (128 since 2026-12-09: maps/et.cfg alone sets 33, and the last of them was set but never put back)
+#define MAX_MAP_CVARS 128
 
 typedef struct {
     char name[64];

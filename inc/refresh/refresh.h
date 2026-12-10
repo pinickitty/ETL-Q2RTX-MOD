@@ -317,6 +317,16 @@ typedef struct dlight_s {
     // as every other: nothing inside is lit. Last, so that initialisers by
     // position leave it 0.
     float   inside;
+
+    // A SPHERE LIGHT WITH A REACH (2026-12-09; V_SetLightReach). 0, as every
+    // other: the light falls off with the square of the distance and never
+    // ends. Above 0, in map units: it falls off in a straight line and gives
+    // nothing from there on - an Enemy Territory "light", which is linear
+    // unless its "nonlinear" box is ticked (client dynamiclights.c
+    // CL_ETGridLamps; shader light_sampling.h sphere_light_reach). Its
+    // brightness is then the inverse-square light's that it equals at two
+    // thirds of its reach, where the two are nearest.
+    float   reach;
 } dlight_t;
 
 typedef struct particle_s {
@@ -804,6 +814,14 @@ qhandle_t R_RegisterImage(const char *name, imagetype_t type,
 qhandle_t R_RegisterRawImage(const char *name, int width, int height, byte* pic, imagetype_t type,
                           imageflags_t flags);
 void R_UnregisterImage(qhandle_t handle);
+// An Enemy Territory map's baked light grid as fill light (vkpt/q3stages.c THE
+// BAKE AS FILL LIGHT): three pictures from R_RegisterRawImage - ambient light,
+// directed light, the way the directed light comes from - each the grid's
+// layers side by side, layers_x in a row; NULL = none.
+void R_SetLightGridFill(const qhandle_t *images, const float *origin, const float *spacing, const int *bounds, int layers_x);
+// ... and its lightmaps, gathered by place and by the way a surface faces (client dynamiclights.c
+// CL_ETBakeFill): six pictures - +x -x +y -y +z -z - laid out the same way; alpha 0 = no surface there.
+void R_SetLightBakeFill(const qhandle_t *images, const float *origin, const float *spacing, const int *bounds, int layers_x);
 
 extern void    (*R_SetSky)(const char *name, float rotate, int autorotate, const vec3_t axis);
 extern void    (*R_EndRegistration)(void);

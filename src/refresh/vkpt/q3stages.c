@@ -509,7 +509,10 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
 {
     if (!q3 || q3->sky || q3->portal || q3->no_draw || q3->chrome)
         return false;
-    if (q3->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME))
+    // (the engine's own water - but not an Enemy Territory map's see-through
+    // liquid: bsp_q3.c A LIQUID BY ITS STAGES)
+    const bool liquid_by_stages = BSP_Q3_LiquidByStages(q3);
+    if ((q3->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) && !liquid_by_stages)
         return false;
     if (q3->num_stages < 1)
         return false;
@@ -525,7 +528,8 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
         images++;
     }
 
-    return q3->animated || images >= 2;
+    // (and an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES)
+    return q3->animated || images >= 2 || ((liquid_by_stages || BSP_Q3_GlassByStages(q3)) && images >= 1);
 }
 
 static image_t *load_stage_image(const char *path, imagetype_t type, imageflags_t flags)
@@ -2484,6 +2488,13 @@ static struct {
     float       sun_elevation;
     bool        has_hue;
     vec3_t      sky_hue;            // the sky's average colour, brightest channel 1 (vkpt_q3_sky_tint)
+    float       sky_light;          // q3map_skylight's amount (THE SKY'S OWN LIGHT, below)
+    float       sun_others;         // the suns that are not the brightest, on level ground (q3shader.h sun_ground)
+    float       env_lum;            // the cube map's average brightness, linear, 0 = not known
+    float       env_raw;            // the same as the renderer reads it undecoded: the sRGB numbers
+    float       env_decoded;        // and with each pixel decoded (pt_env_srgb 1), 0 = not known
+    float       env_decoded_peak;   // the same of its brightest channel alone, 0 = not known
+    float       env_decoded_rgb[3]; // and of each channel
     // the cloud shadows' none and thickest: the warmth of the sky's colour as
     // drawn, its 10th and 95th percentiles (sky_cloud_warmth)
     float       warm_lo;
@@ -2499,8 +2510,412 @@ static cvar_t *cvar_pt_q3_cloud_shadow_soft;
 static cvar_t *cvar_pt_q3_sky_clouds;
 static cvar_t *cvar_pt_q3_sun;
 static cvar_t *cvar_pt_q3_sun_scale;
+static cvar_t *cvar_pt_env_srgb;        // the sky cube decoded from sRGB (global_ubo.h)
+static cvar_t *cvar_pt_q3_minlight;     // an ET map's least light, x this (THE MAP'S LEAST LIGHT)
+static cvar_t *cvar_pt_q3_light_curve;  // the game's light as light (THE GAME'S LIGHT AS LIGHT)
+static cvar_t *cvar_pt_q3_maxlight;     // the game's full light as a ceiling (vkpt_q3_maxlight)
+static cvar_t *cvar_pt_q3_outdoor;      // the light grid's measure of the open ground's light (dynamiclights.c)
+static cvar_t *cvar_pt_q3_outdoor_match; // 1: the sun and sky scaled to it (q3_outdoor_gain); 2: each to its own measure
+static cvar_t *cvar_pt_q3_outdoor_sun;  // ... in the sun
+static cvar_t *cvar_pt_q3_outdoor_sky;  // ... and out of it: the sky's light alone
+static cvar_t *cvar_pt_q3_skylight;
+
+/* THE GAME'S LIGHT AS LIGHT (2026-12-09, pt_q3_light_curve; Nick: "foliage
+   shadows are too heavy", then "Yes, retune").
+
+   Enemy Territory multiplies a texture by its baked light as the PICTURE'S
+   NUMBERS, four times over and clipped: light 64 or more shows the texture as
+   it is, light 32 at half its numbers - which is not half its light but
+   0.5 ^ 1.7 = 0.31 of it (1.7 is the screen's 2.2 over the game's gamma of 1.3,
+   the same power the sky picture and the fog colour are decoded by). So a
+   share f of full light (64) is f ^ curve as light, and no more than full.
+
+   That clip is why the game's shadows are light. fueldump's sky alone gives
+   0.9 of full and its sun, 200, three times full: together they are clipped
+   to 1, so the sun adds a tenth on top of the shade. Taken as light, the sun
+   was nine times what the game shows and its shadows black beside it. Here:
+   the sky gives min(1, 0.68 x q3map_skylight / 64) ^ curve of full light on
+   open level ground (vkpt_q3_sky_levels), and the sun what brings open level
+   ground up to min(1, sky + sun x sin(elevation) / 64) ^ curve
+   (vkpt_q3_sun) - never less than Q3_SUN_LEAST of full, so an overcast map
+   keeps a direction to its light. The sun's colour is as the compiler has it,
+   brightest channel 1. 0 = light as light, as it was (Quake III maps). */
+#define Q3_FULL_LIGHT_UNITS 64.f
+#define Q3_SUN_LEAST        0.08f
+
+static float q3_light_curve(void)
+{
+    return cvar_pt_q3_light_curve ? max(0.f, cvar_pt_q3_light_curve->value) : 0.f;
+}
+
+/* ... AND WHERE: ON THE COMPOSED LIGHT (pt_q3_light_compose 1; global_ubo.h
+   pt_light_curve). Taking each source through the curve by itself - the sun
+   topped up to full, a lamp at some strength - cannot be right for lamps: a
+   lamp's light falls off as the square of the distance, the game's picture of
+   it as that to the power 2.2, and light from two sources adds in a lightmap
+   before the curve, not after. Outdoor lamps lit far too much (etl_beach,
+   goldrush) at a strength that left rooms dark. So instead every source keeps
+   the compiler's own units - the sun its q3map_sun, the sky its light on level
+   ground, a lamp what a light entity of its value gives - they add as they
+   added in the lightmap, and the sum is clipped at full and raised to the
+   power where the picture is composed (asvgf_atrous.comp, compositing.comp):
+   the game's arithmetic, done where the game does it. */
+static cvar_t *cvar_pt_q3_light_compose;
+
+static bool q3_light_compose(void)
+{
+    return q3_light_curve() > 0.f && cvar_pt_q3_light_compose && cvar_pt_q3_light_compose->integer > 0;
+}
+
+static void q3_sky_cvars(void);
+
+/* THE BAKE AS FILL LIGHT (2026-12-09, pt_q3_grid_fill; Nick: "Yes, retune").
+
+   An Enemy Territory room is lit mostly by lights that are not there any more:
+   the compiler takes the map's "light" entities out, and what is left to find -
+   coronas, and the peaks of the light grid (dynamiclights.c) - is the fixtures,
+   not the fill lights a mapper puts round them, nor the light that bounced.
+   No lamp strength lit etl_supply's or etl_adlernest's rooms as the game shows
+   them without burning the yards outside.
+
+   The bake still says what light every place had: the light grid, a point
+   every 64 units or so with its ambient light, its directed light and the way
+   that comes from. The client makes pictures of the three (dynamiclights.c
+   CL_ETGridFill; none of the sun's or the sky's directed light, which are
+   traced) and a surface is lit from them as the game lights a player there -
+   ambient + directed x how far the surface faces it - which is the least
+   light it shows, in the compiler's units and under the game's curve
+   (asvgf_atrous.comp): traced light shows where there is more of it, and the
+   bake fills in where there is less. */
+static struct {
+    int     image, images[3];
+    float   origin[3], spacing[3];
+    int     bounds[3], layers_x;
+} q3_fill;
+static cvar_t *cvar_pt_q3_grid_fill;
+
+void R_SetLightGridFill(const qhandle_t *images, const float *origin, const float *spacing, const int *bounds, int layers_x)
+{
+    memset(&q3_fill, 0, sizeof(q3_fill));
+    if (!images || images[0] <= 0 || images[1] <= 0 || images[2] <= 0 || !origin || !spacing || !bounds || layers_x <= 0)
+        return;
+    q3_fill.image = images[0];
+    for (int i = 0; i < 3; i++)
+        q3_fill.images[i] = images[i];
+    VectorCopy(origin, q3_fill.origin);
+    VectorCopy(spacing, q3_fill.spacing);
+    VectorCopy(bounds, q3_fill.bounds);
+    q3_fill.layers_x = layers_x;
+}
+
+static void q3_grid_fill_upload(QVKUniformBuffer_t *ubo)
+{
+    if (!cvar_pt_q3_grid_fill)
+        cvar_pt_q3_grid_fill = Cvar_Get("pt_q3_grid_fill", "0", 0);
+
+    Vector4Clear(ubo->q3_fill_origin);
+    Vector4Clear(ubo->q3_fill_cell);
+    Vector4Clear(ubo->q3_fill_bounds);
+    Vector4Clear(ubo->q3_fill_images);
+    Vector4Clear(ubo->q3_fill_more);
+
+    const float strength = cvar_pt_q3_grid_fill->value;
+    // (the image is freed with the map it was made for)
+    if (strength <= 0.f || q3_fill.image <= 0 || q3_fill.image >= MAX_RIMAGES
+        || !r_images[q3_fill.image].registration_sequence || strncmp(r_images[q3_fill.image].name, "**etfill", 8))
+        return;
+
+    for (int i = 0; i < 3; i++) {
+        ubo->q3_fill_origin[i] = q3_fill.origin[i];
+        ubo->q3_fill_cell[i] = 1.f / max(q3_fill.spacing[i], 1.f);
+        ubo->q3_fill_bounds[i] = (float)q3_fill.bounds[i];
+    }
+    ubo->q3_fill_origin[3] = strength;
+    // the share of it a surface facing it squarely gets (pt_q3_grid_fill_hard)
+    ubo->q3_fill_cell[3] = max(0.f, min(Cvar_Get("pt_q3_grid_fill_hard", "0", 0)->value, 8.f));
+    for (int i = 0; i < 3; i++)
+        ubo->q3_fill_images[i] = (float)q3_fill.images[i];
+    // how far the fill reaches round a surface turned from it (pt_q3_grid_fill_wrap)
+    ubo->q3_fill_images[3] = max(0.f, min(Cvar_Get("pt_q3_grid_fill_wrap", "0", 0)->value, 64.f));
+    ubo->q3_fill_bounds[3] = (float)q3_fill.layers_x;
+    // how far into the room it is read, in grid cells (pt_q3_grid_fill_reach)
+    ubo->q3_fill_more[0] = max(0.f, min(Cvar_Get("pt_q3_grid_fill_reach", "0", 0)->value, 2.f));
+}
+
+/* THE LIGHTMAPS AS FILL LIGHT (2026-12-09, later; pt_q3_bake_fill; client
+   dynamiclights.c CL_ETBakeFill, shader asvgf_atrous.comp). Where the map's
+   lightmaps say what a surface had - by place, and by the way the surface
+   faces - that, times pt_q3_bake_fill, is the least light it shows: the
+   larger of it and the light grid's fill, or with pt_q3_bake_fill_only 1 in
+   its place (the grid's guess is then not used where the lightmap is known).
+   Needs the grid fill on (pt_q3_grid_fill): it is part of the same step. */
+static struct {
+    int     images[6];
+    float   origin[3], spacing[3];
+    int     bounds[3], layers_x;
+} q3_bake;
+
+void R_SetLightBakeFill(const qhandle_t *images, const float *origin, const float *spacing, const int *bounds, int layers_x)
+{
+    memset(&q3_bake, 0, sizeof(q3_bake));
+    if (!images || !origin || !spacing || !bounds || layers_x <= 0)
+        return;
+    for (int i = 0; i < 6; i++) {
+        if (images[i] <= 0)
+            return;
+        q3_bake.images[i] = images[i];
+    }
+    VectorCopy(origin, q3_bake.origin);
+    VectorCopy(spacing, q3_bake.spacing);
+    VectorCopy(bounds, q3_bake.bounds);
+    q3_bake.layers_x = layers_x;
+}
+
+static void q3_bake_fill_upload(QVKUniformBuffer_t *ubo)
+{
+    Vector4Clear(ubo->q3_bake_origin);
+    Vector4Clear(ubo->q3_bake_cell);
+    Vector4Clear(ubo->q3_bake_bounds);
+    Vector4Clear(ubo->q3_bake_images_a);
+    Vector4Clear(ubo->q3_bake_images_b);
+    memset(ubo->q3_flash, 0, sizeof(ubo->q3_flash));
+
+    const float strength = Cvar_Get("pt_q3_bake_fill", "0", 0)->value;
+    if (strength <= 0.f || q3_bake.layers_x <= 0)
+        return;
+    // (the pictures are freed with the map they were made for)
+    for (int i = 0; i < 6; i++) {
+        const int at = q3_bake.images[i];
+        if (at <= 0 || at >= MAX_RIMAGES || !r_images[at].registration_sequence || strncmp(r_images[at].name, "**etbake", 8))
+            return;
+    }
+    for (int i = 0; i < 3; i++) {
+        ubo->q3_bake_origin[i] = q3_bake.origin[i];
+        ubo->q3_bake_cell[i] = 1.f / max(q3_bake.spacing[i], 1.f);
+        ubo->q3_bake_bounds[i] = (float)q3_bake.bounds[i];
+    }
+    ubo->q3_bake_origin[3] = min(strength, 4.f);
+    // (2: the least light shown alone, to look at; 3 and 4: full light and half of it in its place)
+    ubo->q3_bake_cell[3] = max(0.f, min(floorf(Cvar_Get("pt_q3_bake_fill_only", "0", 0)->value + 0.5f), 9.f));
+    ubo->q3_bake_bounds[3] = (float)q3_bake.layers_x;
+    for (int i = 0; i < 4; i++)
+        ubo->q3_bake_images_a[i] = (float)q3_bake.images[i];
+    ubo->q3_bake_images_b[0] = (float)q3_bake.images[4];
+    ubo->q3_bake_images_b[1] = (float)q3_bake.images[5];
+    // the most a surface shows, in times its lightmap's light and a share of full light over (shader: AND THE MOST)
+    ubo->q3_bake_images_b[2] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_most", "0", 0)->value, 64.f));
+    ubo->q3_bake_images_b[3] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_over", "0.03", 0)->value, 4.f));
+
+    /* ... AND THE LIGHTS THAT CEILING MUST LET THROUGH (2026-12-09): the
+       lightmap is all the light the MAP had, and a gun's flash, a rocket or
+       an explosion is light it never had - held to the lightmap they would
+       light nothing. The eight strongest at the eye of the lights that are
+       not the map's own (dlight_t.fixture: the lamps guessed from the grid
+       and the light editor's are fixtures), as the path tracer has them
+       (main.c add_dlights: colour x intensity / 25, a ball of its radius);
+       the shader adds what each could give a surface, unshadowed, to the
+       most that surface may show. */
+    if (ubo->q3_bake_images_b[2] > 0.f && vkpt_refdef.fd) {
+        const refdef_t *fd = vkpt_refdef.fd;
+        int   pick[8], npick = 0;
+        float score[8];
+
+        for (int i = 0; i < fd->num_dlights; i++) {
+            const dlight_t *dl = fd->dlights + i;
+            vec3_t d;
+
+            if (dl->fixture || dl->intensity <= 0.f)
+                continue;
+            VectorSubtract(dl->origin, fd->vieworg, d);
+            const float s = dl->intensity * max(dl->color[0], max(dl->color[1], dl->color[2])) / (DotProduct(d, d) + 64.f * 64.f);
+            int at = npick;
+            while (at > 0 && score[at - 1] < s)
+                at--;
+            if (at >= 8)
+                continue;
+            for (int k = min(npick, 7); k > at; k--) {
+                pick[k] = pick[k - 1];
+                score[k] = score[k - 1];
+            }
+            pick[at] = i;
+            score[at] = s;
+            if (npick < 8)
+                npick++;
+        }
+        for (int k = 0; k < npick; k++) {
+            const dlight_t *dl = fd->dlights + pick[k];
+
+            VectorCopy(dl->origin, ubo->q3_flash[k * 2]);
+            ubo->q3_flash[k * 2][3] = max(dl->radius, 1.f);
+            VectorScale(dl->color, dl->intensity / 25.f, ubo->q3_flash[k * 2 + 1]);
+        }
+        /* (to check it without firing a gun: pt_q3_bake_fill_flash "x y z intensity"
+           stands for a white light there in the last place of the eight - only the
+           leave, no light, so near it the picture is the one with no ceiling) */
+        {
+            float t[4];
+            if (sscanf(Cvar_Get("pt_q3_bake_fill_flash", "", 0)->string, "%f %f %f %f", &t[0], &t[1], &t[2], &t[3]) == 4 && t[3] > 0.f) {
+                VectorCopy(t, ubo->q3_flash[14]);
+                ubo->q3_flash[14][3] = 10.f;
+                VectorSet(ubo->q3_flash[15], t[3] / 25.f, t[3] / 25.f, t[3] / 25.f);
+                // (the shader stops at the first empty place)
+                for (int k = npick; k < 7; k++) {
+                    VectorSet(ubo->q3_flash[k * 2], 0.f, 0.f, -99999.f);
+                    ubo->q3_flash[k * 2][3] = 1.f;
+                    VectorSet(ubo->q3_flash[k * 2 + 1], 1e-9f, 1e-9f, 1e-9f);
+                }
+            }
+        }
+    }
+}
+
+/* A PICTURE'S NUMBER AS LIGHT (2026-12-09; pt_env_srgb, global_ubo.h): the sky
+   picture and the map's fog colour. A power above 0, or at 1 THE NUMBER THE
+   GAME PUTS ON SCREEN FOR IT, exactly: the game shows a sky picture's number
+   v as v ^ (1 / its screen gamma), tm_gamma. This renderer puts the gamma on
+   in light and the screen then encodes with sRGB, which is a straight line in
+   the dark and no power at all - so a 2.2 power here showed etl_beach's night
+   sky (3 2 8 of 255) at 3 2 9 where the game shows 10 8 17, and sRGB alone at
+   15 12 26. This is the light that comes out as the game's number: sRGB's own
+   decode of v ^ (1 / gamma), to the power gamma. The shader's is the same
+   (path_tracer_rgen.h env_map_sky). */
+float vkpt_q3_picture_decode(float v)
+{
+    const float p = Cvar_VariableValue("pt_env_srgb");
+
+    v = max(v, 0.f);
+    if (fabsf(p - 1.f) < 0.001f) {
+        float g = Cvar_VariableValue("tm_gamma");
+        // (with the gamma on the picture's numbers - tm_gamma_encoded, global_ubo.h - it is sRGB's own decode)
+        if (g <= 0.f || Cvar_VariableValue("tm_gamma_encoded") > 0.f)
+            g = 1.f;
+        const float e = powf(v, 1.f / g);
+        const float lin = (e <= 0.04045f) ? e / 12.92f : powf((e + 0.055f) / 1.055f, 2.4f);
+        return powf(lin, g);
+    }
+    return powf(v, p > 0.f ? p : 2.2f);
+}
+
+float vkpt_q3_compose_curve(void)
+{
+    q3_sky_cvars();
+    return q3_light_compose() ? q3_light_curve() : 0.f;
+}
+
+// the sky's light on open level ground, in the compiler's units, as its shader
+// says (and the suns that are not the brightest: they cast no shadow here)
+static float q3_sky_units(void)
+{
+    return 0.68f * q3_sky.sky_light * max(0.f, cvar_pt_q3_skylight->value) + q3_sky.sun_others;
+}
+
+/* What the map's own bake says of that (dynamiclights.c THE BAKE'S OWN MEASURE
+   OF THE SUN AND SKY): the open ground's directed light in its light grid,
+   over the sun and the sky's light added as vectors (the sky's straight down).
+   Both are scaled by it. A grid at its limit (255) only says "no less". */
+static float q3_outdoor_gain(void)
+{
+    const float measured = cvar_pt_q3_outdoor ? cvar_pt_q3_outdoor->value : 0.f;
+    if (measured <= 0.f || q3_light_curve() <= 0.f || !cvar_pt_q3_outdoor_match || cvar_pt_q3_outdoor_match->value <= 0.f)
+        return 1.f;
+
+    const float sun = q3_sky.has_sun ? max(q3_sky.sun_light[0], max(q3_sky.sun_light[1], q3_sky.sun_light[2])) : 0.f;
+    const float sin_e = max(sinf(q3_sky.sun_elevation * (float)M_PI / 180.f), 0.f);
+    const float sky = q3_sky_units();
+    const float said = sqrtf(sun * sun + sky * sky + 2.f * sun * sky * sin_e);
+    if (said < 1.f)
+        return 1.f;
+
+    float gain = measured / said;
+    if (measured >= 250.f)
+        gain = max(gain, 1.f);
+    return max(0.67f, min(8.f, gain));
+}
+
+/* EACH TO ITS OWN MEASURE (pt_q3_outdoor_match 2; dynamiclights.c "... AND OF
+   EACH ALONE"). The sky's light on open level ground is what the bake shows
+   out of the sun, and the sun is what, added to it as a vector, makes what the
+   bake shows in the sun. false: not measured (no light grid, too few points,
+   or pt_q3_outdoor_match under 2) - the one gain above stands. */
+static bool q3_outdoor_as_said;     // the last answer was the shader's own shares (below)
+static bool q3_outdoor_each(float *sky_units, float *sun_units)
+{
+    q3_outdoor_as_said = false;
+    if (q3_light_curve() <= 0.f || !cvar_pt_q3_outdoor_match || cvar_pt_q3_outdoor_match->value < 2.f)
+        return false;
+
+    const float sky = cvar_pt_q3_outdoor_sky->value, lit = cvar_pt_q3_outdoor_sun->value;
+    if (sky <= 0.f || lit <= 0.f || !q3_sky.has_sun)
+        return false;
+
+    const float said = max(q3_sky.sun_light[0], max(q3_sky.sun_light[1], q3_sky.sun_light[2]));
+    const float e = q3_sky.sun_elevation * (float)M_PI / 180.f;
+    const float under = lit * lit - sky * sky * cosf(e) * cosf(e);
+    float sun = (under > 0.f) ? sqrtf(under) - sky * sinf(e) : 0.f;
+    // a grid at its limit only says "no less"
+    if (lit >= 250.f)
+        sun = max(sun, said);
+
+    /* WHERE THE BAKE AGREES WITH THE SHADER, THE SHADER'S OWN SHARES
+       (2026-12-09). The measure out of the sun is rough - few points, and a
+       yard lamp's light in some of them: goldrush's is 54 where its shader says
+       44, and the sun worked out against it 33 where the shader says 44. But
+       the shader's two, added as vectors, are 81, and 81 is what the bake has
+       in the sun: the map was lit as its shader says, so the shader's split is
+       the true one, and the moonlit walls and ground were a quarter short of
+       their sun. Within a tenth, the shader's shares, scaled to the measure.
+       The remade maps, lit with more than their shaders say, do not agree and
+       keep the measure. */
+    {
+        const float sky_said = q3_sky_units();
+        const float both = sqrtf(said * said + sky_said * sky_said + 2.f * said * sky_said * max(sinf(e), 0.f));
+        static cvar_t *as_said;
+        if (!as_said)
+            as_said = Cvar_Get("pt_q3_outdoor_as_said", "1", 0);
+        if (as_said->value > 0.f && said > 0.f && sky_said > 0.f && both > 1.f && lit < 250.f
+            && fabsf(lit - both) <= 0.1f * both) {
+            *sky_units = max(sky_said * lit / both, 1.f);
+            *sun_units = said * lit / both;
+            q3_outdoor_as_said = true;
+            return true;
+        }
+    }
+
+    // (a floodlit map's grid has the floodlight in it, as light from straight
+    // above: part of what the sun is worked out against, but not sky light -
+    // dynamiclights.c CL_ETGridFill, bsp_q3.c)
+    static cvar_t *flood;
+    if (!flood)
+        flood = Cvar_Get("pt_q3_outdoor_flood", "0", 0);
+    *sky_units = max(sky - max(flood->value, 0.f), 1.f);
+    *sun_units = max(sun, 0.f);
+    return true;
+}
+
+// the sky's share of full light on open level ground, as the game shows it
+static float q3_sky_share(void)
+{
+    float sky, sun;
+    if (q3_outdoor_each(&sky, &sun))
+        return min(1.f, sky / Q3_FULL_LIGHT_UNITS);
+    return min(1.f, q3_sky_units() * q3_outdoor_gain() / Q3_FULL_LIGHT_UNITS);
+}
+
+// the brightest sun's light face on, in the compiler's units
+static float q3_sun_units(void)
+{
+    float sky, sun;
+    if (q3_outdoor_each(&sky, &sun))
+        return sun;
+    return max(q3_sky.sun_light[0], max(q3_sky.sun_light[1], q3_sky.sun_light[2])) * q3_outdoor_gain();
+}
 static cvar_t *cvar_pt_q3_sun_sky_tint;
 static cvar_t *cvar_pt_q3_sun_color;
+// (cvar_pt_q3_skylight - THE SKY'S OWN LIGHT, below - is declared above, for q3_sky_share)
+static cvar_t *cvar_pt_q3_sky_match;
+static cvar_t *cvar_pt_q3_exposure;
+static cvar_t *cvar_pt_q3_exposure_up;
+static cvar_t *cvar_pt_q3_exposure_down;
 
 static void q3_sky_cvars(void)
 {
@@ -2520,6 +2935,36 @@ static void q3_sky_cvars(void)
        0.1's sun (vkpt_q3_sun_fog_ratio): he liked the fog as it was. q3dm1 sets
        its own in baseq3/maps/q3dm1.cfg (Matt's 0.0005). Live. */
     cvar_pt_q3_sun_scale = Cvar_Get("pt_q3_sun_scale", "0.05", 0);
+    cvar_pt_env_srgb = Cvar_Get("pt_env_srgb", "0", 0);
+    cvar_pt_q3_light_curve = Cvar_Get("pt_q3_light_curve", "0", 0);
+    cvar_pt_q3_maxlight = Cvar_Get("pt_q3_maxlight", "0", 0);
+    cvar_pt_q3_light_compose = Cvar_Get("pt_q3_light_compose", "0", 0);
+    cvar_pt_q3_outdoor = Cvar_Get("pt_q3_outdoor", "0", 0);
+    cvar_pt_q3_outdoor_match = Cvar_Get("pt_q3_outdoor_match", "1", 0);
+    cvar_pt_q3_outdoor_sun = Cvar_Get("pt_q3_outdoor_sun", "0", 0);
+    cvar_pt_q3_outdoor_sky = Cvar_Get("pt_q3_outdoor_sky", "0", 0);
+    cvar_pt_q3_minlight = Cvar_Get("pt_q3_minlight", "0", 0);
+    // (here, not where they are first read - a frame is drawn after the map's
+    // cfg has run, and "mapcvar" sets nothing it does not know: the first map
+    // of a session had neither)
+    Cvar_Get("pt_q3_grid_fill", "0", 0);
+    Cvar_Get("pt_q3_sky_tint", "0", 0);
+    /* 0 = the fill is the grid's directed light x how far the surface faces
+       it, as one lamp would light it. Above 0 it reaches round: (facing + w) /
+       (1 + w), so at 1 a surface side-on to it has half and one turned away
+       none; a large value is the same light whichever way the surface faces.
+       A room's lamps are several and its walls light each other: the bake
+       shows walls and floor much alike (radar's hut: wall 61, floor 55 in the
+       stock game; with 0 here, 17 and 70) - but its ceilings stay dark
+       (etl_frostbite, etl_supply), which the same light everywhere loses. */
+    Cvar_Get("pt_q3_grid_fill_wrap", "0", 0);
+    Cvar_Get("pt_q3_grid_fill_hard", "0", 0);
+    Cvar_Get("pt_q3_grid_fill_reach", "0", 0);
+    Cvar_Get("pt_q3_bake_fill", "0", 0);
+    Cvar_Get("pt_q3_bake_fill_only", "0", 0);
+    Cvar_Get("pt_q3_bake_fill_most", "0", 0);
+    Cvar_Get("pt_q3_bake_fill_over", "0.03", 0);
+    Cvar_Get("pt_q3_sky_even", "0", 0);
     /* How far the sun's light takes on the sky's colour: 0 = q3map_sun's own, 1 = the
        sky's hue (tim_hell's 1 .10 .02, deep red). The brightest channel keeps its
        strength, the rest come down. Default 0: q3dm1's own 1 .77 .77 is the 255 200
@@ -2534,6 +2979,12 @@ static void q3_sky_cvars(void)
        ..." in baseq3/maps/<map>.cfg. Live. (Matt, 2026-11-16: "set the RGB of the
        sun color on certain levels".) */
     cvar_pt_q3_sun_color = Cvar_Get("pt_q3_sun_color", "", 0);
+    // the sky's own light and how bright it looks beside it (THE SKY'S OWN LIGHT)
+    cvar_pt_q3_skylight = Cvar_Get("pt_q3_skylight", "0", 0);
+    cvar_pt_q3_sky_match = Cvar_Get("pt_q3_sky_match", "0", 0);
+    cvar_pt_q3_exposure = Cvar_Get("pt_q3_exposure", "0", 0);
+    cvar_pt_q3_exposure_up = Cvar_Get("pt_q3_exposure_up", "1", 0);
+    cvar_pt_q3_exposure_down = Cvar_Get("pt_q3_exposure_down", "0.5", 0);
 
     /* CLOUD SHADOWS (q3_sky.glsl q3_cloud_shadow). Matt, 2026-11-26, on Team
        Arena's mpterra1: the terrain fakes clouds going over with a scrolling
@@ -2712,12 +3163,16 @@ bool vkpt_q3_sky_set(const q3shader_t *sky)
         return false;
 
     q3_sky.cloud_height = sky->sky_cloud_height > 0 ? sky->sky_cloud_height : 512.f;
+    q3_sky.sky_light = sky->sky_light;
+    q3_sky.sun_others = 0.f;
 
     if (sky->has_sun) {
         q3_sky.has_sun = true;
         VectorScale(sky->sun_color, sky->sun_intensity, q3_sky.sun_light);
         q3_sky.sun_degrees = sky->sun_degrees;
         q3_sky.sun_elevation = sky->sun_elevation;
+        q3_sky.sun_others = max(0.f, sky->sun_ground - max(sky->sun_color[0], max(sky->sun_color[1], sky->sun_color[2]))
+            * sky->sun_intensity * max(0.f, sinf(sky->sun_elevation * (float)M_PI / 180.f)));
     }
 
     if (!cvar_pt_q3_sky_clouds->integer)
@@ -2887,6 +3342,8 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
     ubo->q3_sky_cloud_height = q3_sky.cloud_height;
 
     q3_cloud_shadow_upload(ubo);
+    q3_grid_fill_upload(ubo);
+    q3_bake_fill_upload(ubo);
 }
 
 bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation)
@@ -2897,6 +3354,29 @@ bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation)
         return false;
 
     VectorScale(q3_sky.sun_light, max(0.f, cvar_pt_q3_sun_scale->value), color);
+
+    // the game's light as light (THE GAME'S LIGHT AS LIGHT above)
+    const float curve = q3_light_curve();
+    // (the compiler clips a lightmap by its brightest channel, so that is the sun's amount)
+    const float peak = max(q3_sky.sun_light[0], max(q3_sky.sun_light[1], q3_sky.sun_light[2]));
+    const float intensity = q3_sun_units();
+    if (curve > 0.f && peak > 0.f) {
+        const float sin_e = max(sinf(q3_sky.sun_elevation * (float)M_PI / 180.f), 0.1f);
+        const float sky = q3_sky_share();
+        const float open = min(1.f, sky + intensity * sin_e / Q3_FULL_LIGHT_UNITS);
+        const float level = max(powf(open, curve) - powf(sky, curve), Q3_SUN_LEAST);
+        // face on, as light - or, with the curve on the composed light, as the compiler has it
+        const float units = q3_light_compose() ? intensity : level / sin_e * Q3_FULL_LIGHT_UNITS;
+
+        if (peak > 0.f)
+            VectorScale(q3_sky.sun_light, units / peak * max(0.f, cvar_pt_q3_sun_scale->value), color);
+        // (with the curve on the composed light, which keeps a light's colour
+        // as it is: the sun's colour is in the compiler's numbers, so as light
+        // it is those through the curve)
+        if (peak > 0.f && q3_light_compose())
+            for (int i = 0; i < 3; i++)
+                color[i] = powf(max(q3_sky.sun_light[i], 0.f) / peak, curve) * units * max(0.f, cvar_pt_q3_sun_scale->value);
+    }
 
     // pt_q3_sun_color: another colour at the same strength (sun_light is the
     // unit-length colour x the intensity, so its length is the intensity)
@@ -2937,6 +3417,319 @@ void vkpt_q3_sky_tint(const vec3_t avg)
     q3_sky.has_hue = peak > 1e-3f;
     if (q3_sky.has_hue)
         VectorScale(avg, 1.f / peak, q3_sky.sky_hue);
+
+    // the picture's average is of sRGB values: about this bright as light
+    q3_sky.env_lum = powf(max(0.f, 0.299f * avg[0] + 0.587f * avg[1] + 0.114f * avg[2]), 2.2f);
+    q3_sky.env_raw = max(0.f, 0.299f * avg[0] + 0.587f * avg[1] + 0.114f * avg[2]);
+}
+
+void vkpt_q3_sky_decoded(float lum)
+{
+    q3_sky.env_decoded = max(0.f, lum);
+    q3_sky.env_decoded_peak = 0.f;
+}
+
+void vkpt_q3_sky_decoded_peak(float peak)
+{
+    q3_sky.env_decoded_peak = max(0.f, peak);
+    VectorClear(q3_sky.env_decoded_rgb);
+}
+
+void vkpt_q3_sky_decoded_rgb(float r, float g, float b)
+{
+    VectorSet(q3_sky.env_decoded_rgb, max(0.f, r), max(0.f, g), max(0.f, b));
+}
+
+/* THE SKY'S LIGHT IN THE BAKE'S COLOUR (2026-12-09, pt_q3_sky_tint). The
+   compiler lit a map with its sky shader's colour - the average of its editor
+   picture, or whatever the mapper set when the map was compiled - which need
+   not be the colour of the sky that is drawn: etl_adlernest's yards are a warm
+   grey in the game under a deep blue night sky, and lit by that sky's picture
+   they came out blue and a third darker. The bake still has the colour: the
+   directed light of the grid's open points the sun does not reach
+   (dynamiclights.c, pt_q3_outdoor_sky_rgb, in the compiler's numbers). The
+   sky's light - not the sky as drawn - is tinted to it, its brightest channel
+   left as bright as it was. */
+bool vkpt_q3_sky_light_tint(float *out)
+{
+    static cvar_t *cvar_rgb, *cvar_tint;
+    float want[3], have[3];
+
+    q3_sky_cvars();
+    if (!cvar_rgb) {
+        cvar_rgb = Cvar_Get("pt_q3_outdoor_sky_rgb", "", 0);
+        cvar_tint = Cvar_Get("pt_q3_sky_tint", "0", 0);
+    }
+    const float t = min(cvar_tint->value, 1.f);
+    const float curve = q3_light_curve();
+    if (t <= 0.f || curve <= 0.f || !q3_light_compose() || cvar_pt_q3_outdoor_match->integer < 2
+        || sscanf(cvar_rgb->string, "%f %f %f", &want[0], &want[1], &want[2]) != 3)
+        return false;
+
+    const float want_peak = max(want[0], max(want[1], want[2]));
+    const float have_peak = max(q3_sky.env_decoded_rgb[0], max(q3_sky.env_decoded_rgb[1], q3_sky.env_decoded_rgb[2]));
+    if (want_peak <= 0.f || have_peak <= 0.f)
+        return false;
+    for (int i = 0; i < 3; i++) {
+        // (the bake's colour is in the compiler's numbers: as light, those through the curve)
+        want[i] = powf(max(want[i], 0.f) / want_peak, curve);
+        have[i] = max(q3_sky.env_decoded_rgb[i] / have_peak, 0.02f);
+        out[i] = 1.f + (min(want[i] / have[i], 8.f) - 1.f) * t;
+    }
+    // said once a map, and when it changes
+    static float said[3];
+    if (fabsf(said[0] - out[0]) + fabsf(said[1] - out[1]) + fabsf(said[2] - out[2]) > 0.01f) {
+        VectorCopy(out, said);
+        Com_Printf("Sky light: tinted %.2f %.2f %.2f, to the colour the bake had (%s)\n", out[0], out[1], out[2], cvar_rgb->string);
+    }
+    return true;
+}
+
+#define Q3_ENV_SHOWN  0.5f     // what env_map_sky makes of a map's sky picture (path_tracer_rgen.h)
+
+/* ... AND FROM EVERY DIRECTION ALIKE (2026-12-09, pt_q3_sky_even; shader
+   path_tracer_rgen.h env_map). out: rgb what the sky gives as light in every
+   direction - the picture's average, each channel, as the sky lookup reads it,
+   in the tint's colour, so open level ground has just what it had - and a,
+   how far toward it (0 = the picture as it is). Only with the picture decoded
+   and measured (pt_env_srgb), and the game's light taken as light. */
+void vkpt_q3_sky_even(const float *tint, float *out)
+{
+    static cvar_t *even;
+
+    out[0] = out[1] = out[2] = out[3] = 0.f;
+    q3_sky_cvars();
+    if (!even)
+        even = Cvar_Get("pt_q3_sky_even", "0", 0);
+    const float w = min(even->value, 1.f);
+    const float peak = max(q3_sky.env_decoded_rgb[0], max(q3_sky.env_decoded_rgb[1], q3_sky.env_decoded_rgb[2]));
+    if (w <= 0.f || q3_light_curve() <= 0.f || cvar_pt_env_srgb->value <= 0.f || peak <= 0.f || q3_sky.env_decoded_peak <= 0.f)
+        return;
+    for (int i = 0; i < 3; i++)
+        out[i] = Q3_ENV_SHOWN * q3_sky.env_decoded_rgb[i] * tint[i];
+    out[3] = w;
+}
+
+/*
+===============================================================================
+
+THE SKY'S OWN LIGHT (q3map_skylight), 2026-12-09
+
+Nick, on the Enemy Territory maps: "foliage shadows are too heavy". Beside the
+stock renderer every shadow was: a tree's on etl_warbell was a black blot where
+the game shows a soft grey one, and fueldump's shaded snow was near black.
+
+The game's light is baked, and its compiler lit the map with two things: the
+sun (q3map_sun) and the whole sky (q3map_skylight - a dome of small suns whose
+strengths add up to the amount, in the sun's units). The sky's share is large:
+fueldump has a sun of 200 at 28 degrees - 94 on level ground - and a sky of 85,
+about 54 on level ground. So a shadow there keeps over a third of the light.
+
+Here the sun was the map's (pt_q3_sun_scale) but the sky's light was whatever
+its picture gave at pt_sky_light_scale: for fueldump about a twentieth of the
+sun. With pt_q3_skylight above 0 the sky's light is set from the amount
+instead: the cube map, whatever its colours, lights level ground
+
+    0.64 x 0.9 x amount x pt_q3_sun_scale x pt_q3_skylight
+
+(0.64: the dome's suns are spread evenly in elevation, and the mean sine of
+that is 2 / pi; 0.9: the compiler takes the sky's colour with its brightest
+channel at 1, and a sky's is near white). The picture gives pi x its average
+brightness x pt_env_scale, so pt_env_scale is multiplied by the ratio, held to
+1/4 .. 64. The fog's sky term is left as it was (physical_sky.c).
+
+FULL LIGHT. The game shows its baked light four times over and clips it
+(r_mapOverBrightBits 2 with no overbright in the frame buffer), so a surface
+is at its texture's own brightness from a light of 64 up - 64 of the sun's
+units, 64 x pt_q3_sun_scale here - and darker in proportion below. Most
+daylight maps are near or over it in the sun (fueldump 148, etl_ice 54) and
+well under it in shadow; a night map is far under it everywhere (etl_base 6).
+The two settings below are stated against it.
+
+pt_q3_sky_match: with the sky's light turned up, how bright it LOOKS has to be
+said too. The game draws a sky at its texture's own values, as bright as a wall
+in full light. 1 = that: the picture's 1.0 is drawn as bright as a white
+surface in a light of 64. 0 = it looks as it did before its light changed.
+
+pt_q3_exposure: the game does not adapt to the light - a night map is dark
+and stays dark - where this renderer exposes every scene to the same middle
+grey, which showed radar, etl_beach and etl_base as day. Above 0, the scene
+brightness the picture is exposed for is held near
+
+    pt_q3_exposure x 18% grey in full light (0.18 x 64 x pt_q3_sun_scale / pi)
+
+It may still adapt pt_q3_exposure_up stops toward a dark scene and
+pt_q3_exposure_down toward a bright one (tm_min_luminance .. tm_max_luminance
+are narrowed to that). Up is what keeps interiors visible: the game lights
+those with the mapper's lamps, which are compiled away, and held exactly
+(0 and 0, tried first) etl_sp_delivery's hall came out a third as bright as
+the game's. 0 = adapts freely, as before.
+
+(Tried and dropped, 2026-12-09: bringing the exposure down by the game's own
+baked light at the eye, from the map's light grid - BSP_Q3LightLevel. It does
+not tell night from day: etl_base reads 87 of 64 at its camera, fueldump 124.)
+
+All are 0 by default - a Quake III map is as it was - and maps/et.cfg turns
+them on for Enemy Territory's maps. Live.
+
+===============================================================================
+*/
+
+// the light, in q3map_sun's units, from which the game shows a surface at its
+// texture's own brightness (FULL LIGHT, above)
+#define Q3_FULL_LIGHT 64.f
+
+// What pt_env_scale (the sky's light) and pt_sky_brightness (how it looks) are
+// multiplied by under this sky; false, and 1 and 1, when it states no sky
+// light or pt_q3_skylight is 0.
+bool vkpt_q3_sky_levels(float env_scale, float *light_mul, float *seen_mul)
+{
+    *light_mul = *seen_mul = 1.f;
+
+    q3_sky_cvars();
+
+    const float amount = q3_sky.sky_light * max(0.f, cvar_pt_q3_skylight->value);
+    const float sun_scale = max(0.f, cvar_pt_q3_sun_scale->value);
+    // (a sky whose light is all suns - radar's eleven - has no q3map_skylight:
+    // with the game's light taken as light, its lesser suns are its sky light)
+    const bool lit = amount > 0.f || (q3_light_curve() > 0.f && cvar_pt_q3_skylight->value > 0.f && q3_sky_share() > 0.f);
+    if (!lit || sun_scale <= 0.f || q3_sky.env_lum < 1e-5f || env_scale <= 0.f)
+        return false;
+
+    // on level ground: the compiler's dome of suns shares the amount out, and
+    // the mean sine of their heights is 0.67 to 0.70 (3 to 5 iterations)
+    const float curve = q3_light_curve();
+    const float want = (curve > 0.f)
+        ? powf(q3_sky_share(), q3_light_compose() ? 1.f : curve) * Q3_FULL_LIGHT_UNITS * sun_scale   // THE GAME'S LIGHT AS LIGHT
+        : 0.68f * amount * sun_scale;
+    /* WHAT THE SKY PICTURE GIVES AS IT IS READ (2026-12-09). This was the
+       average's 2.2 power - "about this bright as light" - but the renderer
+       reads the cube undecoded, its sRGB numbers as light (global_ubo.h
+       pt_env_srgb): the sky really gave average^-1.2 times more than this
+       reckoned, 2.8 times on fueldump's day and 18 times on etl_base's night,
+       and the night maps were lit like dusk. So: the numbers as they stand
+       with pt_env_srgb 0, each pixel decoded with it on. */
+    const bool decoded = cvar_pt_env_srgb->value > 0.f && q3_sky.env_decoded > 0.f;
+    // (x Q3_ENV_SHOWN: the sky lookup halves a map's sky picture - path_tracer_rgen.h
+    // DESATURATE_ENVIRONMENT_MAP - which this did not reckon with: every sky gave
+    // half the light asked of it and was drawn at half its brightness)
+    /* BY ITS BRIGHTEST CHANNEL (2026-12-09), with the game's light taken as
+       light: the compiler gives a sky's light as so many units of its colour,
+       the colour brought to 1 in its brightest channel - so the units are that
+       channel's. This went by the picture's brightness to the eye, which for a
+       grey day sky is the same thing; etl_beach's night sky is deep blue, a
+       third as bright to the eye as its blue channel, and gave three times the
+       light asked: its sand was lit more by the sky than by the moon. */
+    const bool by_peak = decoded && q3_light_curve() > 0.f && q3_sky.env_decoded_peak > 0.f;
+    const float have = M_PI * Q3_ENV_SHOWN * env_scale
+        * (by_peak ? q3_sky.env_decoded_peak : decoded ? q3_sky.env_decoded : q3_sky.env_raw);
+    if (have <= 0.f)
+        return false;
+    // (up to 4096 times: with the picture decoded a night sky is next to
+    // black - etl_beach's gives 0.0001 of the 0.72 its map asks of it - and at
+    // 64 times, the limit this had, such a map got a hundredth of its sky light)
+    *light_mul = max(0.25f, min(4096.f, want / have));
+
+    // as it looked, unless it is to match the light
+    *seen_mul = 1.f / *light_mul;
+    const float match = max(0.f, cvar_pt_q3_sky_match->value);
+    // a white surface in full light, against the picture's 1.0 as it is lit now
+    if (match > 0.f)
+        *seen_mul = match * Q3_FULL_LIGHT * sun_scale / M_PI / (Q3_ENV_SHOWN * env_scale * *light_mul);
+
+    // said once a map, and when it changes
+    static float said_light, said_seen;
+    if (fabsf(said_light - *light_mul) > 0.002f * *light_mul || fabsf(said_seen - *seen_mul) > 0.002f * *seen_mul) {
+        said_light = *light_mul;
+        said_seen = *seen_mul;
+        Com_Printf("Sky light: q3map_skylight %.0f, the sky picture's own light %.4f of %.4f wanted: its light x %.2f, as seen x %.3f\n",
+                   q3_sky.sky_light, have, want, *light_mul, *seen_mul);
+        if (Cvar_VariableValue("cl_et_grid_debug") > 0.f)
+            Com_Printf("  sky debug: the picture decoded %.6f %.6f %.6f, to the eye %.6f, undecoded %.4f, env scale %.3f\n",
+                       q3_sky.env_decoded_rgb[0], q3_sky.env_decoded_rgb[1], q3_sky.env_decoded_rgb[2], q3_sky.env_decoded, q3_sky.env_raw, env_scale);
+        if (curve > 0.f) {
+            const float peak = max(q3_sky.sun_light[0], max(q3_sky.sun_light[1], q3_sky.sun_light[2]));
+            const float sin_e = max(sinf(q3_sky.sun_elevation * (float)M_PI / 180.f), 0.f);
+            float each_sky, each_sun;
+            const bool each = q3_outdoor_each(&each_sky, &each_sun);
+            Com_Printf("  as the game shows it, of full light on open level ground: the sky %.2f, the sun %.0f units at %.0f deg "
+                       "= %.2f more, %.2f together (its shader: sky %.0f units, sun %.0f; %s)\n",
+                       q3_sky_share(), q3_sun_units(), q3_sky.sun_elevation,
+                       q3_sun_units() * sin_e / Q3_FULL_LIGHT_UNITS, min(1.f, q3_sky_share() + q3_sun_units() * sin_e / Q3_FULL_LIGHT_UNITS),
+                       q3_sky_units(), peak, !each ? va("x %.2f, the bake's measure", q3_outdoor_gain())
+                       : q3_outdoor_as_said ? "the bake agrees: the shader's own shares" : "each from the bake's measure");
+        }
+    }
+    return true;
+}
+
+/* THE GAME'S FULL LIGHT AS A CEILING (2026-12-09, pt_q3_maxlight; global_ubo.h
+   pt_maxlight). A lightmap holds no more than full light: under a lamp, or in
+   sun and sky together, the game shows the texture as it is and no brighter.
+   Traced light has no such limit - a floor under a lamp gets many times full
+   light and shows far brighter than its texture - so lamps could not be made
+   strong enough to light a room as the game does without burning what is near
+   them. This is that clip: the diffuse light of a surface seen directly is
+   held to pt_q3_maxlight x full light (64 units, in the sun's scale, as the
+   light a surface sends on). 0 = no ceiling. */
+float vkpt_q3_maxlight(void)
+{
+    q3_sky_cvars();
+    return max(0.f, cvar_pt_q3_maxlight->value) * Q3_FULL_LIGHT * max(0.f, cvar_pt_q3_sun_scale->value) / M_PI;
+}
+
+// pt_q3_exposure: the scene brightness the exposure is held between, false
+// when it adapts freely (0, or no Quake III sky with a sun or a sky light)
+/* THE MAP'S LEAST LIGHT (bsp_q3.c THE MAP'S LEAST LIGHT). What a surface's
+   diffuse light is brought up to where it has less (shader/compositing.comp,
+   global_ubo.h pt_minlight): the map's "_minlight" in the sun's units, as the
+   light a surface sends on (irradiance over pi), times pt_q3_minlight - 1 as
+   the compiler had it, 0 none. */
+static float q3_minlight_units;
+static vec3_t q3_minlight_rgb = { 1.f, 1.f, 1.f };
+
+void vkpt_q3_minlight_color(vec4_t out)
+{
+    VectorCopy(q3_minlight_rgb, out);
+    out[3] = q3_minlight_units > 0.f ? 1.f : 0.f;
+}
+
+void vkpt_q3_set_minlight(float units, const vec3_t color)
+{
+    q3_minlight_units = max(0.f, units);
+    VectorCopy(color, q3_minlight_rgb);
+    if (q3_minlight_units > 0.f)
+        Com_Printf("Enemy Territory map: least light %.0f of 255 (the worldspawn's _minlight)\n", q3_minlight_units);
+}
+
+float vkpt_q3_minlight(void)
+{
+    q3_sky_cvars();
+    if (!cvar_pt_q3_minlight)
+        cvar_pt_q3_minlight = Cvar_Get("pt_q3_minlight", "0", 0);
+    /* The game multiplies the texture by the light as the picture's numbers,
+       not as light: a floor of 18 shows the texture at 18 x 4 / 255 = 0.28 of
+       its numbers, which is 0.28 ^ 2.2 = 0.06 of its light. So the floor is
+       that share of full light (64 units), not 18 / 64 of it - which would
+       show the texture at over half. */
+    // (with the curve on the composed light, the floor goes under the light before it)
+    const float share = powf(min(q3_minlight_units / 64.f, 1.f), q3_light_compose() ? 1.f : q3_light_curve() > 0.f ? q3_light_curve() : 2.2f);
+    return share * 64.f * max(0.f, cvar_pt_q3_minlight->value) * max(0.f, cvar_pt_q3_sun_scale->value) / M_PI;
+}
+
+bool vkpt_q3_exposure(float *lo, float *hi)
+{
+    q3_sky_cvars();
+
+    const float level = max(0.f, cvar_pt_q3_exposure->value);
+    const float sun_scale = max(0.f, cvar_pt_q3_sun_scale->value);
+    if (level <= 0.f || sun_scale <= 0.f || (!q3_sky.has_sun && q3_sky.sky_light <= 0.f))
+        return false;
+
+    const float mid = level * 0.18f * Q3_FULL_LIGHT * sun_scale / M_PI;
+    *lo = mid * exp2f(-max(0.f, min(8.f, cvar_pt_q3_exposure_up->value)));
+    *hi = mid * exp2f(max(0.f, min(8.f, cvar_pt_q3_exposure_down->value)));
+    return true;
 }
 
 /*

@@ -78,7 +78,13 @@ one written.
 #define LS_SKY_TYPE_STROGGOS    "3"     // SKY_TYPE_STROGGOS
 #define LS_SUN_PRESET_EVENING   "7"     // SUN_PRESET_EVENING
 
+static cvar_t   *levelshot_camera;  // "x y z pitch yaw": the camera, in place of the map's own
+static cvar_t   *levelshot_view;    // above 0: an Enemy Territory map's Nth limbo camera instead
 static cvar_t   *levelshot_delay;   // seconds the picture settles before it is taken
+static cvar_t   *levelshot_burst;   // frames written before the shot, to see what moves (0 = none)
+static cvar_t   *levelshot_burst_full;  // 1 = those frames pixel for pixel (shimmer a pixel wide is averaged away in a small one)
+static cvar_t   *levelshot_burst_ms;    // milliseconds between them
+static int      ls_burst_done, ls_burst_time;
 static cvar_t   *levelshot_dark;    // mean brightness (0..255) under which another camera is tried
 
 // the deathmatch and CTF arenas the bot match page lists (baseq2/q2rtx.menu);
@@ -212,7 +218,7 @@ static bool LS_ParseEntity(const char **data, ls_ent_t *e)
 }
 
 // Quake III aims its intermission camera at a target
-static void LS_AimAtTarget(ls_ent_t *spot)
+static bool LS_AimAtTarget(ls_ent_t *spot)
 {
     const char  *data = cl.bsp->entitystring;
     ls_ent_t    target;
@@ -223,8 +229,51 @@ static void LS_AimAtTarget(ls_ent_t *spot)
             continue;
         VectorSubtract(target.origin, spot->origin, dir);
         vectoangles2(dir, spot->angles);
-        return;
+        return true;
     }
+    return false;
+}
+
+/* AN ENEMY TERRITORY MAP'S LIMBO CAMERAS (2026-12-09; Nick: "there are also
+   probably many fixed cameras in the maps eg limbo_cams you could try instead
+   of the same view over again"). Every objective of an ET map has a camera the
+   team menu shows it from - info_limbo_camera, 7 to 27 a map, looking at its
+   "target" - so they are views the map's author chose, of the places that
+   matter. levelshot_view N takes the picture from the Nth of them (the first
+   again after the last) in place of the intermission camera. One whose target
+   has no place of its own (a tank: a brush model) is passed over.
+   tools/et_cameras.py picks the same one for the stock game's picture. */
+static bool LS_LimboCamera(int view)
+{
+    const char  *data;
+    ls_ent_t    e;
+    int         count = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        int at = 0;
+
+        if (pass == 1 && !count)
+            return false;
+        data = cl.bsp->entitystring;
+        while (LS_ParseEntity(&data, &e)) {
+            if (!e.has_origin || strcmp(e.classname, "info_limbo_camera"))
+                continue;
+            if (e.target[0] && !LS_AimAtTarget(&e))
+                continue;
+            if (pass == 0) {
+                count++;
+            } else if (at++ == (view - 1) % count) {
+                e.angles[ROLL] = 0;
+                VectorCopy(e.origin, ls.cam_origin[0]);
+                VectorCopy(e.angles, ls.cam_angles[0]);
+                ls.num_cams = 1;
+                Com_Printf("Levelshot: limbo camera %d of %d, at %.0f %.0f %.0f\n", at, count,
+                           e.origin[0], e.origin[1], e.origin[2]);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Where the shot can be taken from, best first: the map's intermission
@@ -244,7 +293,20 @@ static void LS_FindCameras(void)
     ls.cam = 0;
     Q_strlcpy(ls.camera_map, cl.mapname, sizeof(ls.camera_map));
 
+    // levelshot_camera "x y z pitch yaw" (or with commas): the picture from there instead, to
+    // look at one thing (a model, a lamp) on one map
+    if (levelshot_camera && sscanf(levelshot_camera->string, "%f%*[, ]%f%*[, ]%f%*[, ]%f%*[, ]%f", &ls.cam_origin[0][0],
+                                   &ls.cam_origin[0][1], &ls.cam_origin[0][2], &ls.cam_angles[0][PITCH],
+                                   &ls.cam_angles[0][YAW]) == 5) {
+        ls.cam_angles[0][ROLL] = 0;
+        ls.num_cams = 1;
+        return;
+    }
+
     if (!cl.bsp || !cl.bsp->entitystring)
+        return;
+
+    if (levelshot_view && levelshot_view->integer > 0 && LS_LimboCamera(levelshot_view->integer))
         return;
 
     for (pass = 0; pass < (int)q_countof(classes) && ls.num_cams < LS_MAX_CAMS; pass++) {
@@ -264,6 +326,121 @@ static void LS_FindCameras(void)
             ls.num_cams++;
         }
     }
+}
+
+/*
+=============================================================================
+
+THE TOUR (2026-12-09): a camera that moves, to watch a map with
+
+    set levelshot_tour 12; levelshots force et/radar et/oasis
+
+A still picture cannot show what shimmers or shakes as the view moves - leaf
+cut-outs above all. With levelshot_tour above 0 no picture is written: each map
+is shown from a few places instead, levelshot_tour seconds at each - the
+intermission camera first, then spawn points picked to be far from one another
+(levelshot_tour_stops places in all). At each the view looks left and right
+(levelshot_tour_pan degrees each way) and steps side to side
+(levelshot_tour_strafe units each way), once in that time. It turns and
+side-steps about where it stands and never walks on, so it stays out of walls.
+
+=============================================================================
+*/
+
+#define LS_TOUR_MAX     16
+#define LS_TOUR_SPAWNS  256
+
+static cvar_t   *levelshot_tour;        // seconds at each place; 0 = the tool takes pictures
+static cvar_t   *levelshot_tour_stops;  // places per map
+static cvar_t   *levelshot_tour_pan;    // degrees the view turns each way
+static cvar_t   *levelshot_tour_strafe; // units it steps each way
+
+static struct {
+    char        map[MAX_QPATH];
+    int         num, cur;
+    vec3_t      origin[LS_TOUR_MAX];
+    vec3_t      angles[LS_TOUR_MAX];
+    unsigned    start;          // cls.realtime this place was come to, 0 = not yet
+} ls_tour;
+
+static bool LS_TourOn(void)
+{
+    return levelshot_tour && levelshot_tour->value > 0;
+}
+
+// The places: the camera the picture would be taken from, then spawn points,
+// each the one farthest from every place already picked.
+static void LS_FindTourStops(void)
+{
+    static const char *const classes[] = {
+        "info_player_deathmatch", "team_CTF_redspawn", "team_CTF_bluespawn", "info_player_start"
+    };
+    static vec3_t   spot[LS_TOUR_SPAWNS], spot_angles[LS_TOUR_SPAWNS];
+    static float    nearest[LS_TOUR_SPAWNS];
+    const int       want = Cvar_ClampInteger(levelshot_tour_stops, 1, LS_TOUR_MAX);
+    const char      *data;
+    ls_ent_t        e;
+    int             num = 0;
+
+    Q_strlcpy(ls_tour.map, cl.mapname, sizeof(ls_tour.map));
+    ls_tour.num = ls_tour.cur = 0;
+    ls_tour.start = 0;
+
+    if (ls.num_cams) {
+        VectorCopy(ls.cam_origin[0], ls_tour.origin[0]);
+        VectorCopy(ls.cam_angles[0], ls_tour.angles[0]);
+        ls_tour.num = 1;
+    }
+    if (!cl.bsp || !cl.bsp->entitystring)
+        return;
+
+    data = cl.bsp->entitystring;
+    while (num < LS_TOUR_SPAWNS && LS_ParseEntity(&data, &e)) {
+        bool is_spawn = false;
+        for (int i = 0; i < (int)q_countof(classes); i++)
+            if (!Q_stricmp(e.classname, classes[i]))
+                is_spawn = true;
+        if (!is_spawn || !e.has_origin)
+            continue;
+        e.origin[2] += 9 + 22;      // the eyes of someone standing there (LS_FindCameras)
+        VectorCopy(e.origin, spot[num]);
+        VectorSet(spot_angles[num], 0, e.angles[YAW], 0);
+        nearest[num] = ls_tour.num ? Distance(e.origin, ls_tour.origin[0]) : 1e30f;
+        num++;
+    }
+
+    while (ls_tour.num < want && num) {
+        int best = -1;
+        for (int i = 0; i < num; i++)
+            if (nearest[i] > 0 && (best < 0 || nearest[i] > nearest[best]))
+                best = i;
+        if (best < 0 || (ls_tour.num && nearest[best] < 256))
+            break;      // the rest are beside a place already picked
+        VectorCopy(spot[best], ls_tour.origin[ls_tour.num]);
+        VectorCopy(spot_angles[best], ls_tour.angles[ls_tour.num]);
+        ls_tour.num++;
+        for (int i = 0; i < num; i++) {
+            const float d = Distance(spot[i], spot[best]);
+            if (d < nearest[i])
+                nearest[i] = d;
+        }
+    }
+}
+
+// this frame's view at the place the tour is at
+static void LS_TourView(vec3_t origin, vec3_t angles)
+{
+    const float period = max(levelshot_tour->value, 1.0f);
+    const float t = ls_tour.start ? (cls.realtime - ls_tour.start) * 0.001f : 0.0f;
+    const float phase = 2.0f * M_PI * t / period;
+    const int   i = min(ls_tour.cur, ls_tour.num - 1);
+    vec3_t      right;
+
+    VectorCopy(ls_tour.origin[i], origin);
+    VectorCopy(ls_tour.angles[i], angles);
+    AngleVectors(angles, NULL, right, NULL);
+    VectorMA(origin, Cvar_ClampValue(levelshot_tour_strafe, 0, 256) * sinf(phase), right, origin);
+    angles[YAW] += Cvar_ClampValue(levelshot_tour_pan, 0, 180) * sinf(phase);
 }
 
 /*
@@ -291,6 +468,17 @@ bool CL_LevelshotView(vec3_t origin, vec3_t angles, float width, float height,
         LS_FindCameras();
     if (!ls.num_cams)
         return false;
+
+    if (LS_TourOn()) {
+        if (Q_stricmp(ls_tour.map, cl.mapname))
+            LS_FindTourStops();
+        if (ls_tour.num) {
+            LS_TourView(origin, angles);
+            *fov_y = V_CalcFov(90, 4, 3);
+            *fov_x = V_CalcFov(*fov_y, height, width);
+            return true;
+        }
+    }
 
     VectorCopy(ls.cam_origin[ls.cam], origin);
     VectorCopy(ls.cam_angles[ls.cam], angles);
@@ -332,7 +520,8 @@ static bool LS_MapIsQuake3(const char *map)
         return false;
     q3 = len >= (int64_t)sizeof(header) &&
          FS_Read(header, sizeof(header), f) == (int)sizeof(header) &&
-         LittleLong(header[0]) == IDBSPHEADER && LittleLong(header[1]) == Q3_BSPVERSION;
+         LittleLong(header[0]) == IDBSPHEADER &&
+         (LittleLong(header[1]) == Q3_BSPVERSION || LittleLong(header[1]) == ET_BSPVERSION);
     FS_CloseFile(f);
     return q3;
 }
@@ -552,13 +741,59 @@ void CL_LevelshotFrame(void)
         return;
     }
 
-    if (!ls.settle_time)
+    // the tour: nothing is written, the view moves (THE TOUR, above)
+    if (LS_TourOn() && !Q_stricmp(ls_tour.map, cl.mapname) && ls_tour.num) {
+        if (!ls_tour.start) {
+            ls_tour.start = cls.realtime;
+            Com_Printf("Tour: %s, place %d of %d\n", map, ls_tour.cur + 1, ls_tour.num);
+        }
+        if (cls.realtime - ls_tour.start >= (unsigned)(max(levelshot_tour->value, 1.0f) * 1000)) {
+            ls_tour.start = 0;
+            if (++ls_tour.cur >= ls_tour.num) {
+                ls_tour.map[0] = 0;
+                ls.saved++;
+                LS_NextMap();
+            }
+        }
+        return;
+    }
+
+    if (!ls.settle_time) {
         ls.settle_time = cls.realtime;
+        ls_burst_done = 0;
+    }
     ls.settle_frames++;
 
     if (cls.realtime - ls.settle_time < Cvar_ClampValue(levelshot_delay, 0, 60) * 1000 ||
         ls.settle_frames < 10)
         return;
+
+    // a run of frames first (levelshots/<map>_bNN.jpg): what differs between
+    // them is what moves or flickers
+    if (ls_burst_done < Cvar_ClampInteger(levelshot_burst, 0, 64)) {
+        char path[MAX_QPATH];
+
+        if (ls_burst_done && cls.realtime - ls_burst_time < (unsigned)Cvar_ClampInteger(levelshot_burst_ms, 0, 5000))
+            return;
+        int bw = LS_WIDTH, bh = LS_HEIGHT;
+        if (levelshot_burst_full->integer && r_config.width > 0 && r_config.height > 0) {
+            // the 4:3 the grab crops to, at its own size
+            bh = r_config.height;
+            bw = bh * 4 / 3;
+            if (bw > r_config.width) {
+                bw = r_config.width;
+                bh = bw * 3 / 4;
+            }
+        }
+        if (IMG_GrabLevelshot(bw, bh, 98, &data, &len, &bright) >= 0) {
+            Q_snprintf(path, sizeof(path), "levelshots/%s_b%02d.jpg", map, ls_burst_done);
+            FS_WriteFile(path, data, len);
+            Z_Free(data);
+        }
+        ls_burst_done++;
+        ls_burst_time = cls.realtime;
+        return;
+    }
 
     ret = IMG_GrabLevelshot(LS_WIDTH, LS_HEIGHT, LS_QUALITY, &data, &len, &bright);
     if (ret < 0) {
@@ -588,6 +823,11 @@ void CL_LevelshotFrame(void)
         ls.settle_frames = 0;
         return;
     }
+
+    // how fast it drew while the view held still, for comparing maps
+    if (ls.settle_frames > 1 && cls.realtime > ls.settle_time)
+        Com_Printf("Levelshot: %s drew %d frames in %u ms: %.1f ms a frame\n", map, ls.settle_frames,
+                   cls.realtime - ls.settle_time, (float)(cls.realtime - ls.settle_time) / ls.settle_frames);
 
     LS_WriteBest(map);
     LS_NextMap();
@@ -709,5 +949,14 @@ void CL_InitLevelshots(void)
 {
     levelshot_delay = Cvar_Get("levelshot_delay", "5", 0);
     levelshot_dark = Cvar_Get("levelshot_dark", "3", 0);
+    levelshot_burst = Cvar_Get("levelshot_burst", "0", 0);
+    levelshot_burst_ms = Cvar_Get("levelshot_burst_ms", "100", 0);
+    levelshot_burst_full = Cvar_Get("levelshot_burst_full", "0", 0);
+    levelshot_tour = Cvar_Get("levelshot_tour", "0", 0);
+    levelshot_camera = Cvar_Get("levelshot_camera", "", 0);
+    levelshot_view = Cvar_Get("levelshot_view", "0", 0);
+    levelshot_tour_stops = Cvar_Get("levelshot_tour_stops", "4", 0);
+    levelshot_tour_pan = Cvar_Get("levelshot_tour_pan", "50", 0);
+    levelshot_tour_strafe = Cvar_Get("levelshot_tour_strafe", "32", 0);
     Cmd_Register(c_levelshot);
 }

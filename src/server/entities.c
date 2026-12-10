@@ -543,7 +543,14 @@ void SV_BuildClientFrame(client_t *client)
 
         // SVF_NOCULL: sent anyway - a ship whose flyby rides it, so the
         // client hears it from where it is (Use_Target_Speaker)
-        if(!ent_visible && !(ent->svflags & SVF_NOCULL) && (!sv_novis->integer || !ent->s.modelindex))
+        // An Enemy Territory map's stand-in objects (init.c et_entity_string:
+        // doors, trains, placed models, none of which move) are sent in sight
+        // or not. A camera that is not where the player stands - the levelshot
+        // tool's - showed only those the player's own spot could see, so
+        // railgun's train and goldrush's bank door came and went with the
+        // spawn the player happened to get (2026-12-09). A few hundred a map.
+        const bool et_standin = sv.cm.cache && sv.cm.cache->et && ent->s.modelindex && !ent->client;
+        if(!ent_visible && !(ent->svflags & SVF_NOCULL) && !et_standin && (!sv_novis->integer || !ent->s.modelindex))
             continue;
         
 		if (ent->s.number != e) {

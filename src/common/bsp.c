@@ -1649,7 +1649,9 @@ int BSP_Load(const char *name, bsp_t **bsp_p)
     header = (dheader_t *)buf;
 
     // a Quake III Arena map: bsp_q3.c transcodes it, the rest is shared
-    if (LittleLong(header->ident) == IDBSPHEADER && LittleLong(header->version) == Q3_BSPVERSION) {
+    // (and an Enemy Territory one, version 47: the same file - bsp3.h)
+    if (LittleLong(header->ident) == IDBSPHEADER &&
+        (LittleLong(header->version) == Q3_BSPVERSION || LittleLong(header->version) == ET_BSPVERSION)) {
         len = strlen(name);
         bsp = Z_Mallocz(sizeof(*bsp) + len);
         memcpy(bsp->name, name, len + 1);

@@ -101,6 +101,18 @@ void q3_mask_coords(uint material_id, vec3 position, inout vec2 tex_coord)
 	}
 }
 
+/* How far along its ray the hit being tested is: set by the caller just before
+   pt_logic_masked when it knows (the any-hit shader, the ray queries), 0 when
+   it does not - then the mask is read at mip 0, as it always was. */
+float pt_mask_hit_t = 0.0;
+
+// for a ray query's condition: notes the candidate's distance, always true
+bool pt_mask_at(float t)
+{
+	pt_mask_hit_t = t;
+	return true;
+}
+
 bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint instanceCustomIndex, vec2 bary)
 {
 	int model_index;
@@ -151,7 +163,31 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 	perturb_tex_coord(triangle.material_id, triangle.texture_flags, global_ubo.time, tex_coord);
 	q3_mask_coords(triangle.material_id, triangle.positions * vec3(1.0 - bary.x - bary.y, bary.x, bary.y), tex_coord);
 
-	vec4 mask_value = global_textureLod(minfo.mask_texture, tex_coord, /* mip_level = */ 0);
+	/* THE MIP (pt_mask_lod): the texels one pixel covers at this distance, from
+	   the triangle's own texel density. Read at mip 0, a far leaf was solid or
+	   a hole by the one texel the ray landed on, and flickered as the camera's
+	   jitter moved it. The mask is hard 0/1 at mip 0, so a coarser mip is the
+	   share of the footprint that is solid: solid from a half up. */
+	float mask_lod = 0.0;
+	if (global_ubo.pt_mask_lod > 0.0 && pt_mask_hit_t > 0.0)
+	{
+		const vec3 e1 = triangle.positions[1] - triangle.positions[0];
+		const vec3 e2 = triangle.positions[2] - triangle.positions[0];
+		const vec2 d1 = triangle.tex_coords[1] - triangle.tex_coords[0];
+		const vec2 d2 = triangle.tex_coords[2] - triangle.tex_coords[0];
+		const float world_area = length(cross(e1, e2));
+		const float uv_area = abs(d1.x * d2.y - d1.y * d2.x);
+		const vec2 size = vec2(global_textureSize(minfo.mask_texture, 0));
+		if (world_area > 1e-6 && uv_area > 0.0)
+		{
+			const float texels_per_unit = sqrt(uv_area * size.x * size.y / world_area);
+			// one pixel's height at that distance: P[1][1] is 1 / tan(half the vertical field of view)
+			const float pixel = pt_mask_hit_t * 2.0 / (max(abs(global_ubo.P[1][1]), 1e-3) * float(max(global_ubo.height, 1)));
+			mask_lod = max(log2(max(pixel * texels_per_unit * global_ubo.pt_mask_lod, 1e-6)), 0.0);
+		}
+	}
+
+	vec4 mask_value = global_textureLod(minfo.mask_texture, tex_coord, mask_lod);
 
 	return mask_value.x >= 0.5;
 }

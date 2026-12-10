@@ -205,7 +205,8 @@ void CL_LoadQ3Lamps(void)
 
     const byte *data = buf;
     const q3dheader_t *h = buf;
-    if (len < (int)sizeof(*h) || LittleLong(h->version) != Q3_BSPVERSION) {
+    if (len < (int)sizeof(*h) ||
+        (LittleLong(h->version) != Q3_BSPVERSION && LittleLong(h->version) != ET_BSPVERSION)) {
         FS_FreeFile(buf);
         return;
     }

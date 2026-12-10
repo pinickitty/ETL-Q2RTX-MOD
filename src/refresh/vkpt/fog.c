@@ -18,6 +18,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "fog.h"
 #include "vkpt.h"
+#include "q3stages.h"	// vkpt_q3_picture_decode: the map fog's colour as light
 
 #include <string.h>
 
@@ -336,6 +337,24 @@ void vkpt_fog_upload(ShaderFogVolume* dst)
 		VectorCopy(v->maxs, dst->maxs);
 		VectorCopy(v->color, dst->color);
 		Vector4Set(dst->density, q3_fade, 0.f, 0.f, q3_thickness * 3.f / max(v->distance, 1.f));
+		/* An Enemy Territory map's fog over the whole map (bsp_q3.c
+		   build_fog_volumes): no top to fade from, its colour as light
+		   (pt_fog_q3_level draws it as it is, not as a hue), and whether it
+		   covers the sky in density.y (fog_q3.glsl q3_fog_transmittance). */
+		if (v->sky) {
+			/* and LINEAR in distance, not Quake III's square root: the game's
+			   fog texture is "270 * s * t" (ydnar's, tr_image.c
+			   R_CreateFogImage), so half the fog distance away is half fogged.
+			   Taken for the Quake III curve at first, railgun and radar were
+			   lost in it where the game shows them clearly. density.w is then
+			   1 / distance (fog_q3.glsl q3_fog_transmittance). */
+			dst->density[3] = 1.f / max(v->distance, 1.f);
+			dst->density[0] = 0.f;
+			dst->density[1] = (float)v->sky;
+			// (decoded as the sky picture is: pt_env_srgb, global_ubo.h)
+			for (int k = 0; k < 3; k++)
+				dst->color[k] = vkpt_q3_picture_decode(v->color[k]);
+		}
 		dst->is_active = 2;
 		++dst;
 	}

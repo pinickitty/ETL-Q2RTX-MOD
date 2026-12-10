@@ -182,6 +182,7 @@ typedef struct {
     q3array_t               clipbrushes;    // q3clipbrush_t
 #if USE_REF
     q3array_t               tris;           // q3tri_t
+    int                     numfoliage;     // Enemy Territory: places a foliage mesh stands at
 #endif
 
     // leaf brush lists, in final leaf order
@@ -294,8 +295,61 @@ static void shader_texinfo_name(const char *shader, char *out, size_t size)
         Q_concat(out, size, "../", name);
 }
 
+/* A LIQUID BY ITS STAGES (2026-12-10; map_et_liquid_stages, 1). Enemy
+   Territory's water is a sheet like any other see-through surface: oasis's
+   pool (textures/liquids_sd/siwa_water) is a dark teal image blended at about
+   half, and ripple images added faintly over it - one of them stretched a
+   hundred times across the pool, at 0.3. As the engine's own water it got no
+   stage program, and its first added stage became the material's glow at full
+   strength and at the surface's own scale: an opaque, purple tiled pattern
+   where the game has smooth grey water with the bottom showing through. So in
+   an Enemy Territory map a water or slime shader whose first stage blends is
+   not the engine's water: it keeps its contents (swimming, the view under
+   it), and is drawn stage by stage as glass or a decal is. A liquid whose
+   first stage is opaque stays the engine's water (etl_beach's sea, and its
+   pt_water_density in maps/et/etl_beach.cfg); so does every Quake III map's.
+   0 = all as the engine's water. */
+static bool q3_liquid_map_is_et;
+
+bool BSP_Q3_LiquidByStages(const q3shader_t *sh)
+{
+    return q3_liquid_map_is_et && sh && sh->translucent && !sh->no_draw &&
+           (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) &&
+           Cvar_Get("map_et_liquid_stages", "1", 0)->integer;
+}
+
+/* A PANE BY ITS STAGES (2026-12-10; map_et_glass_stages, 1 = on, Enemy
+   Territory maps only; 0 = the old glass). Enemy Territory's window panes are one image
+   blended over what is behind them by the image's own alpha
+   (textures/sfx/tramglass2: common/dirtymirror2.tga, GL_SRC_ALPHA
+   GL_ONE_MINUS_SRC_ALPHA, rgbGen vertex - a 44% grey film). With "glass" in
+   the name the material was kind GLASS, and glass is tinted by its base
+   image: etl_sp_delivery's control-room pane showed the room behind it at 8
+   to 19 where the game shows 48 to 58. Drawn by its stages instead (the
+   program's own alpha, per pixel), as the liquids above are. Not a cut-out
+   (alphaFunc: the frame painted on a pane, material.c ALPHA GLASS), not a
+   liquid. MEASURED over the 16 maps' six limbo cameras (evidence/trial/gs0
+   to gs5): three views change, all toward the game - that pane (behind it 62
+   to 66, the game 48 to 58; the view 0.95 -> 1.03) and etl_adlernest's hut
+   windows, black before, now showing the rooms inside as the game does
+   (cameras 0 and 1). NOT TESTED: a pane seen from inside a lit room at night,
+   anything in motion. */
+bool BSP_Q3_GlassByStages(const q3shader_t *sh)
+{
+    if (!q3_liquid_map_is_et || !sh || !sh->translucent || sh->no_draw || sh->alpha_test)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA))
+        return false;
+    if (sh->diffuse_stage < 0 || sh->stages[sh->diffuse_stage].blend != Q3BLEND_BLEND)
+        return false;
+    if (!Q_stristr(sh->name, "glass"))
+        return false;
+    return Cvar_Get("map_et_glass_stages", "1", 0)->integer != 0;
+}
+
 static void translate_shaders(q3load_t *L)
 {
+    q3_liquid_map_is_et = LittleLong(L->header->version) == ET_BSPVERSION;
     L->surfflags = Z_Mallocz(sizeof(int) * max(L->numshaders, 1));
     L->surfvalue = Z_Mallocz(sizeof(int) * max(L->numshaders, 1));
     L->contents = Z_Mallocz(sizeof(int) * max(L->numshaders, 1));
@@ -323,7 +377,7 @@ static void translate_shaders(q3load_t *L)
             if (sh->no_draw && !(f & SURF_SKY))
                 f |= SURF_NODRAW;
 
-            if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) {
+            if ((sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) && !BSP_Q3_LiquidByStages(sh)) {
                 f |= SURF_WARP | SURF_TRANS33;      // Quake II water and slime
             } else if (sh->content_flags & Q3_CONTENTS_LAVA) {
                 f |= SURF_WARP;
@@ -864,6 +918,37 @@ static int build_trisurf(q3load_t *L, int surfnum)
     if (L->surfflags[shader] & SURF_NODRAW && !(L->surfflags[shader] & SURF_SKY))
         return Q_ERR_SUCCESS;
 
+    /* A DECAL LYING ON ITS WALL (2026-12-09). A shader with "polygonOffset" is
+       a picture laid exactly on another surface - etl_warbell's hall windows
+       (textures/etl_decals/castle_m11b_1: the whole gothic window, frame and
+       lit glass, is one flat picture on the brick), posters, stains, cracks -
+       and the game draws it a little toward the eye so that it wins. A ray
+       finds whichever of the two it likes, and it was the wall: the hall had
+       no windows. So the decal is lifted off its wall along its own normal by
+       map_q3_decal_lift units (0.3; 0 = left where it is). */
+    float lift = 0.f;
+    {
+        char name[sizeof(L->shaders[shader].shader) + 1];
+        const q3shader_t *sh;
+
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        sh = Q3Shader_Find(name);
+        if (sh && sh->polygon_offset)
+            lift = max(0.f, min(Cvar_Get("map_q3_decal_lift", "0.3", 0)->value, 4.f));
+        /* ... BUT NOT ONE THAT ONLY DARKENS what is under it (blendFunc GL_ZERO
+           GL_ONE_MINUS_SRC_COLOR: fueldump's tracks in the snow, its river's
+           edge - a soft grey picture that takes a third off the snow's
+           brightness). The renderer has that blend only as a black cut-out
+           (q3shader.c dark_cutout, made for Team Arena's branches), and lifted
+           into view the tracks were black strokes across the snow. Lying on
+           the ground they had not shown at all, so they are not drawn - the
+           game's faint tracks are missing - until there is a soft darkening
+           to draw them with. map_q3_decal_dark 1 = lifted and drawn, black. */
+        if (lift > 0.f && sh->dark_cutout && !Cvar_Get("map_q3_decal_dark", "0", 0)->integer)
+            return Q_ERR_SUCCESS;
+    }
+
     range->firsttri = L->tris.count;
     for (int i = 0; i < ni; i += 3) {
         q3vtx_t v[3];
@@ -872,6 +957,8 @@ static int build_trisurf(q3load_t *L, int surfnum)
             if (idx < 0 || idx >= nv)
                 return Q_ERR_BAD_INDEX;
             vertex_from_draw(&L->verts[fv + idx], &v[k]);
+            if (lift > 0.f)
+                VectorMA(v[k].xyz, lift, v[k].normal, v[k].xyz);
         }
         const q3vtx_t *a = &v[0], *b = &v[1], *c = &v[2];
         if (!orient_triangle(&a, &b, &c))
@@ -883,6 +970,72 @@ static int build_trisurf(q3load_t *L, int surfnum)
         tri->shader = shader;
     }
     range->numtris = L->tris.count - range->firsttri;
+    return Q_ERR_SUCCESS;
+}
+
+/*
+Enemy Territory's foliage (Q3_MST_FOLIAGE, bsp3.h): the mesh once for every
+place it stands at, as plain triangles. Enemy Territory fades these out with
+distance to save drawing them; here they are part of the world like any other
+surface, so they are lit and cast shadows.
+*/
+static int build_foliage(q3load_t *L, int surfnum)
+{
+    const q3dsurface_t *s = &L->surfaces[surfnum];
+    q3surfrange_t *range = &L->ranges[surfnum];
+    int shader = LittleLong(s->shaderNum);
+    int fv = LittleLong(s->firstVert);
+    int nv = LittleLong(s->patchHeight), ninst = LittleLong(s->patchWidth);
+    int fi = LittleLong(s->firstIndex), ni = LittleLong(s->numIndexes);
+
+    if (fv < 0 || nv < 0 || ninst < 0 || (int64_t)fv + nv + ninst > L->numverts)
+        return Q_ERR_BAD_INDEX;
+    if (fi < 0 || ni < 0 || fi + ni > L->numindexes || ni % 3)
+        return Q_ERR_BAD_INDEX;
+
+    if (L->surfflags[shader] & SURF_NODRAW && !(L->surfflags[shader] & SURF_SKY))
+        return Q_ERR_SUCCESS;
+
+    /* A glow scattered as foliage is an effect, not a plant: radar's rain
+       rings (models/foliage/raincircle*, a ring that widens and fades, added
+       to the ground it lies on). As a light of the path tracer's each was a
+       patch of white blocks on the ground. Not drawn. */
+    {
+        char name[sizeof(L->shaders[shader].shader) + 1];
+        const q3shader_t *sh;
+
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        sh = Q3Shader_Find(name);
+        if (sh && sh->additive)
+            return Q_ERR_SUCCESS;
+    }
+
+    range->firsttri = L->tris.count;
+    for (int n = 0; n < ninst; n++) {
+        const float *origin = L->verts[fv + nv + n].xyz;
+
+        for (int i = 0; i < ni; i += 3) {
+            q3vtx_t v[3];
+            for (int k = 0; k < 3; k++) {
+                int idx = LittleLong(L->indexes[fi + i + k]);
+                if (idx < 0 || idx >= nv)
+                    return Q_ERR_BAD_INDEX;
+                vertex_from_draw(&L->verts[fv + idx], &v[k]);
+                VectorAdd(v[k].xyz, origin, v[k].xyz);
+            }
+            const q3vtx_t *a = &v[0], *b = &v[1], *c = &v[2];
+            if (!orient_triangle(&a, &b, &c))
+                continue;
+            q3tri_t *tri = array_push(&L->tris);
+            tri->v[0] = *a;
+            tri->v[1] = *b;
+            tri->v[2] = *c;
+            tri->shader = shader;
+        }
+    }
+    range->numtris = L->tris.count - range->firsttri;
+    L->numfoliage += ninst;
     return Q_ERR_SUCCESS;
 }
 
@@ -1158,6 +1311,44 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
         char name[sizeof(fog->shader) + 1];
         int bn = LittleLong(fog->brushNum);
 
+        /* ENEMY TERRITORY's FOG OVER THE WHOLE MAP (2026-12-09). A worldspawn
+           "_fog" is compiled into a fog with no brush (-1), and the game draws
+           the whole map through it: the shader's fogparms colour, flat,
+           whatever the light, opaque at its distance - radar's night is that
+           fog (0.09 0.10 0.13 at 3192 units), railgun's white-out too. It is a
+           fog brush as big as the map here, drawn in its own colour
+           (pt_fog_q3_level, baseq2/maps/et.cfg). The sky is left clear of it,
+           as the game leaves it (battery's clouds show), unless the map clips
+           its far view to the fog ("fogclip": radar, railgun - nothing is
+           drawn past it, the sky neither). map_et_fog 0 = none of it (the
+           client's lit distance fog instead, mapfog.c cl_et_fog). */
+        if (bn == -1 && LittleLong(L->header->version) == ET_BSPVERSION) {
+            memcpy(name, fog->shader, sizeof(fog->shader));
+            name[sizeof(fog->shader)] = 0;
+            const q3shader_t *gsh = Q3Shader_Find(name);
+
+            if (!gsh || !gsh->has_fog || gsh->fog_distance <= 0 || !Cvar_Get("map_et_fog", "1", 0)->integer)
+                continue;
+            if (out) {
+                mfogvolume_t *v = &out[count];
+                bool clip = false;
+
+                // "fogclip" in the worldspawn, the first entity
+                for (int k = 0; k + 9 < L->entlen && L->entities[k] != '}'; k++)
+                    if (!memcmp(L->entities + k, "\"fogclip\"", 9))
+                        clip = true;
+                VectorSet(v->mins, -131072, -131072, -131072);
+                VectorSet(v->maxs, 131072, 131072, 131072);
+                VectorCopy(gsh->fog_color, v->color);
+                v->distance = gsh->fog_distance;
+                v->sky = clip ? 2 : 1;
+                Com_Printf("Enemy Territory map fog: %s over the whole map, colour %.2f %.2f %.2f, opaque at %.0f units%s\n",
+                           name, v->color[0], v->color[1], v->color[2], v->distance, clip ? ", the sky too" : "");
+            }
+            count++;
+            continue;
+        }
+
         if (bn < 0 || bn >= L->numbrushes)
             continue;
 
@@ -1205,6 +1396,7 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
             VectorCopy(maxs, v->maxs);
             VectorCopy(sh->fog_color, v->color);
             v->distance = sh->fog_distance;
+            v->sky = 0;
         }
         count++;
     }
@@ -1255,6 +1447,12 @@ static int build_surfaces(q3load_t *L)
         case Q3_MST_PLANAR:
         case Q3_MST_TRIANGLE_SOUP: {
             int ret = build_trisurf(L, i);
+            if (ret)
+                return ret;
+            break;
+        }
+        case Q3_MST_FOLIAGE: {
+            int ret = build_foliage(L, i);
             if (ret)
                 return ret;
             break;
@@ -1833,6 +2031,12 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     if (count < 0) { ret = Q_ERR_BAD_EXTENT; goto fail; }
     L.entlen = count;
 
+    // the light grid, kept as it is (BSP_Q3LightLevel); a bad one is left out
+    int gridlen = 0;
+    const byte *gridlump = get_lump(&L, Q3_LUMP_LIGHTGRID, 1, &gridlen);
+    if (gridlen < 0 || !gridlump)
+        gridlen = 0;
+
     if (!L.numnodes || !L.numleafs || !L.nummodels || !L.numplanes) {
         ret = Q_ERR_TOO_FEW;
         goto fail;
@@ -1880,6 +2084,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     memsize += HUNK_SIZE(2, marea_t);
     memsize += ALIGN((size_t)L.viscompressedlen, 64);
     memsize += ALIGN((size_t)L.entlen + 1, 64);
+    memsize += ALIGN((size_t)gridlen, 64);
 #if USE_REF
     memsize += HUNK_SIZE(numfaces, mface_t);
     memsize += HUNK_SIZE(L.numweldverts, mvertex_t);
@@ -1895,6 +2100,12 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     Hunk_Begin(&bsp->hunk, memsize);
     bsp->extended = true;
     bsp->q3 = true;
+    bsp->et = LittleLong(L.header->version) == ET_BSPVERSION;
+#if USE_REF
+    if (bsp->et)
+        Com_Printf("Enemy Territory map: %d surfaces, %d triangles, %d foliage meshes placed\n",
+                    L.numsurfaces, numfaces, L.numfoliage);
+#endif
 
     //
     // texinfo: one per shader
@@ -2298,6 +2509,120 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         memcpy(bsp->entitystring, L.entities, L.entlen);
     bsp->entitystring[L.entlen] = 0;
 
+    /* THE MAP'S LEAST LIGHT (2026-12-09). An Enemy Territory map's compiler
+       was told the least light any surface may have: the worldspawn's
+       "_minlight" (a floor under the lightmap) or "ambient" (added to all of
+       it) - 15 to 22 of the stock maps' 255, which the game shows four times
+       over: no shadow on fueldump or oasis is darker than a third of the
+       texture. The path tracer has no such floor and its shadows were far
+       darker than the game's (Nick: "foliage shadows are too heavy"). Kept
+       here for the renderer (vkpt q3stages.c vkpt_q3_minlight, pt_q3_minlight). */
+    /* ... AND THE LIGHT ADDED TO EVERY SURFACE (2026-12-09, later). "ambient"
+       is not a floor: the compiler starts every lightmap point at "ambient" x
+       "_color" and adds the lights to it (battery and radar, 18). And the
+       remade etl_ maps have a "_floodlight" - "r g b distance intensity", nine
+       of the ten, mostly "1 1 1 16 25": intensity x the colour (brightest
+       channel 1) on every surface, less where something stands within the
+       distance. 25 of 64 is four tenths of full light on every wall, which is
+       why those maps were so much brighter in the game than their sky shaders
+       said - it had been taken for sky light. Where the distance is past 64
+       units a room's walls are within it everywhere: half, flat. */
+    bsp->q3_minlight = 0;
+    VectorSet(bsp->q3_mincolor, 1.f, 1.f, 1.f);
+    VectorClear(bsp->q3_addlight);
+    VectorClear(bsp->q3_flood_rgb);
+    bsp->q3_floodlight = 0;
+    {
+        static const char *const keys[5] = { "\"_minlight\"", "\"ambient\"", "\"_ambient\"", "\"_color\"", "\"_floodlight\"" };
+        const char *world_end = strchr(bsp->entitystring, '}'), *value[5] = { NULL };
+        float ambient = 0.f, color[3] = { 1.f, 1.f, 1.f };
+
+        for (int k = 0; k < 5 && world_end; k++) {
+            const char *key = strstr(bsp->entitystring, keys[k]);
+            if (!key || key > world_end)
+                continue;
+            key = strchr(key + strlen(keys[k]), '"');
+            if (key && key < world_end)
+                value[k] = key + 1;
+        }
+        if (value[0])
+            bsp->q3_minlight = max(0.f, min((float)atof(value[0]), 64.f));
+        if (value[2])
+            ambient = (float)atof(value[2]);
+        if (ambient == 0.f && value[1])
+            ambient = (float)atof(value[1]);
+        if (value[3] && sscanf(value[3], "%f %f %f", &color[0], &color[1], &color[2]) != 3)
+            VectorSet(color, 1.f, 1.f, 1.f);
+        for (int i = 0; i < 3; i++)
+            bsp->q3_addlight[i] = max(0.f, min(ambient * color[i], 64.f));
+        /* (The compiler's floor is "_minlight" x "_color" too, each channel by
+           itself: oasis has 20 and 0.8 0.84 0.9, and its unlit rooms' lightmaps
+           hold 16 16 18. The floor is its brightest channel, the colour apart.) */
+        {
+            const float peak = max(color[0], max(color[1], color[2]));
+
+            if (bsp->q3_minlight > 0.f && peak > 0.f) {
+                for (int i = 0; i < 3; i++)
+                    bsp->q3_mincolor[i] = max(0.f, color[i]) / peak;
+                bsp->q3_minlight = min(bsp->q3_minlight * peak, 64.f);
+            }
+        }
+        if (value[4]) {
+            float f[5] = { 0.f, 0.f, 0.f, 1024.f, 128.f };
+
+            if (sscanf(value[4], "%f %f %f %f %f", &f[0], &f[1], &f[2], &f[3], &f[4]) >= 3) {
+                float peak = max(f[0], max(f[1], f[2]));
+                if (peak <= 0.f) {
+                    f[0] = f[1] = 0.94f;
+                    f[2] = peak = 1.f;
+                }
+                if (f[3] < 1.f)
+                    f[3] = 1024.f;
+                if (f[4] < 1.f)
+                    f[4] = 128.f;
+                bsp->q3_floodlight = f[4];
+                for (int i = 0; i < 3; i++) {
+                    bsp->q3_flood_rgb[i] = f[i] / peak;
+                    bsp->q3_addlight[i] = min(bsp->q3_addlight[i] + bsp->q3_flood_rgb[i] * f[4] * (f[3] > 64.f ? 0.5f : 1.f), 64.f);
+                }
+            }
+        }
+    }
+
+    //
+    // the light grid: the compiler laid it over the world model's bounds in
+    // steps of the worldspawn's "gridsize" (64 64 128 unless it says)
+    //
+    bsp->q3_lightgrid = NULL;
+    if (gridlen >= 8 && L.nummodels > 0) {
+        vec3_t size = { 64, 64, 128 };
+        const char *key = strstr(bsp->entitystring, "gridsize");
+        const char *end = strchr(bsp->entitystring, '}');
+        if (key && end && key < end) {
+            vec3_t v;
+            key = strchr(key + 9, '"');
+            if (key && sscanf(key + 1, "%f %f %f", &v[0], &v[1], &v[2]) == 3 && v[0] >= 1 && v[1] >= 1 && v[2] >= 1)
+                VectorCopy(v, size);
+        }
+        int64_t points = 1;
+        for (int k = 0; k < 3; k++) {
+            const float lo = size[k] * ceilf(LittleFloat(L.models[0].mins[k]) / size[k]);
+            const float hi = size[k] * floorf(LittleFloat(L.models[0].maxs[k]) / size[k]);
+            bsp->q3_lightgrid_origin[k] = lo;
+            bsp->q3_lightgrid_size[k] = size[k];
+            bsp->q3_lightgrid_bounds[k] = (int)((hi - lo) / size[k]) + 1;
+            points *= max(bsp->q3_lightgrid_bounds[k], 0);
+        }
+        if (points > 0 && points * 8 == gridlen) {
+            byte *grid = ALLOC(gridlen);
+            memcpy(grid, gridlump, gridlen);
+            bsp->q3_lightgrid = grid;
+        } else {
+            Com_DPrintf("%s: light grid of %d bytes does not fit %d x %d x %d points, left out\n", bsp->name, gridlen,
+                        bsp->q3_lightgrid_bounds[0], bsp->q3_lightgrid_bounds[1], bsp->q3_lightgrid_bounds[2]);
+        }
+    }
+
     Com_DPrintf("%s: Quake III map, %d shaders, %d brushes + %d curve facets, %d leafs, %d clusters, %d faces\n",
                 bsp->name, L.numshaders, L.numbrushes, L.clipbrushes.count, L.numleafs, L.numclusters, numfaces);
 
@@ -2319,4 +2644,57 @@ void BSP_Q3_Init(void)
     // them again. Curves that meet are cut alike whatever it is (plan_patch_steps).
     map_q3_curve_error = Cvar_Get("map_q3_curve_error", "0.25", 0);
     map_q3_curve_clip_error = Cvar_Get("map_q3_curve_clip_error", "2", 0);
+}
+
+/*
+===============================================================================
+
+THE GAME'S OWN LIGHT AT A POINT (2026-12-09)
+
+The compiler baked the map's light into a grid as well as into its lightmaps:
+at every gridsize step, the ambient and the directed light there (the game
+lights its models with it). It is the one record in the map of how bright the
+game shows each place - a night map's is low everywhere, an interior's is what
+the mapper's own lights gave it - and the path tracer has no such lights: they
+are compiled away. NOT USED YET: exposing the picture by it was tried and
+dropped (it does not tell a night map from a day one where the camera stands;
+q3stages.c THE SKY'S OWN LIGHT). Kept for the fill light interiors still lack.
+
+The level is the ambient plus half the directed, as brightness, 0 .. 382; the
+eight points around p weighted by nearness, a point in solid (all 0) left out.
+
+===============================================================================
+*/
+float BSP_Q3LightLevel(const bsp_t *bsp, const vec3_t p)
+{
+    if (!bsp || !bsp->q3_lightgrid)
+        return -1.f;
+
+    int base[3];
+    float frac[3];
+    for (int k = 0; k < 3; k++) {
+        float v = (p[k] - bsp->q3_lightgrid_origin[k]) / bsp->q3_lightgrid_size[k];
+        v = max(0.f, min(v, (float)(bsp->q3_lightgrid_bounds[k] - 1)));
+        base[k] = min((int)v, max(bsp->q3_lightgrid_bounds[k] - 2, 0));
+        frac[k] = v - base[k];
+    }
+
+    float sum = 0.f, total = 0.f;
+    for (int c = 0; c < 8; c++) {
+        int idx[3];
+        float w = 1.f;
+        for (int k = 0; k < 3; k++) {
+            const int up = (c >> k) & 1;
+            idx[k] = min(base[k] + up, bsp->q3_lightgrid_bounds[k] - 1);
+            w *= up ? frac[k] : 1.f - frac[k];
+        }
+        const byte *g = bsp->q3_lightgrid
+            + 8 * ((size_t)idx[0] + (size_t)idx[1] * bsp->q3_lightgrid_bounds[0]
+                   + (size_t)idx[2] * bsp->q3_lightgrid_bounds[0] * bsp->q3_lightgrid_bounds[1]);
+        if (!(g[0] | g[1] | g[2] | g[3] | g[4] | g[5]) || w <= 0.f)
+            continue;
+        sum += w * (0.299f * (g[0] + 0.5f * g[3]) + 0.587f * (g[1] + 0.5f * g[4]) + 0.114f * (g[2] + 0.5f * g[5]));
+        total += w;
+    }
+    return total > 0.f ? sum / total : -1.f;
 }

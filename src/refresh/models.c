@@ -410,6 +410,56 @@ and the renderer never see the other name - and skin_base shifts the entity's
 skinnum onto the merged list.
 =================
 */
+/* A MODEL ASKED FOR BY ITS SKIN (2026-12-09). An Enemy Territory map's placed
+   model may name a skin file of its own (the construction markers' crates,
+   flags and sandbags: one mesh, a skin for each side), and the server hands
+   such a model over under the skin's name (server init.c THE ENTITY'S OWN
+   SKIN). The mesh is the "model" of the map entity that names the skin; the
+   model keeps the skin's name, which is where the MD3 loader looks for its
+   surfaces' textures (vkpt models.c md3_sibling_skin). False if the name is
+   not a skin or no entity of the map has it. */
+static bool MOD_SkinModel(const char *name, char *source, size_t size)
+{
+    const size_t len = strlen(name);
+    const char *text = cl.bsp ? cl.bsp->entitystring : NULL;
+
+    if (len < 6 || Q_stricmp(name + len - 5, ".skin") || !text)
+        return false;
+
+    for (const char *p = text; (p = strchr(p, '{')) != NULL; ) {
+        const char *end = strchr(p, '}');
+        const char *model = NULL;
+        size_t model_len = 0;
+        bool has_skin = false;
+
+        if (!end)
+            break;
+        // "key" "value" pairs
+        for (const char *k = p + 1; k < end; ) {
+            const char *k0 = memchr(k, '"', end - k), *k1, *v0, *v1;
+
+            if (!k0 || !(k1 = memchr(k0 + 1, '"', end - k0 - 1)) ||
+                !(v0 = memchr(k1 + 1, '"', end - k1 - 1)) || !(v1 = memchr(v0 + 1, '"', end - v0 - 1)))
+                break;
+            if (k1 - k0 - 1 == 5 && !Q_strncasecmp(k0 + 1, "model", 5)) {
+                model = v0 + 1;
+                model_len = v1 - v0 - 1;
+            } else if (k1 - k0 - 1 == 4 && !Q_strncasecmp(k0 + 1, "skin", 4)) {
+                has_skin = (size_t)(v1 - v0 - 1) == len && !Q_strncasecmp(v0 + 1, name, len);
+            }
+            k = v1 + 1;
+        }
+        if (has_skin && model && model_len > 4 && model_len < size) {
+            memcpy(source, model, model_len);
+            source[model_len] = 0;
+            FS_NormalizePath(source);
+            return true;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
 static bool MOD_MergedModel(const char *name, char *source, size_t size, int *skin_base)
 {
     static const struct {
@@ -638,6 +688,7 @@ qhandle_t R_RegisterModel(const char *name)
     memcpy(source, normalized, namelen + 1);
     if (MOD_MergedModel(normalized, source, sizeof(source), &skin_base))
         load_name = source;
+    MOD_SkinModel(normalized, source, sizeof(source));     // an ET model asked for by its skin
     srclen = strlen(source);
 
     // Always prefer models from the game dir, even if format might be 'inferior'

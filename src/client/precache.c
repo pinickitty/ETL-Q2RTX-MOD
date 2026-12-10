@@ -670,6 +670,13 @@ void CL_PrepRefresh(void)
     if (!cl.mapname[0])
         return;     // no map loaded
 
+    // An Enemy Territory map ("et/<name>") or not: whose data the names in
+    // it mean (files.c FS_SEARCH_ET). The local server set this before it
+    // read the map; this is for a map that comes any other way. What was
+    // registered under the other game's names is dropped by the renderer as
+    // it begins (vkpt_begin_registration).
+    FS_SetETMode(!Q_strncasecmp(cl.mapname, "et/", 3));
+
     // its cfgs' mapcvars must not set the sky half way through (SKY OVERRIDE)
     prep_refresh_running = true;
 

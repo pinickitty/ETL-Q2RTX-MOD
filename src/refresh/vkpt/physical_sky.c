@@ -2002,6 +2002,39 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 		// evaluate to exp2f(-2). Keeping that as the 1.0 point means the
 		// default look does not move.
 		ubo->pt_env_scale = 0.25f * max(0.f, pt_sky_light_scale->value);
+
+		// a Quake III or Enemy Territory sky that states its own light
+		// (q3map_skylight; q3stages.c THE SKY'S OWN LIGHT)
+		float light_mul, seen_mul;
+		if (vkpt_q3_sky_levels(ubo->pt_env_scale, &light_mul, &seen_mul))
+		{
+			ubo->pt_env_scale *= light_mul;
+			ubo->pt_sky_brightness *= seen_mul;
+			// the haze keeps the sky it had: prepare_ubo made its sky term
+			// from pt_env_scale as this left it last frame
+			ubo->fog_sky_r /= light_mul;
+			ubo->fog_sky_g /= light_mul;
+			ubo->fog_sky_b /= light_mul;
+		}
+
+		// ...and that is not exposed for as a daylight scene whatever its
+		// light (pt_q3_exposure)
+		// an Enemy Territory map's least light (q3stages.c THE MAP'S LEAST LIGHT)
+		ubo->pt_minlight = max(ubo->pt_minlight, vkpt_q3_minlight());
+		vkpt_q3_minlight_color(ubo->q3_minlight_color);
+		// ... and its full light, as a ceiling (q3stages.c vkpt_q3_maxlight)
+		if (vkpt_q3_maxlight() > 0.f)
+			ubo->pt_maxlight = (ubo->pt_maxlight > 0.f) ? min(ubo->pt_maxlight, vkpt_q3_maxlight()) : vkpt_q3_maxlight();
+		// ... and the game's curve on the light up to it (q3stages.c pt_q3_light_compose)
+		if (vkpt_q3_compose_curve() > 0.f)
+			ubo->pt_light_curve = vkpt_q3_compose_curve();
+
+		float lum_lo, lum_hi;
+		if (vkpt_q3_exposure(&lum_lo, &lum_hi))
+		{
+			ubo->tm_min_luminance = max(ubo->tm_min_luminance, lum_lo);
+			ubo->tm_max_luminance = max(ubo->tm_min_luminance, min(ubo->tm_max_luminance, lum_hi));
+		}
 	}
 	else
 	{

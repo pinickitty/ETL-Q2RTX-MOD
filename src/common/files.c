@@ -246,6 +246,75 @@ char                fs_gamedir[MAX_OSPATH];
 static searchpath_t *fs_searchpaths;
 static searchpath_t *fs_base_searchpaths;
 
+/*
+WOLFENSTEIN: ENEMY TERRITORY DATA (<basedir>/etmain/*.pk3, add_et_paths).
+
+Enemy Territory is Quake III's engine and its paks use Quake III's names for
+other files: scripts/common.shader, textures/common/..., models/mapobjects/...
+So the two are never on the path together. A path with this bit is searched
+only while an Enemy Territory map is the current one (FS_SetETMode, set by the
+server before it loads the map and by the client before it registers it), and
+then the Quake III paths (FS_SEARCH_QUAKE3: Team Arena's and the downloaded
+ones too) are the ones left out. While it is searched it is searched FIRST,
+above baseq2: the map's files are Enemy Territory's own.
+
+Its maps are renamed as the paks load, maps/<x>.bsp -> maps/et/<x>.bsp
+(rename_et_maps), so "map et/oasis" names one - and a name under maps/et is
+found in these paths whatever the mode is, which is how the map is found
+before the mode is set. Nothing else is renamed.
+
+A script that runs (a .cfg, a .menu: fs_runnable_name) is never read from
+them: etmain's default.cfg and autoexec.cfg are another game's.
+*/
+#define FS_SEARCH_ET        0x01000000
+static cvar_t *fs_et;       // how many pk3 files <basedir>/etmain had
+static bool fs_et_mode;
+
+static bool fs_et_map_name(const char *name)
+{
+    if (Q_strncasecmp(name, "maps", 4))
+        return false;
+    if (!name[4])
+        return true;    // a listing of maps/: its et/ entries
+    return !Q_strncasecmp(name + 4, "/et", 3) && (!name[7] || name[7] == '/');
+}
+
+// whether a lookup of (name) leaves this path out (above)
+static bool fs_family_hidden(const searchpath_t *search, const char *name)
+{
+    if (search->mode & FS_SEARCH_ET) {
+        if (fs_runnable_name(name))
+            return true;
+        return !fs_et_mode && !fs_et_map_name(name);
+    }
+    if (search->mode & FS_SEARCH_QUAKE3)
+        return fs_et_mode;
+    return false;
+}
+
+/*
+=================
+FS_SetETMode
+
+Whether Enemy Territory's data is what a lookup finds (above). Returns what it
+was, for putting it back when the map does not load.
+=================
+*/
+bool FS_SetETMode(bool on)
+{
+    bool was = fs_et_mode;
+
+    fs_et_mode = on && fs_et && fs_et->integer;
+    if (was != fs_et_mode)
+        Com_DPrintf("Enemy Territory data %s\n", fs_et_mode ? "on the path" : "off the path");
+    return was;
+}
+
+bool FS_ETMode(void)
+{
+    return fs_et_mode;
+}
+
 static list_t       fs_hard_links;
 static list_t       fs_soft_links;
 
@@ -1430,6 +1499,8 @@ int FS_LastModified(char const * file, uint64_t * last_modified)
         // skip paks
         if (search->pack)
             continue;
+        if (fs_family_hidden(search, file))
+            continue;
 
         // don't error out immediately if the path is found to be invalid,
         // just stop looking for it in directory tree but continue to search
@@ -1518,6 +1589,8 @@ int FS_RealPath(const char *path, unsigned flags, char *out, size_t size)
 
     for (search = fs_searchpaths; search; search = search->next) {
         if ((flags & FS_PATH_MASK) && !(flags & search->mode & FS_PATH_MASK))
+            continue;
+        if (fs_family_hidden(search, name))
             continue;
         if ((search->mode & FS_SEARCH_DOWNLOADED) && fs_runnable_name(name))
             continue;
@@ -1630,6 +1703,9 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
             if ((file->mode & search->mode & FS_PATH_MASK) == 0) {
                 continue;
             }
+        }
+        if (fs_family_hidden(search, normalized)) {
+            continue;   // Enemy Territory's data or Quake III's, never both (FS_SEARCH_ET)
         }
         if (quake3_only && !(search->mode & FS_SEARCH_QUAKE3)) {
             continue;
@@ -3467,6 +3543,9 @@ void **FS_ListFiles(const char *path, const char *filter, unsigned flags, int *c
                 continue;
             }
         }
+        if (fs_family_hidden(search, path)) {
+            continue;   // FS_SEARCH_ET
+        }
         if (search->pack) {
             if ((flags & FS_TYPE_MASK) == FS_TYPE_REAL) {
                 continue; // don't search in paks
@@ -3811,6 +3890,9 @@ recheck:
 
 // search through the path, one element at a time
     for (search = fs_searchpaths; search; search = search->next) {
+        if (fs_family_hidden(search, normalized)) {
+            continue;   // FS_SEARCH_ET: not what a read finds now
+        }
         // is the element a pak file?
         if (search->pack) {
             // don't bother searching in paks if length exceedes MAX_QPATH
@@ -4428,6 +4510,96 @@ static void add_quake3_paths(void)
     Cvar_SetByVar(fs_quake3_ta, count && ta_count ? "1" : "0", FROM_CODE);
 }
 
+// maps/<x>.bsp -> maps/et/<x>.bsp (FS_SEARCH_ET, above); a map in a folder of
+// its own (maps/<dir>/<x>.bsp) keeps its name
+static void rename_et_maps(pack_t *pack)
+{
+    static const char prefix[] = "maps/et/";
+    const size_t plen = sizeof(prefix) - 1;
+    size_t total = 0;
+    char *names, *cursor;
+
+    for (unsigned i = 0; i < pack->num_files; i++)
+        total += pack->files[i].namelen + 1 + 3;
+
+    names = cursor = FS_Malloc(total);
+    for (unsigned i = 0; i < pack->num_files; i++) {
+        packfile_t *file = &pack->files[i];
+        const char *name = pack->names + file->nameofs;
+        size_t len = file->namelen;
+
+        if (len > 9 && len + 3 < 256 && !Q_strncasecmp(name, "maps/", 5) && !strchr(name + 5, '/') &&
+            !Q_stricmp(name + len - 4, ".bsp")) {
+            memcpy(cursor, prefix, plen);
+            memcpy(cursor + plen, name + 5, len - 5 + 1);
+            len += 3;
+        } else {
+            memcpy(cursor, name, len + 1);
+        }
+        file->nameofs = cursor - names;
+        file->namelen = (uint8_t)len;
+        cursor += len + 1;
+    }
+
+    Z_Free(pack->names);
+    pack->names = names;
+    Z_Free(pack->file_hash);
+    pack_calc_hashes(pack);
+}
+
+// <basedir>/etmain: every pk3 in it, in Enemy Territory's order (a later name
+// wins), then the folder itself for loose files. Above everything added so
+// far - searched only for an Enemy Territory map (FS_SEARCH_ET).
+static void add_et_paths(void)
+{
+    char dir[MAX_OSPATH];
+    int count = 0;
+
+    if (Q_concat(dir, sizeof(dir), sys_basedir->string, "/etmain") >= sizeof(dir) || !Sys_IsDir(dir)) {
+        Cvar_SetByVar(fs_et, "0", FROM_CODE);
+        fs_et_mode = false;
+        return;
+    }
+#if USE_ZLIB
+    {
+        const unsigned mode = FS_PATH_BASE | FS_PATH_GAME | FS_SEARCH_ET;
+        char path[MAX_OSPATH];
+        listfiles_t list;
+
+        memset(&list, 0, sizeof(list));
+        list.filter = ".pk3";
+        Sys_ListFiles_r(&list, dir, 0);
+        qsort(list.files, list.count, sizeof(list.files[0]), pakcmp);
+        for (int i = 0; i < list.count; i++) {
+            if (Q_concat(path, sizeof(path), dir, "/", list.files[i]) < sizeof(path)) {
+                pack_t *pack = load_pack_file(path);
+                if (pack) {
+                    searchpath_t *search = FS_Malloc(sizeof(searchpath_t));
+                    rename_et_maps(pack);
+                    search->mode = mode;
+                    search->filename[0] = 0;
+                    search->pack = pack_get(pack);
+                    search->next = fs_searchpaths;
+                    fs_searchpaths = search;
+                    count++;
+                } else {
+                    Com_EPrintf("Couldn't load %s: %s\n", path, Com_GetLastError());
+                }
+            }
+            Z_Free(list.files[i]);
+        }
+        Z_Free(list.files);
+        if (count)
+            add_dir_path(mode, dir);
+    }
+#endif
+    if (count)
+        Com_Printf("Enemy Territory data: %d pk3 file(s) in %s\n", count, dir);
+    Cvar_SetByVar(fs_et, count ? va("%d", count) : "0", FROM_CODE);
+    if (!count)
+        fs_et_mode = false;
+}
+
 /*
 QUAKE 1 DATA, FOR ITS MAPS.
 
@@ -4751,6 +4923,7 @@ static void setup_base_paths(void)
     // the GAME bit will be removed once gamedir is set,
     // and will be put back once gamedir is reset to basegame
     add_game_dir(FS_PATH_BASE | FS_PATH_GAME, "%s/"BASEGAME, sys_basedir->string);
+    add_et_paths();     // above baseq2, and hidden until an Enemy Territory map (FS_SEARCH_ET)
     fs_base_searchpaths = fs_searchpaths;
 }
 
@@ -5016,6 +5189,7 @@ void FS_Init(void)
 	fs_rerelease = Cvar_Get("fs_rerelease", "0", CVAR_ROM);
     fs_quake3 = Cvar_Get("fs_quake3", "0", CVAR_ROM);
     fs_quake3_ta = Cvar_Get("fs_quake3_ta", "0", CVAR_ROM);
+    fs_et = Cvar_Get("fs_et", "0", CVAR_ROM);
     fs_quake1 = Cvar_Get("fs_quake1", "0", CVAR_ROM);
     fs_doom3 = Cvar_Get("fs_doom3", "0", CVAR_ROM);
     fs_doom3_xp = Cvar_Get("fs_doom3_xp", "0", CVAR_ROM);

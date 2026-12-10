@@ -34,6 +34,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "shared/shared.h"
 #include "common/common.h"
 #include "common/cmd.h"
+#include "common/cvar.h"
 #include "common/files.h"
 #include "common/utils.h"
 #include "common/zone.h"
@@ -57,11 +58,28 @@ typedef struct {
     bool    downloaded;     // from a pak a Quake III server sent: adds, never replaces
 } q3file_t;
 
-static q3file_t     *q3_files;
-static int          q3_num_files, q3_max_files;
-static q3entry_t    *q3_hash[Q3S_HASH_SIZE];
-static int          q3_num_shaders;
-static bool         q3_loaded;
+// Two indexes: Quake III's scripts and Enemy Territory's. The two games give
+// different shaders the same names (scripts/common.shader, textures/common/*),
+// and only one game's scripts are on the path at a time (files.c FS_SEARCH_ET),
+// so each is read under its own mode and kept: going from one game's map to
+// the other's frees nothing, and a pointer handed out stays good.
+typedef struct {
+    q3file_t    *files;
+    int         num_files, max_files;
+    q3entry_t   *hash[Q3S_HASH_SIZE];
+    int         num_shaders;
+    bool        loaded;
+} q3universe_t;
+
+static q3universe_t q3_universe[2];     // [1]: Enemy Territory's (FS_ETMode)
+
+#define Q3U             (&q3_universe[FS_ETMode() ? 1 : 0])
+#define q3_files        (Q3U->files)
+#define q3_num_files    (Q3U->num_files)
+#define q3_max_files    (Q3U->max_files)
+#define q3_hash         (Q3U->hash)
+#define q3_num_shaders  (Q3U->num_shaders)
+#define q3_loaded       (Q3U->loaded)
 
 /*
 ===============================================================================
@@ -766,7 +784,10 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
         if (!strcmp(tok, "}"))
             return;
 
-        if (!Q_stricmp(tok, "map") || !Q_stricmp(tok, "clampmap")) {
+        // (mapNoComp, animMapNoComp: Enemy Territory's image for when textures
+        // are not compressed, which they never are here; mapComp and
+        // animMapComp, the compressed ones, fall through and are skipped)
+        if (!Q_stricmp(tok, "map") || !Q_stricmp(tok, "clampmap") || !Q_stricmp(tok, "mapnocomp")) {
             if (!Q_stricmp(tok, "clampmap"))
                 stage->clamp = true;
             tok = q3_parse(text, false);
@@ -775,7 +796,11 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
             else if (!Q_stricmp(tok, "$whiteimage"))
                 stage->white = true;
             Q_strlcpy(stage->map, tok, sizeof(stage->map));
-        } else if (!Q_stricmp(tok, "animmap")) {
+        } else if (!Q_stricmp(tok, "animmap") || !Q_stricmp(tok, "animmapnocomp")) {
+            if (stage->frames) {
+                Z_Free(stage->frames);
+                stage->num_frames = 0;
+            }
             stage->anim_freq = parse_float(text);
             stage->frames = Z_TagMallocz(sizeof(*stage->frames) * Q3S_MAX_ANIMFRAMES, TAG_GENERAL);
             while (1) {
@@ -921,6 +946,15 @@ static void q3_analyze(q3shader_t *s)
         if (st->env_map)
             continue;
 
+        /* A stage that only darkens what is behind it (GL_ZERO ...), over a
+           glow already found and no colour yet: the rim of Enemy Territory's
+           rain rings (models/foliage/raincircle*: sprites/wake.tga added, then
+           the same image turned round and subtracted). It is no colour of the
+           surface's own - taken for one, radar's puddles were squares of white
+           blocks. Alone or first it still is one (dark_cutout, below). */
+        if (st->src_blend == Q3BF_ZERO && s->emissive_stage >= 0 && s->diffuse_stage < 0)
+            continue;
+
         any_solid = true;
 
         if (s->diffuse_stage < 0) {
@@ -1009,6 +1043,33 @@ static void q3_analyze(q3shader_t *s)
         }
         if (all_add && (flare || (beam && (s->surface_flags & Q3_SURF_NONSOLID))))
             s->fake_effect = true;
+    }
+
+    /* A HAZE SHEET (Enemy Territory; etl_adlernest's _fog_yellow and _fog_grey
+       over the pit under the bridge): a sheet nothing collides with, see-
+       through, whose first image fades by the map's vertex alpha - mist painted
+       in the air, thinning to nothing at its edges. Like the flares above it is
+       the rasteriser's stand-in for something the path tracer has for real
+       (the map's fog); drawn, it was a bright slab of cloud (Nick, 2026-12-09:
+       "water is also not rendered well in etl_adlernest" - the map has none). */
+    /* (2026-12-10: DRAWN AGAIN by default, map_q3_haze_sheets 1. The bright
+       slab was the light of the day before - with the game's own light
+       arithmetic (pt_light_exact, tm_gamma_encoded) the sheet comes out as the
+       game shows it, an orange glow over the pit: the pit's floor 93 73 65
+       against the game's 96 88 81, and 22 23 19 without it; the view 0.99 of
+       the game's brightness against 0.93. Of the 16 maps' 96 views it changes
+       that one and a strip of etl_bergen's sea. 0 = not drawn, as on the 9th.) */
+    if (s->translucent && !s->alpha_test && (s->surface_flags & Q3_SURF_NONSOLID) &&
+        !(s->content_flags & Q3_CONTENTS_SOLID) && !Cvar_Get("map_q3_haze_sheets", "1", 0)->integer) {
+        for (int i = 0; i < s->num_stages; i++) {
+            const q3stage_t *st = &s->stages[i];
+            if (st->lightmap || st->white || st->video || !st->map[0])
+                continue;
+            if ((st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX) &&
+                (st->blend == Q3BLEND_ADD || st->blend == Q3BLEND_BLEND))
+                s->fake_effect = true;
+            break;
+        }
     }
 
     // Nothing to draw: no colour, no glow - and no reflection map either. A
@@ -1171,17 +1232,82 @@ static q3shader_t *parse_shader(const q3entry_t *e)
         } else if (!Q_stricmp(tok, "q3map_lightimage")) {
             tok = q3_parse(&text, false);
             Q_strlcpy(s->light_image, tok, sizeof(s->light_image));
-        } else if (!Q_stricmp(tok, "q3map_sun")) {
+        } else if (!Q_stricmp(tok, "q3map_sun") || !Q_stricmp(tok, "q3map_sunext")) {
+            // q3map_sunExt is q3map_sun with two more numbers. An Enemy
+            // Territory sky often has both - the sunExt that lit the map and a
+            // q3map_sun of strength 0 kept for the sun's flare - and a
+            // compiler takes every one as a sun of its own: the brightest is
+            // the one here, whichever line comes first.
+            const bool ext = !Q_stricmp(tok, "q3map_sunext");
             vec3_t c;
+            float intensity, degrees, elevation, deviance = 0.f;
+            int samples = 0;
             c[0] = parse_float(&text);
             c[1] = parse_float(&text);
             c[2] = parse_float(&text);
             VectorNormalize(c);
-            VectorCopy(c, s->sun_color);
-            s->sun_intensity = parse_float(&text);
-            s->sun_degrees = parse_float(&text);
-            s->sun_elevation = parse_float(&text);
+            intensity = parse_float(&text);
+            degrees = parse_float(&text);
+            elevation = parse_float(&text);
+            if (ext) {
+                deviance = parse_float(&text);
+                samples = (int)parse_float(&text);
+            }
+            // every sun's light on level ground, for the suns that are not
+            // the brightest (a moon's fill light, a second sun): q3stages.c
+            // counts them with the sky's light
+            if (intensity > 0.f && elevation > 0.f)
+                s->sun_ground += max(c[0], max(c[1], c[2])) * intensity * sinf(elevation * (float)M_PI / 180.f);
+            if (!s->has_sun || intensity > s->sun_intensity) {
+                VectorCopy(c, s->sun_color);
+                s->sun_intensity = intensity;
+                s->sun_degrees = degrees;
+                s->sun_elevation = elevation;
+                s->sun_deviance = deviance;
+                s->sun_samples = samples;
+            }
             s->has_sun = true;
+        } else if (!Q_stricmp(tok, "q3map_skylight")) {
+            const float amount = parse_float(&text);
+            parse_float(&text);     // the compiler's sample count
+            s->sky_light = max(s->sky_light, amount);
+        } else if (!Q_stricmpn(tok, "implicit", 8)) {
+            if (!Q_stricmp(tok, "implicitBlend"))
+                s->implicit = Q3IMPLICIT_BLEND;
+            else if (!Q_stricmp(tok, "implicitMask"))
+                s->implicit = Q3IMPLICIT_MASK;
+            else
+                s->implicit = Q3IMPLICIT_MAP;
+            tok = q3_parse(&text, false);
+            if (tok[0] && strcmp(tok, "-"))
+                Q_strlcpy(s->implicit_map, tok, sizeof(s->implicit_map));
+            else
+                s->implicit_map[0] = 0;     // the shader's own name
+        } else if (!Q_stricmp(tok, "fogvars") || !Q_stricmp(tok, "skyfogvars") || !Q_stricmp(tok, "waterfogvars")) {
+            q3etfog_t *fog = &s->et_fog[!Q_stricmp(tok, "fogvars") ? Q3ETFOG_MAP :
+                                        !Q_stricmp(tok, "skyfogvars") ? Q3ETFOG_SKY : Q3ETFOG_WATER];
+            vec3_t c;
+            int n = 0;
+            while (n < 3) {
+                tok = q3_parse(&text, false);
+                if (!tok[0])
+                    break;
+                if (!strcmp(tok, "(") || !strcmp(tok, ")"))
+                    continue;
+                c[n++] = (float)atof(tok[0] == '(' ? tok + 1 : tok);
+            }
+            if (n == 3) {
+                tok = q3_parse(&text, false);
+                if (!strcmp(tok, ")"))
+                    tok = q3_parse(&text, false);
+                if (tok[0]) {
+                    VectorCopy(c, fog->color);
+                    fog->value = (float)atof(tok);
+                    fog->set = true;
+                }
+            }
+        } else if (!Q_stricmp(tok, "polygonoffset")) {
+            s->polygon_offset = true;
         } else if (!Q_stricmp(tok, "skyparms")) {
             tok = q3_parse(&text, false);
             if (strcmp(tok, "-"))
@@ -1231,6 +1357,36 @@ static q3shader_t *parse_shader(const q3entry_t *e)
         }
 
         skip_rest_of_line(&text);
+    }
+
+    // Enemy Territory's implicit mapping (its SetImplicitShaderStages): one
+    // stage of one image, in place of whatever stages the script has - a sky
+    // and a fog volume are the two it leaves alone.
+    if (s->implicit && !s->sky && !(s->content_flags & Q3_CONTENTS_FOG)) {
+        q3stage_t *stage = &s->stages[0];
+
+        for (int i = 0; i < s->num_stages; i++)
+            if (s->stages[i].frames)
+                Z_Free(s->stages[i].frames);
+        memset(s->stages, 0, sizeof(s->stages));
+        s->num_stages = 1;
+
+        Q_strlcpy(stage->map, s->implicit_map[0] ? s->implicit_map : s->name, sizeof(stage->map));
+        stage->scale[0] = stage->scale[1] = 1.f;
+        stage->blend = Q3BLEND_OPAQUE;
+        stage->src_blend = Q3BF_NONE;
+        stage->dst_blend = Q3BF_NONE;
+        if (s->implicit == Q3IMPLICIT_MASK) {
+            stage->alpha_test = true;
+            stage->alpha_func = Q3ALPHA_GE128;
+        } else if (s->implicit == Q3IMPLICIT_BLEND) {
+            stage->src_blend = Q3BF_SRC_ALPHA;
+            stage->dst_blend = Q3BF_ONE_MINUS_SRC_ALPHA;
+            stage->blend = Q3BLEND_BLEND;
+        }
+        // masked and blended ones are two sided unless the script says otherwise
+        if (s->implicit != Q3IMPLICIT_MAP && s->cull == Q3CULL_FRONT)
+            s->cull = Q3CULL_NONE;
     }
 
     q3_analyze(s);
@@ -1336,6 +1492,17 @@ static void Q3Shader_Print_f(void)
                    s->sun_color[2], s->sun_intensity, s->sun_degrees, s->sun_elevation);
     if (s->has_fog)
         Com_Printf("  fog (%g %g %g) distance %g\n", s->fog_color[0], s->fog_color[1], s->fog_color[2], s->fog_distance);
+    if (s->has_sun && s->sun_samples)
+        Com_Printf("  sunExt: deviance %g, %d samples\n", s->sun_deviance, s->sun_samples);
+    if (s->implicit)
+        Com_Printf("  implicit %s '%s'\n", s->implicit == Q3IMPLICIT_MASK ? "mask" :
+                   s->implicit == Q3IMPLICIT_BLEND ? "blend" : "map", s->implicit_map[0] ? s->implicit_map : "-");
+    for (int i = 0; i < Q3ETFOG_COUNT; i++)
+        if (s->et_fog[i].set)
+            Com_Printf("  %s (%g %g %g) %g\n", i == Q3ETFOG_MAP ? "fogvars" : i == Q3ETFOG_SKY ? "skyfogvars" : "waterfogvars",
+                       s->et_fog[i].color[0], s->et_fog[i].color[1], s->et_fog[i].color[2], s->et_fog[i].value);
+    if (s->polygon_offset)
+        Com_Printf("  polygonOffset\n");
     for (int i = 0; i < s->num_stages; i++) {
         const q3stage_t *st = &s->stages[i];
         Com_Printf("  stage %d: %s  blend %s%s%s%s%s  scroll %g %g  scale %g %g\n", i, st->map,

@@ -188,6 +188,26 @@ typedef struct {
     vec3_t      move;               // move: the direction and scale
 } q3deform_t;
 
+enum {
+    Q3IMPLICIT_NONE,
+    Q3IMPLICIT_MAP,     // opaque
+    Q3IMPLICIT_MASK,    // alpha tested at 0.5, two sided
+    Q3IMPLICIT_BLEND    // alpha blended, two sided
+};
+
+enum {
+    Q3ETFOG_MAP,        // fogvars
+    Q3ETFOG_SKY,        // skyfogvars
+    Q3ETFOG_WATER,      // waterfogvars
+    Q3ETFOG_COUNT
+};
+
+typedef struct {
+    bool        set;
+    vec3_t      color;
+    float       value;
+} q3etfog_t;
+
 typedef struct q3shader_s {
     char        name[MAX_QPATH];    // lower case, no extension
     char        file[MAX_QPATH];    // the script it came from, "" for an implicit shader
@@ -217,6 +237,28 @@ typedef struct q3shader_s {
     bool        has_fog;            // fogparms
     vec3_t      fog_color;
     float       fog_distance;
+
+    // Enemy Territory's own (its tr_shader.c), read for one of its maps.
+    // implicitMap / implicitMask / implicitBlend: the shader draws one image
+    // - the one named, or the shader's own name for "-" - opaque, alpha tested
+    // or alpha blended, in place of any stages (parse_shader makes that stage).
+    int         implicit;           // Q3IMPLICIT_*
+    char        implicit_map[MAX_QPATH];
+    // q3map_sunExt's last two numbers: how wide the sun is, in degrees, and
+    // how many samples the compiler took of it (0 when it was a q3map_sun)
+    float       sun_deviance;
+    int         sun_samples;
+    // q3map_skylight "amount iterations": the light the compiler had the sky
+    // itself cast, in q3map_sun's units, summed over the whole dome. Every
+    // Enemy Territory sky has one, and it is a large share of the map's light
+    // (fueldump: sun 200, sky 85).
+    float       sky_light;
+    float       sun_ground;         // every q3map_sun's light on level ground together (brightest channel x sin elevation)
+    // fogvars, skyfogvars, waterfogvars "( r g b ) value": the map's fog, the
+    // sky's, and under water. Kept, not drawn yet. A value above 1 is the
+    // distance at which the fog is solid, anything else a density.
+    q3etfog_t   et_fog[Q3ETFOG_COUNT];
+    bool        polygon_offset;     // polygonOffset: a decal lying on a wall
 
     bool        deform_autosprite;  // autosprite / autosprite2
     bool        deform_wave;        // wave / bulge / move / normal
@@ -255,6 +297,11 @@ typedef struct q3shader_s {
 
 // Quake III's waveform tables, for evaluating a q3wave_t at a time in seconds.
 float Q3Shader_EvalWave(const q3wave_t *wave, float time);
+
+// An Enemy Territory map's see-through liquid, drawn by its own stages and not
+// as the engine's water (bsp_q3.c A LIQUID BY ITS STAGES).
+bool BSP_Q3_LiquidByStages(const q3shader_t *sh);
+bool BSP_Q3_GlassByStages(const q3shader_t *sh);
 
 // True if a "deformVertexes move" carries the whole surface somewhere over time
 // (the flying skull lamps bob this way).

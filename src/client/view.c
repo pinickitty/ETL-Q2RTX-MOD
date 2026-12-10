@@ -288,6 +288,16 @@ void V_SetLightCarried(void)
 	r_dlights[r_numdlights - 1].carried = true;
 }
 
+// the light most recently added falls off in a straight line and ends at this
+// distance (dlight_t.reach)
+void V_SetLightReach(float reach)
+{
+	if (r_numdlights <= 0)
+		return;
+
+	r_dlights[r_numdlights - 1].reach = max(reach, 0.f);
+}
+
 // whether the game's trigger_flashlight state says the light is on
 static bool V_MapFlashlight(void)
 {
@@ -848,6 +858,20 @@ void V_RenderView(void)
        rather than cl.refdef because an invalid frame skips the block above and
        leaves cl.refdef holding the previous frame's flags. */
     waterLevel = (cl.frame.ps.rdflags & RDF_UNDERWATER) ? 3 : 0;
+
+    /* A LEVELSHOT'S CAMERA IS NOT THE PLAYER (2026-12-09). The flag above is the
+       game's test at the player's eye, and a levelshot looks from the map's
+       camera while the player stands wherever the game put them: on battery
+       that is sometimes a spawn point in the sea, and the picture of the beach
+       came out as seen from under water - brown, fogged - in about one run in
+       two. Under water is where the camera is; and the player's screen tint
+       (damage, a powerup, the sea) is no part of the picture. */
+    if (CL_LevelshotActive()) {
+        const bool under = cl.bsp && (CL_PointContents(cl.refdef.vieworg) & MASK_WATER);
+        waterLevel = under ? 3 : 0;
+        cl.refdef.rdflags = (cl.refdef.rdflags & ~RDF_UNDERWATER) | (under ? RDF_UNDERWATER : 0);
+        Vector4Clear(cl.refdef.blend);
+    }
 
     CPUPROF_END(VIEW_PREP);
 

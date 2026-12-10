@@ -104,6 +104,22 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // per-map overrides of the menu knobs, not new defaults.
 
 #include "client.h"
+#include "common/q3shader.h"
+
+/*
+ENEMY TERRITORY's MAP FOG (2026-12-09). Its worldspawn "_fog" names a shader
+whose fogparms give the map's fog: a colour, and the distance at which nothing
+shows through ("( 0.6 0.6 0.6 ) 2560" on railgun; six of the sixteen maps looked
+at have one). ET drew it as linear fog from the eye to that distance. Here it is
+the plain distance fog below, 1 - exp(-(density / 64 * depth)^2), with the
+density that is 95% there at that distance: 64 * sqrt(3) / distance.
+
+  cl_et_fog   how much of it: 1 = as the map says, 0 = none, 0.5 = half as dense
+
+"farplanedist" and "fogclip" (radar, railgun) are where ET stopped drawing, to
+save work behind fog nothing shows through. Not read: nothing is culled here.
+*/
+static cvar_t   *cl_et_fog;
 
 typedef struct {
     bool    valid;
@@ -233,6 +249,7 @@ static bool CL_ParseWorldspawnFog(const char *data, mapfog_t *out)
     int         q1n = 0, q1edn = 0;
     bool        got_sky = false;
     char        q1info[MAX_QPATH] = "";
+    char        etfog[MAX_QPATH] = "";
 
     memset(out, 0, sizeof(*out));
 
@@ -270,6 +287,7 @@ static bool CL_ParseWorldspawnFog(const char *data, mapfog_t *out)
             q1n = sscanf(token, "%f %f %f %f", &q1fog[0], &q1fog[1], &q1fog[2], &q1fog[3]);
         } else if (!strcmp(key, "_fog")) {
             q1edn = sscanf(token, "%f %f %f %f", &q1edfog[0], &q1edfog[1], &q1edfog[2], &q1edfog[3]);
+            Q_strlcpy(etfog, token, sizeof(etfog));     // Enemy Territory: a shader's name
         } else if (!Q_stricmp(key, "_skyfog")) {
             q1skyfog = atof(token);
         } else if (!strcmp(key, "fog_info_entity")) {
@@ -311,6 +329,27 @@ static bool CL_ParseWorldspawnFog(const char *data, mapfog_t *out)
         }
         if (got_any && !got_sky && q1skyfog >= 0)
             out->sky_factor = q1skyfog;
+    }
+
+    // Enemy Territory's (ENEMY TERRITORY's MAP FOG, above)
+    // (not when the map's fog is there as a fog over the whole map, drawn in
+    // its own colour as the game draws it: bsp_q3.c build_fog_volumes)
+    bool et_whole_map = false;
+    for (int i = 0; cl.bsp && i < cl.bsp->numfogvolumes; i++)
+        if (cl.bsp->fogvolumes[i].sky)
+            et_whole_map = true;
+    if (is_world && !got_any && cl.bsp && cl.bsp->et && etfog[0] && cl_et_fog->value > 0.0f && !et_whole_map) {
+        const q3shader_t *sh = Q3Shader_Find(etfog);
+
+        if (sh && sh->has_fog && sh->fog_distance > 5.0f) {
+            out->density = 64.0f * 1.7320508f / sh->fog_distance * cl_et_fog->value;
+            VectorCopy(sh->fog_color, out->color);
+            got_any = true;
+            Com_Printf("Enemy Territory map fog: %s, colour %.2f %.2f %.2f, opaque at %.0f units\n", etfog,
+                       sh->fog_color[0], sh->fog_color[1], sh->fog_color[2], sh->fog_distance);
+        } else {
+            Com_WPrintf("Enemy Territory map fog: shader %s %s\n", etfog, sh ? "has no fogparms" : "not found");
+        }
     }
 
     mapfog_finish(out);
@@ -831,6 +870,9 @@ void CL_InitMapFog(void)
     // The rerelease's own fog rules and its trigger_fogs - see the notes at
     // the top of the file. Read every frame, so it switches live.
     cl_fog_rerelease = Cvar_Get("cl_fog_rerelease", "0", CVAR_ARCHIVE);
+
+    // Enemy Territory's worldspawn fog (ENEMY TERRITORY's MAP FOG, above); read as a map loads
+    cl_et_fog = Cvar_Get("cl_et_fog", "1", CVAR_ARCHIVE);
 
     // Quake 1's FitzQuake fog command, as MG1's progs send it
     Cmd_AddCommand("q1fog", CL_Q1Fog_f);

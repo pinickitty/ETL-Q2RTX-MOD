@@ -126,6 +126,12 @@ qhandle_t FS_EasyOpenFile(char *buf, size_t size, unsigned mode,
 bool    FS_AddDownloadedPak(const char *path);
 bool    FS_FromDownloadedPak(const char *path);
 
+// Wolfenstein: Enemy Territory's data (<basedir>/etmain) takes Quake III's
+// place on the path while one of its maps is the current one (files.c
+// FS_SEARCH_ET). FS_SetETMode returns the setting it replaced.
+bool    FS_SetETMode(bool on);
+bool    FS_ETMode(void);
+
 #define FS_FileExistsEx(path, flags) \
     (FS_LoadFileEx(path, NULL, flags, TAG_FREE) != Q_ERR(ENOENT))
 #define FS_FileExists(path) \

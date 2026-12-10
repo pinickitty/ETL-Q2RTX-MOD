@@ -69,6 +69,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 //
 
 #include "client.h"
+#include "common/q3shader.h"
+#include "format/bsp3.h"       // Q3_SURF_SKY: the map file read again for its lightmaps (CL_ETBakeFill)
 
 // cdynamiclight_t lives in client.h now, because the light editor adopts these
 // and has to see them. Read the comment on the typedef there first.
@@ -180,6 +182,7 @@ typedef struct {
     float   angle;
     float   q3_light;       // Quake III "light" - and Quake 1's
     float   q3_radius;      // Quake III spotlight radius at its target
+    float   et_scale;       // Enemy Territory corona "scale" (the flare's size)
     int     style;
     int     q1_style;       // Quake 1 "style": 1-31 animate, 32+ the game switches
     int     spawnflags;
@@ -219,9 +222,170 @@ static bool CL_IsQ1KexLight(const entkeys_t *ent)
     return !strcmp(ent->classname, "dynamiclight") || ent->q1_shadowlight;
 }
 
+/*
+ENEMY TERRITORY's LAMPS (2026-12-09). Its compiler (q3map2 from 2.3.34) leaves
+no "light" entity in the map - none in any of the 16 looked at - so the lights
+that lit its lightmaps are gone. What mappers left standing on nearly every
+lamp is a "corona", the flare sprite: a place and a colour ("_color", "scale"
+for the flare's size), 40 to 233 a map on 14 of 16. And a few "dlight", a light
+the map script switches or flickers ("_color", a style string). Both come in
+here as a Quake III light would, dormant like the rest (cl_dynamic_lights; on
+for ET maps in baseq2/maps/et.cfg):
+
+  cl_et_corona_light   what a corona of scale 1 is as a Quake III "light"
+                       value (reach = sqrt(7500 * light / 32)); 0 = none.
+                       Scales with the corona's "scale", 0.5 to 3.
+  cl_et_dlight_light   the same for a dlight; 0 = none
+  cl_et_lamp_scale     brightness, times what a Quake III light of that value
+                       gets here. 20: at 1 a lamp did not show at all beside
+                       the sun and sky (etl_braundorf, etl_base); at 20 the
+                       red lamps under braundorf's roof and the lamps in
+                       etl_base's tunnel light what is near them. A starting
+                       value - not yet compared with the game's own pictures.
+  cl_et_lamp_radius    the emitter's size - a bulb, not a room
+
+The owner's RTX Remix build of ET: Legacy did the same (tr_rmx.c: every
+corona a sphere light of one fixed radiance, 150 x its colour, radius 6) and
+it was accepted in play there. A corona that starts off (spawnflag 1) or a
+dlight that does (spawnflag 2) is left out: nothing here switches them.
+*/
+static cvar_t   *cl_et_corona_light;
+static cvar_t   *cl_et_dlight_light;
+static cvar_t   *cl_et_lamp_scale;
+static cvar_t   *cl_et_lamp_radius;
+static cvar_t   *cl_et_corona_near;     // a corona this near a grid lamp is that lamp
+static int      et_coronas_lit;         // coronas that light on a map with grid lamps
+
+/* THE CORONAS AS THE GAME DRAWS THEM (2026-12-10; cl_et_corona_sprites, 0 =
+   off - NOT YET ADOPTED, see HANDOVER.md). Enemy Territory draws every corona
+   it can see as a wide, faint glow over the picture: gfx/misc/flare5.tga in
+   the corona's colour, added, its half size on screen the view's width x
+   (40 x scale / 640 + 8 / depth) - an eighth of the screen's width and more for
+   the usual scale 2 (renderer/tr_flares.c RB_RenderFlare, r_flareSize 40;
+   "flareshader" in scripts/_unsorted.shader). That glow is the warm haze
+   round every lamp in the game's pictures, and without it a wall behind a
+   lamp is half as bright as the game shows it (etl_warbell's hall: 64 51 36
+   in the game, 19 15 12 here, and the lightmap alone gives 36 28 21). 14 of
+   the 16 maps have 40 to 233 of them.
+   Drawn here as the game does, over everything when the corona's own place
+   can be seen from the eye: a flat sprite facing the eye, a little way along
+   the line to the corona, of that size on screen (the sprite pass's RF_DECAL
+   quad, refresh.h, adding its light). The value is how strong.
+   MEASURED, etl_warbell's hall from limbo camera 3 (evidence/trial/km_l0.03,
+   co0..co2): the game adds its glow in screen numbers - 30 levels right under
+   a lamp, 7 to 13 at fifty pixels - and this adds light, which on a dim wall
+   is far less at the glow's faint edge. With the image read as plain numbers
+   (cl_et_corona_srgb 0) and 0.03 here, the line under the lamp reads 121 115
+   74 55 44 35 29 against the game's 110 93 62 53 46 40 33; with the image
+   read as sRGB only the core can be matched (0.05). Out of doors on a dark
+   wall the same setting gives a street lamp a slightly wider glow than the
+   game's (goldrush). Over the 16 maps' six cameras it moves no view's
+   brightness by more than 0.02. With the game's own rules for which coronas
+   show (below; 03:25) radar's hanging lamps have no glow, as in the game;
+   battery's strip lamps (camera 4) still show four sharp stars where the
+   game shows two faint glows - the strength that fits warbell's hall is too
+   much there, so no one number is right yet. NOT DONE: the game's fade in
+   and out (a corona pops here), anything judged in motion, the exact sum in
+   screen numbers, the game's test that the corona is in the eye's PVS. To
+   switch on: mapcvar cl_et_corona_sprites 0.03 in maps/et.cfg. */
+#define MAX_ET_CORONAS  512
+static struct {
+    vec3_t  origin, color;
+    float   scale;
+} et_coronas[MAX_ET_CORONAS];
+static int          et_num_coronas;
+static qhandle_t    et_corona_image;
+static cvar_t       *cl_et_corona_sprites;
+static cvar_t       *cl_et_corona_far;      // cg_coronafardist
+
+static void CL_AddETCoronaSprites(void)
+{
+    const float strength = cl_et_corona_sprites ? cl_et_corona_sprites->value : 0.0f;
+
+    if (strength <= 0.0f || !et_num_coronas || !cl.bsp || !cl.bsp->et)
+        return;
+    if (!et_corona_image)
+        et_corona_image = R_RegisterImage("/gfx/misc/flare5.tga", IT_SPRITE,
+                                          Cvar_Get("cl_et_corona_srgb", "0", 0)->integer ? IF_SRGB : IF_NONE, NULL);
+    if (!et_corona_image)
+        return;
+
+    const float tan_half = tanf(DEG2RAD(max(cl.refdef.fov_x, 10.0f)) * 0.5f);
+    const float far_d = max(cl_et_corona_far->value, 64.0f);
+    const float sprite_depth = 32.0f;       // how far along the view the sprite stands
+
+    /* The eye. This runs before a camera that is not the player's is put in
+       (levelshot.c's limbo cameras, the free camera - view.c, after
+       CL_AddEntities): where the last frame was drawn from somewhere else,
+       that is the eye, a frame late, which a camera standing still does not
+       show. */
+    vec3_t eye, eye_forward, eye_right, eye_up;
+    if (DistanceSquared(cl.render_vieworg, cl.refdef.vieworg) > 64.0f * 64.0f) {
+        VectorCopy(cl.render_vieworg, eye);
+        AngleVectors(cl.render_viewangles, eye_forward, eye_right, eye_up);
+    } else {
+        VectorCopy(cl.refdef.vieworg, eye);
+        VectorCopy(cl.v_forward, eye_forward);
+        VectorCopy(cl.v_right, eye_right);
+        VectorCopy(cl.v_up, eye_up);
+    }
+    /* Which of them the game draws (ET: Legacy cgame cg_draw.c
+       CG_DrawClientCoronas, renderer tr_flares.c RB_AddFlare): within
+       cg_coronafardist, inside the cone of half the view's width about its
+       middle, its own place on the screen, and NOTHING solid on the line from
+       the eye - a corona set inside its lamp's shade is never seen (radar's
+       hanging lamps have no glow in the game). */
+    const float cone = cosf(DEG2RAD(max(cl.refdef.fov_x, 10.0f)) * 0.5f);
+    const float tan_half_y = tanf(DEG2RAD(max(cl.refdef.fov_y, 10.0f)) * 0.5f);
+
+    for (int i = 0; i < et_num_coronas; i++) {
+        vec3_t  to;
+        trace_t tr;
+
+        VectorSubtract(et_coronas[i].origin, eye, to);
+        const float d = VectorNormalize(to);
+        const float along = DotProduct(to, eye_forward);
+        const float depth = d * along;
+        if (d > far_d || depth < 16.0f || along <= cone)
+            continue;
+        if (fabsf(DotProduct(to, eye_right)) > along * tan_half || fabsf(DotProduct(to, eye_up)) > along * tan_half_y)
+            continue;       // its own place is off the screen
+        CM_BoxTrace(&tr, eye, et_coronas[i].origin, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+        if (tr.fraction < 1.0f)
+            continue;
+
+        entity_t e;
+        memset(&e, 0, sizeof(e));
+        VectorMA(eye, sprite_depth / along, to, e.origin);
+        VectorCopy(e.origin, e.oldorigin);
+        e.flags = RF_FLARE | RF_DECAL;
+        e.skinnum = DECAL_ADD;
+        e.frame = et_corona_image;
+        // half its size, of the view's width, taken to the sprite's depth
+        e.scale = 2.0f * sprite_depth * tan_half * ((40.0f * et_coronas[i].scale) / 640.0f + 8.0f / depth);
+        e.alpha = strength;
+        // (the sprite pass's packing: red in the top byte - refresh.h r_quad_t)
+        e.rgba.u8[3] = (byte)(min(max(et_coronas[i].color[0], 0.0f), 1.0f) * 255.0f);
+        e.rgba.u8[2] = (byte)(min(max(et_coronas[i].color[1], 0.0f), 1.0f) * 255.0f);
+        e.rgba.u8[1] = (byte)(min(max(et_coronas[i].color[2], 0.0f), 1.0f) * 255.0f);
+        e.rgba.u8[0] = 255;
+        // facing the eye: the quad's normal back along the line
+        e.angles[YAW] = RAD2DEG(atan2f(-to[1], -to[0]));
+        e.angles[PITCH] = RAD2DEG(asinf(min(max(to[2], -1.0f), 1.0f)));
+        V_AddEntity(&e);
+    }
+}
+
+static bool CL_IsETLamp(const entkeys_t *ent)
+{
+    return cl.bsp && cl.bsp->et && (!strcmp(ent->classname, "corona") || !strcmp(ent->classname, "dlight"));
+}
+
 static bool CL_IsDynamicLightEntity(const entkeys_t *ent)
 {
     if (!strcmp(ent->classname, "dynamic_light"))
+        return true;
+    if (CL_IsETLamp(ent))
         return true;
     if (cl.bsp && cl.bsp->q1)
         return CL_IsQ1KexLight(ent) ||
@@ -247,6 +411,7 @@ static bool CL_ParseEntityBlock(const char **data, entkeys_t *out)
     out->intensity = 1.0f;
     out->q3_light = 300.0f;     // q3map's default
     out->q3_radius = 64.0f;
+    out->et_scale = 1.0f;
     // 0 is a real volumetric scale ("lights the room, makes no fog"), so the
     // memset above cannot stand in for "the map did not say"
     out->vol_scale = LIGHT_VOLUMETRIC_SCALE_UNSET;
@@ -315,6 +480,8 @@ static bool CL_ParseEntityBlock(const char **data, entkeys_t *out)
             out->q3_light = atof(token);
         else if (!strcmp(key, "radius"))
             out->q3_radius = atof(token);
+        else if (!strcmp(key, "scale"))
+            out->et_scale = atof(token);
     }
 
     return true;
@@ -357,6 +524,1187 @@ static void CL_Q3LightKeys(entkeys_t *ent, const namedent_t *named, int num_name
 }
 
 /*
+ENEMY TERRITORY's LAMPS FROM ITS LIGHT GRID (2026-12-09). Nick, on the first
+pictures with the sky's own light in: interiors far too dark beside the game's.
+The mapper's lights are compiled out of an ET map (ENEMY TERRITORY's LAMPS
+above), and a corona only says where a lamp's flare is drawn - not how bright
+the lamp was, and most lights have no corona. What the compiler did leave is the
+light grid (bsp_q3.c): every 64 x 64 x 128 units, how much directed light
+arrives (0..255, the units of q3map_sun) and from which way. Around a lamp
+those directions point at it and the light peaks beside it, so the lamps are
+found again from the grid:
+
+  * a grid point brighter than its 26 neighbours is next to a light;
+  * the light is where its direction and its neighbours' meet (least squares
+    over the rays). Rays that do not meet near by are the sun's or the sky's -
+    parallel - and no lamp is made of them;
+  * its strength is what it takes to give those points the light they have, by
+    the inverse square: light x distance squared, the middle value of them;
+  * a light found against the open sky is the sky itself coming through an
+    opening, unless it is well over the light the open ground gets (a lamp on a
+    pole, at night).
+
+  cl_et_grid_lamps        1: on (and coronas give no light of their own - they
+                          are these same lamps); 0: coronas as before
+  cl_et_grid_lamp_scale   brightness, on the scale that makes a lamp give the
+                          light the grid recorded (the sun's: pt_q3_sun_scale)
+  cl_et_grid_lamp_min     the least directed light (0..255) a lamp is made for
+  cl_et_grid_lamp_list    1: list a map's lamps as it loads
+
+Limits: one lamp for each peak, so a row of lamps closer together than the
+grid comes out as one; a surface that glows (a lit window, a strip light) comes
+out as a point; at most ET_GRID_LAMPS_MAX, the strongest.
+
+THE FALLOFF (found 2026-12-09; put right the same day: "THE FALLOFF: LINEAR,
+WITH A REACH" below, dlight_t.reach). What was wrong: an Enemy Territory
+"light" is LINEAR unless its "nonlinear" box is ticked (the game's entity
+definition, g_misc.c; q3map2's wolf defaults): what it gives at a distance is
+about its light value less the distance, and nothing at all beyond that. A lamp
+here is a sphere light, which falls off with the square of the distance and
+never ends, made as strong as the grid's points nearest it ask. So it is too
+weak close by and lights everything beyond its real reach: etl_beach's 31 wall
+lights (about 400 each, 384 apart) together lit the whole beach a third too
+bright - ground 50 on screen where the game shows 37, and 37 with them off.
+A lamp the grid's points agree is linear is now a light with a reach (shader
+light_sampling.h sphere_light_reach). Not done: a linear light has no angle
+term either unless its "angle" box is ticked - a wall side-on to it is lit as
+one facing it - where a sphere light's falls with the cosine.
+  cl_et_grid_lamp_linear  0: every lamp inverse square, as before
+*/
+#define ET_GRID_LAMPS_MAX   256
+#define ET_GRID_LAMPS_FOUND 4096
+
+typedef struct {
+    vec3_t  origin, color;
+    float   strength;       // the light arriving (0..255) x distance squared
+    float   reach;          // a linear lamp's: its light less the distance, none beyond this; 0 = inverse square
+} et_grid_lamp_t;
+
+static cvar_t   *cl_et_grid_lamps;
+static cvar_t   *cl_et_grid_lamp_scale;
+static cvar_t   *cl_et_grid_lamp_min;
+
+static et_grid_lamp_t   et_grid_lamps[ET_GRID_LAMPS_MAX];
+static int              et_num_grid_lamps;
+
+// the grid's point there; NULL outside the grid or in solid (all 0)
+static const byte *et_grid_at(const bsp_t *bsp, int x, int y, int z)
+{
+    const int *b = bsp->q3_lightgrid_bounds;
+
+    if (x < 0 || y < 0 || z < 0 || x >= b[0] || y >= b[1] || z >= b[2])
+        return NULL;
+    const byte *g = bsp->q3_lightgrid + 8 * ((size_t)x + (size_t)y * b[0] + (size_t)z * b[0] * b[1]);
+    return (g[0] | g[1] | g[2] | g[3] | g[4] | g[5]) ? g : NULL;
+}
+
+static inline int et_grid_light(const byte *g)
+{
+    return max(g[3], max(g[4], g[5]));
+}
+
+// the way the light comes from (the game's R_SetupEntityLightingGrid)
+static void et_grid_dir(const byte *g, vec3_t d)
+{
+    const float lat = g[7] * (2.0f * M_PI / 256.0f), lng = g[6] * (2.0f * M_PI / 256.0f);
+
+    d[0] = cosf(lat) * sinf(lng);
+    d[1] = sinf(lat) * sinf(lng);
+    d[2] = cosf(lng);
+}
+
+// whether a ray from there ends on the sky, or leaves the map
+static bool et_ray_sky(const vec3_t from, const vec3_t dir)
+{
+    trace_t tr;
+    vec3_t end;
+
+    VectorMA(from, 16384.0f, dir, end);
+    CM_BoxTrace(&tr, from, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+    if (tr.startsolid || tr.allsolid)
+        return false;
+    return tr.fraction >= 1.0f || (tr.surface && (tr.surface->flags & SURF_SKY));
+}
+
+// how far along a ray the sky is; -1 = it ends on something else
+static float et_sky_dist(const vec3_t from, const vec3_t dir)
+{
+    trace_t tr;
+    vec3_t end;
+
+    VectorMA(from, 16384.0f, dir, end);
+    CM_BoxTrace(&tr, from, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+    if (tr.startsolid || tr.allsolid)
+        return -1.0f;
+    if (tr.fraction >= 1.0f || (tr.surface && (tr.surface->flags & SURF_SKY)))
+        return tr.fraction * 16384.0f;
+    return -1.0f;
+}
+
+static int et_grid_lamp_cmp(const void *a, const void *b)
+{
+    const float sa = ((const et_grid_lamp_t *)a)->strength, sb = ((const et_grid_lamp_t *)b)->strength;
+
+    return sa < sb ? 1 : sa > sb ? -1 : 0;
+}
+
+static int et_float_cmp(const void *a, const void *b)
+{
+    const float fa = *(const float *)a, fb = *(const float *)b;
+
+    return fa < fb ? -1 : fa > fb ? 1 : 0;
+}
+
+/* THE BAKE AS FILL LIGHT (refresh/vkpt/q3stages.c, the same heading). The
+   light grid as three pictures for the renderer: the light the compiler
+   added to every surface (the worldspawn's "ambient" and "_floodlight",
+   bsp_q3.c; x cl_et_add_light), each point's directed light (x
+   cl_et_fill_direct; twice the compiler's units, so 128 = full light) and
+   the way the directed light comes from. A point out of doors gives no
+   directed light: the sun's, the sky's and a yard lamp's are traced, and
+   their shadows are sharper than a 64 unit grid. Points in a wall are empty;
+   they take what the points next to them have, twice over, so a surface
+   between a lit point and a wall is not darkened by the wall.
+   (Not the grid's ambient light: on every map it is the same at every
+   point, the worldspawn's "_mingridlight" - 48 to 64 on the game's own maps,
+   25 on the remade ones - a floor for players, which no wall got. As fill
+   it took the shadows out of oasis and goldrush.) */
+static cvar_t *cl_et_fill_directed;
+
+// A lamp's colour is in the compiler's numbers. Where the renderer puts the
+// game's curve on the composed light (pt_q3_light_compose, q3stages.c) a
+// light keeps its colour as light, so the colour goes through the curve here.
+static void et_colour_as_light(vec3_t c)
+{
+    const float curve = Cvar_VariableValue("pt_q3_light_curve");
+    const float peak = max(c[0], max(c[1], c[2]));
+
+    if (curve <= 0.f || peak <= 0.f || Cvar_VariableValue("pt_q3_light_compose") <= 0.f)
+        return;
+    for (int i = 0; i < 3; i++)
+        c[i] = powf(max(c[i], 0.f) / peak, curve) * peak;
+}
+
+/* Whether a grid point is out of doors: the sky is to be seen from it straight
+   up, the way its light comes from, toward the map's sun, or one of twelve ways
+   round the sky. Its directed light is then the sun's or the sky's (or a yard
+   lamp's), all traced; its ambient light alone is fill. This asked only the
+   way the light comes from, and a sunlit point by a wall, whose light comes
+   from between the sun and straight up, was taken as lit by a lamp: the sun's
+   light as fill, on every side of it - oasis's and goldrush's shadows went. */
+static bool et_grid_sees_sky(const vec3_t p, const vec3_t way, const float *sun_dir)
+{
+    static const vec3_t up = { 0.f, 0.f, 1.f };
+
+    if (et_ray_sky(p, up) || et_ray_sky(p, way) || (sun_dir && et_ray_sky(p, sun_dir)))
+        return true;
+    for (int i = 0; i < 12; i++) {
+        const float a = (float)M_PI * (i / 4.f + ((i & 4) ? 0.125f : 0.f)), e = (i < 8) ? 0.785f : 0.35f;
+        vec3_t d = { cosf(e) * cosf(a * (i < 8 ? 1.f : 2.f)), cosf(e) * sinf(a * (i < 8 ? 1.f : 2.f)), sinf(e) };
+        if (et_ray_sky(p, d))
+            return true;
+    }
+    return false;
+}
+
+static void CL_ETGridFill(const bsp_t *bsp)
+{
+    static int serial;
+    static const int next[6][3] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    const int *nb = bsp->q3_lightgrid_bounds;
+    const float *org = bsp->q3_lightgrid_origin, *size = bsp->q3_lightgrid_size;
+    const size_t n = (size_t)nb[0] * nb[1] * nb[2];
+    const int layers_x = max(1, (int)ceilf(sqrtf((float)nb[2])));
+    const int layers_y = (nb[2] + layers_x - 1) / layers_x;
+    const int W = layers_x * nb[0], H = layers_y * nb[1];
+
+    if (!cl_et_fill_directed)
+        cl_et_fill_directed = Cvar_Get("cl_et_fill_direct", "1", 0);
+    if (!n || n > (8u << 20) || W > 4096 || H > 4096) {
+        R_SetLightGridFill(NULL, NULL, NULL, NULL, 0);
+        return;
+    }
+
+    // the light added to every surface, directed light, and the way the directed light comes from
+    byte *fill[3], *copy = Z_Malloc(n * 4), *where = Z_Malloc(n);
+    const float share = max(0.f, cl_et_fill_directed->value);
+    const float add_scale = max(0.f, Cvar_Get("cl_et_add_light", "1", 0)->value);
+    size_t i = 0;
+    vec3_t sun_dir;
+    bool have_sun = false;
+    int indoors = 0, outdoors = 0;
+    // the directed light of the points indoors lit from straight above
+    int in_up_hist[256] = { 0 }, in_up = 0;
+
+    for (int t = 0; t < bsp->numtexinfo && !have_sun; t++) {
+        if (!(bsp->texinfo[t].c.flags & SURF_SKY))
+            continue;
+        const q3shader_t *sky = Q3Shader_Find(bsp->texinfo[t].name);
+        if (!sky)
+            sky = Q3Shader_Find(va("textures/%s", bsp->texinfo[t].name));
+        if (sky && sky->has_sun && sky->sun_intensity > 0.f) {
+            const float e = sky->sun_elevation * (float)M_PI / 180.f, a = sky->sun_degrees * (float)M_PI / 180.f;
+            VectorSet(sun_dir, cosf(e) * cosf(a), cosf(e) * sinf(a), sinf(e));
+            have_sun = true;
+        }
+    }
+
+    for (int k = 0; k < 3; k++) {
+        fill[k] = Z_Malloc(n * 4);
+        memset(fill[k], 0, n * 4);
+    }
+    // each lit point: indoors (1) or out (2)
+    memset(where, 0, n);
+    for (int z = 0; z < nb[2]; z++)
+        for (int y = 0; y < nb[1]; y++)
+            for (int x = 0; x < nb[0]; x++, i++) {
+                const byte *g = et_grid_at(bsp, x, y, z);
+                vec3_t p, d;
+
+                if (!g || !et_grid_light(g))
+                    continue;
+                VectorSet(p, org[0] + x * size[0], org[1] + y * size[1], org[2] + z * size[2]);
+                et_grid_dir(g, d);
+                // (cl_et_fill_list "x,y,z,r": how each point within r of there is taken)
+                {
+                    float lx, ly, lz, lr;
+                    if (sscanf(Cvar_Get("cl_et_fill_list", "", 0)->string, "%f%*[, ]%f%*[, ]%f%*[, ]%f", &lx, &ly, &lz, &lr) == 4
+                        && fabsf(p[0] - lx) <= lr && fabsf(p[1] - ly) <= lr && fabsf(p[2] - lz) <= lr) {
+                        static const vec3_t list_up = { 0.f, 0.f, 1.f };
+                        int round = 0;
+                        for (int r = 0; r < 12; r++) {
+                            const float ra = (float)M_PI * (r / 4.f + ((r & 4) ? 0.125f : 0.f)), re = (r < 8) ? 0.785f : 0.35f;
+                            vec3_t rd = { cosf(re) * cosf(ra * (r < 8 ? 1.f : 2.f)), cosf(re) * sinf(ra * (r < 8 ? 1.f : 2.f)), sinf(re) };
+                            round += et_ray_sky(p, rd) ? 1 : 0;
+                        }
+                        Com_Printf("  fill point %6.0f %6.0f %6.0f light %3d (rgb %3d %3d %3d) from %5.2f %5.2f %5.2f: sky up %d, its way %d, sun %d, round %d of 12\n",
+                                   p[0], p[1], p[2], et_grid_light(g), g[3], g[4], g[5], d[0], d[1], d[2],
+                                   et_ray_sky(p, list_up), et_ray_sky(p, d), have_sun ? et_ray_sky(p, sun_dir) : -1, round);
+                    }
+                }
+                if (et_grid_sees_sky(p, d, have_sun ? sun_dir : NULL)) {
+                    where[i] = 2;
+                    outdoors++;
+                } else {
+                    where[i] = 1;
+                    indoors++;
+                    if (d[2] > 0.97f) {
+                        in_up_hist[et_grid_light(g)]++;
+                        in_up++;
+                    }
+                }
+            }
+
+    /* THE FLOODLIGHT IN THE GRID. A floodlit map's compiler put the floodlight
+       into the grid as light from straight above, the same everywhere - 37 at
+       nine in ten of etl_base's indoor points, for a floodlight of 25. It is
+       not a lamp's light, and it is added to every surface as it is (the
+       first picture): taken out of each indoor point's directed light here,
+       and out of the sky's share by the renderer (pt_q3_outdoor_flood). */
+    int grid_flood = 0;
+    if (bsp->q3_floodlight > 0.f) {
+        int best = 0;
+        for (int v = 2; v < 254; v++) {
+            const int count = in_up_hist[v - 2] + in_up_hist[v - 1] + in_up_hist[v] + in_up_hist[v + 1] + in_up_hist[v + 2];
+            if (count > best) {
+                best = count;
+                grid_flood = v;
+            }
+        }
+        if (in_up < 50 || best * 5 < in_up)
+            grid_flood = (int)min(1.5f * bsp->q3_floodlight, 255.f);
+    }
+    Cvar_Set("pt_q3_outdoor_flood", va("%d", grid_flood));
+
+    i = 0;
+    for (int z = 0; z < nb[2]; z++)
+        for (int y = 0; y < nb[1]; y++)
+            for (int x = 0; x < nb[0]; x++, i++) {
+                const byte *g = et_grid_at(bsp, x, y, z);
+                vec3_t d = { 0.f, 0.f, 1.f };
+                float k = (where[i] == 1) ? share : 0.f;
+
+                // (four times the compiler's units: it is a few tens at most)
+                for (int c = 0; c < 3; c++)
+                    fill[0][i * 4 + c] = (byte)min(255.f, bsp->q3_addlight[c] * add_scale * 4.f);
+                fill[0][i * 4 + 3] = 255;
+                if (!g)
+                    continue;
+                if (et_grid_light(g)) {
+                    et_grid_dir(g, d);
+                    if (k > 0.f && grid_flood > 0) {
+                        const float peak = (float)et_grid_light(g);
+                        vec3_t v;
+
+                        VectorScale(d, peak, v);
+                        v[2] -= (float)grid_flood;
+                        const float left = VectorLength(v);
+                        if (left < 4.f)
+                            k = 0.f;
+                        else {
+                            k *= left / peak;
+                            VectorScale(v, 1.f / left, d);
+                        }
+                    }
+                }
+                for (int c = 0; c < 3; c++) {
+                    fill[1][i * 4 + c] = (byte)min(255.f, k * g[3 + c] * 2.f);
+                    fill[2][i * 4 + c] = (byte)max(0.f, min(255.f, d[c] * 127.5f + 127.5f));
+                }
+                fill[1][i * 4 + 3] = fill[2][i * 4 + 3] = 255;
+            }
+    // (this point's light is the sun's or the sky's: the third picture's fourth
+    // number - asvgf_atrous.comp WHERE THE LIGHTMAP HAS AN EDGE)
+    byte *open = Z_Malloc(n * 2), *open_was = open + n;
+    for (size_t o = 0; o < n; o++)
+        open[o] = (where[o] == 2) ? 255 : 0;
+    Z_Free(where);
+
+    // points in a wall take what the points next to them have, twice over
+    for (int k = 0; k < 3; k++)
+        for (int pass = 0; pass < 2; pass++) {
+            memcpy(copy, fill[k], n * 4);
+            memcpy(open_was, open, n);
+            i = 0;
+            for (int z = 0; z < nb[2]; z++)
+                for (int y = 0; y < nb[1]; y++)
+                    for (int x = 0; x < nb[0]; x++, i++) {
+                        int sum[3] = { 0 }, sum_open = 0, found = 0;
+
+                        if (copy[i * 4 + 3])
+                            continue;
+                        for (int s = 0; s < 6; s++) {
+                            const int nx = x + next[s][0], ny = y + next[s][1], nz = z + next[s][2];
+                            if (nx < 0 || ny < 0 || nz < 0 || nx >= nb[0] || ny >= nb[1] || nz >= nb[2])
+                                continue;
+                            const byte *o = copy + 4 * ((size_t)nx + (size_t)ny * nb[0] + (size_t)nz * nb[0] * nb[1]);
+                            if (!o[3])
+                                continue;
+                            sum[0] += o[0];
+                            sum[1] += o[1];
+                            sum[2] += o[2];
+                            sum_open += open_was[(size_t)nx + (size_t)ny * nb[0] + (size_t)nz * nb[0] * nb[1]];
+                            found++;
+                        }
+                        if (found) {
+                            fill[k][i * 4 + 0] = (byte)(sum[0] / found);
+                            fill[k][i * 4 + 1] = (byte)(sum[1] / found);
+                            fill[k][i * 4 + 2] = (byte)(sum[2] / found);
+                            fill[k][i * 4 + 3] = 255;
+                            if (k == 2)
+                                open[i] = (byte)(sum_open / found);
+                        }
+                    }
+        }
+    Z_Free(copy);
+
+    // the layers side by side (R_RegisterRawImage keeps the pixels)
+    static const char *const what[3] = { "amb", "dir", "way" };
+    qhandle_t images[3];
+
+    serial++;
+    for (int k = 0; k < 3; k++) {
+        byte *px = Z_Malloc((size_t)W * H * 4);
+
+        // (nothing known: no light, from above)
+        for (size_t p = 0; p < (size_t)W * H; p++) {
+            px[p * 4 + 0] = px[p * 4 + 1] = (k == 2) ? 127 : 0;
+            px[p * 4 + 2] = (k == 2) ? 255 : 0;
+            px[p * 4 + 3] = (k == 2) ? 0 : 255;
+        }
+        for (int z = 0; z < nb[2]; z++) {
+            const int ox = (z % layers_x) * nb[0], oy = (z / layers_x) * nb[1];
+            for (int y = 0; y < nb[1]; y++) {
+                byte *row = px + 4 * ((size_t)ox + (size_t)(oy + y) * W);
+                const byte *from = fill[k] + 4 * ((size_t)y * nb[0] + (size_t)z * nb[0] * nb[1]);
+                for (int x = 0; x < nb[0]; x++)
+                    if (from[x * 4 + 3]) {
+                        memcpy(row + x * 4, from + x * 4, 3);
+                        row[x * 4 + 3] = (k == 2) ? open[(size_t)x + (size_t)y * nb[0] + (size_t)z * nb[0] * nb[1]] : 255;
+                    }
+            }
+        }
+        Z_Free(fill[k]);
+        images[k] = R_RegisterRawImage(va("**etfill%s%d**", what[k], serial), W, H, px, IT_SPRITE, IF_NO_MIPMAPS);
+    }
+    Z_Free(open);
+    R_SetLightGridFill(images, org, size, nb, layers_x);
+    Com_Printf("Enemy Territory map: its light grid as fill light, %d x %d x %d points in three %d x %d pictures, "
+               "%d lit points indoors, %d out; light added to every surface %.0f %.0f %.0f of 64%s\n",
+               nb[0], nb[1], nb[2], W, H, indoors, outdoors, bsp->q3_addlight[0], bsp->q3_addlight[1], bsp->q3_addlight[2],
+               grid_flood ? va(" (its floodlight, %d in the grid)", grid_flood) : "");
+}
+
+/* THE LIGHTMAPS AS FILL LIGHT (2026-12-09, later; pt_q3_bake_fill, vkpt
+   q3stages.c, shader asvgf_atrous.comp). The light grid is a point every 128
+   units or so, in the air: what a wall or a floor had in the game is in the
+   map's lightmaps, and the grid only says it roughly - goldrush's bank yard
+   has walls the game shows at 0.45 of full light, lit by fill lights and
+   bounced light no grid peak gives back, and radar's barracks floor had to
+   be guessed from the points over and under it. So the lightmaps themselves,
+   gathered into a volume: for every point of a grid (the light grid's, or
+   finer - cl_et_bake_fill times as fine where the map is small enough) and
+   each of the six ways a surface can face, the mean lightmap light of the
+   surfaces there that face that way. Six pictures, laid out as the light
+   grid's are; a picture's alpha says whether any surface was there. The map
+   file is read again for it - the loader keeps no lightmap coordinates - and
+   the lightmaps from where the game keeps them, maps/<map>/lm_NNNN.tga (all
+   sixteen maps), or the file's own. A surface with no lightmap that the
+   compiler lit at its corners - the models it built into the map: radar's
+   bunks, the trees - goes in by those (the same numbers); the sky and
+   surfaces the compiler did not light ("surfaceparm nolightmap") are left
+   out.
+
+   HOW FINE (later the same day). At the light grid's own spacing or half of
+   it - 64 to 144 units, all the first limit of 1.5M points allowed - a lamp's
+   pool of light on a wall is one or two points wide: radar's attic wall, at
+   full light beside its lamp in the game, came out at 0.66 of it, and the
+   floor between the pools too bright. So up to cl_et_bake_fill times as fine
+   (4), while the volume stays under cl_et_bake_fill_points million points
+   (8: at most 32MB a picture, six of them) - 32 to 72 units on the sixteen
+   maps, about what a lightmap's own texels are. The six ways are gathered
+   one at a time, so what is held while a map loads is one way's sums. */
+static cvar_t *cl_et_bake_fill;
+static cvar_t *cl_et_bake_fill_points;
+
+static inline int et_rdi(const byte *p)
+{
+    int v;
+    memcpy(&v, p, 4);
+    return LittleLong(v);
+}
+
+static inline float et_rdf(const byte *p)
+{
+    float v;
+    memcpy(&v, p, 4);
+    return LittleFloat(v);
+}
+
+// an uncompressed true-colour TGA as RGB, top row first; NULL if it is anything else
+static byte *et_read_tga(const char *path, int *w, int *h)
+{
+    byte *data, *out = NULL;
+    const int len = FS_LoadFile(path, (void **)&data);
+
+    if (!data)
+        return NULL;
+    if (len > 18 && data[2] == 2 && (data[16] == 24 || data[16] == 32)) {
+        const int idlen = data[0], step = data[16] / 8;
+        const int W = data[12] | (data[13] << 8), H = data[14] | (data[15] << 8);
+
+        if (W > 0 && H > 0 && W <= 4096 && H <= 4096 && (size_t)len >= 18 + idlen + (size_t)W * H * step) {
+            const bool top = (data[17] & 0x20) != 0;
+
+            out = Z_Malloc((size_t)W * H * 3);
+            for (int y = 0; y < H; y++) {
+                const byte *row = data + 18 + idlen + (size_t)(top ? y : H - 1 - y) * W * step;
+                byte *to = out + (size_t)y * W * 3;
+                for (int x = 0; x < W; x++) {
+                    to[x * 3 + 0] = row[x * step + 2];
+                    to[x * 3 + 1] = row[x * step + 1];
+                    to[x * 3 + 2] = row[x * step + 0];
+                }
+            }
+            *w = W;
+            *h = H;
+        }
+    }
+    FS_FreeFile(data);
+    return out;
+}
+
+typedef struct {
+    float   *acc;               // points x (r g b weight), of the way being gathered
+    int     way;                // ... which is: +x -x +y -y +z -z
+    size_t  n;
+    int     nb[3];
+    float   org[3], inv[3], step;
+    const byte *lm;             // the surface's lightmap, RGB
+    int     lm_w, lm_h;
+    size_t  samples;
+} et_bake_t;
+
+// one triangle of a lightmapped surface (three drawverts of the file) into the volume
+static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const byte *v2)
+{
+    const byte *v[3] = { v0, v1, v2 };
+    vec3_t p[3], nm, e1, e2, geo;
+    float st[3][2];
+
+    VectorClear(nm);
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 3; k++) {
+            p[i][k] = et_rdf(v[i] + k * 4);
+            nm[k] += et_rdf(v[i] + 28 + k * 4);
+        }
+        st[i][0] = et_rdf(v[i] + 20);
+        st[i][1] = et_rdf(v[i] + 24);
+    }
+    VectorSubtract(p[1], p[0], e1);
+    VectorSubtract(p[2], p[0], e2);
+    CrossProduct(e1, e2, geo);
+    const float area = 0.5f * VectorLength(geo);
+    if (area < 0.5f)
+        return;
+    if (VectorNormalize(nm) < 0.01f)
+        return;
+    // its share of the way being gathered
+    const int axis = b->way / 2;
+    const float share = nm[axis] * nm[axis];
+    if (share <= 1e-4f || (nm[axis] < 0.f) != ((b->way & 1) != 0))
+        return;
+
+    vec3_t e3;
+    VectorSubtract(p[2], p[1], e3);
+    const float longest = max(VectorLength(e1), max(VectorLength(e2), VectorLength(e3)));
+    const int sub = max(1, min((int)ceilf(longest / b->step), 64));
+    const float each = area / (float)(sub * sub);
+
+    for (int i = 0; i < sub; i++)
+        for (int j = 0; j < sub - i; j++)
+            for (int half = 0; half < 2; half++) {
+                if (half && i + j >= sub - 1)
+                    break;
+                const float u = (i + (half ? 2.f : 1.f) / 3.f) / sub, w = (j + (half ? 2.f : 1.f) / 3.f) / sub, t = 1.f - u - w;
+                int g[3];
+                bool inside = true;
+
+                for (int k = 0; k < 3; k++) {
+                    g[k] = (int)floorf((t * p[0][k] + u * p[1][k] + w * p[2][k] - b->org[k]) * b->inv[k] + 0.5f);
+                    if (g[k] < 0 || g[k] >= b->nb[k])
+                        inside = false;
+                }
+                if (!inside)
+                    continue;
+                byte corner[3];
+                const byte *px = corner;
+                if (b->lm) {
+                    const int x = max(0, min(b->lm_w - 1, (int)((t * st[0][0] + u * st[1][0] + w * st[2][0]) * b->lm_w)));
+                    const int y = max(0, min(b->lm_h - 1, (int)((t * st[0][1] + u * st[1][1] + w * st[2][1]) * b->lm_h)));
+                    px = b->lm + ((size_t)y * b->lm_w + x) * 3;
+                } else {
+                    // lit at its corners
+                    for (int k = 0; k < 3; k++)
+                        corner[k] = (byte)(t * v[0][40 + k] + u * v[1][40 + k] + w * v[2][40 + k] + 0.5f);
+                }
+                // (the game shows a lightmap four times over and clips it at full by its brightest channel)
+                const int peak = max(px[0], max(px[1], px[2]));
+                const float scale = (peak > 64 ? 64.f / peak : 1.f) / 64.f;
+                const size_t at = (size_t)g[0] + (size_t)g[1] * b->nb[0] + (size_t)g[2] * b->nb[0] * b->nb[1];
+
+                const float wk = share * each;
+                float *o = b->acc + at * 4;
+                o[0] += px[0] * scale * wk;
+                o[1] += px[1] * scale * wk;
+                o[2] += px[2] * scale * wk;
+                o[3] += wk;
+                b->samples++;
+            }
+}
+
+#define ET_BAKE_MAX_LIGHTMAPS 256
+
+static void CL_ETBakeFill(const bsp_t *bsp)
+{
+    static int serial;
+    const int *gb = bsp->q3_lightgrid_bounds;
+    et_bake_t b;
+    int layers_x = 1, layers_y = 1, W = 0, H = 0;
+    byte *file = NULL, *lms[ET_BAKE_MAX_LIGHTMAPS] = { NULL };
+    int lm_w[ET_BAKE_MAX_LIGHTMAPS] = { 0 }, lm_h[ET_BAKE_MAX_LIGHTMAPS] = { 0 };
+    bool lm_tried[ET_BAKE_MAX_LIGHTMAPS] = { false };
+
+    R_SetLightBakeFill(NULL, NULL, NULL, NULL, 0);
+    if (!cl_et_bake_fill) {
+        cl_et_bake_fill = Cvar_Get("cl_et_bake_fill", "4", 0);
+        cl_et_bake_fill_points = Cvar_Get("cl_et_bake_fill_points", "8", 0);
+    }
+    if (cl_et_bake_fill->integer <= 0)
+        return;
+    const size_t most = (size_t)(max(0.25f, min(cl_et_bake_fill_points->value, 16.f)) * 1e6f);
+
+    // as fine as asked, while it is small enough
+    memset(&b, 0, sizeof(b));
+    for (int f = max(1, min(cl_et_bake_fill->integer, 8)); f >= 1; f--) {
+        for (int k = 0; k < 3; k++) {
+            // (a fifth of a step off the light grid's points, and one more to cover the far
+            // side: a floor or a wall built on the mapper's grid is then nowhere midway
+            // between two points, where a hair's difference would put it with either)
+            b.nb[k] = (gb[k] - 1) * f + 2;
+            b.inv[k] = (float)f / max(bsp->q3_lightgrid_size[k], 1.f);
+            b.org[k] = bsp->q3_lightgrid_origin[k] - 0.2f / b.inv[k];
+        }
+        b.n = (size_t)b.nb[0] * b.nb[1] * b.nb[2];
+        layers_x = max(1, (int)ceilf(sqrtf((float)b.nb[2])));
+        layers_y = (b.nb[2] + layers_x - 1) / layers_x;
+        W = layers_x * b.nb[0];
+        H = layers_y * b.nb[1];
+        if (b.n <= most && W <= 4096 && H <= 4096)
+            break;
+    }
+    if (!b.n || b.n > most || W > 4096 || H > 4096)
+        return;
+    b.step = 0.25f / max(b.inv[0], max(b.inv[1], b.inv[2]));
+
+    const int filelen = FS_LoadFile(bsp->name, (void **)&file);
+    if (!file)
+        return;
+
+    int ofs[17], len[17];
+    bool ok = filelen >= 8 + 17 * 8;
+    for (int i = 0; ok && i < 17; i++) {
+        ofs[i] = et_rdi(file + 8 + i * 8);
+        len[i] = et_rdi(file + 12 + i * 8);
+        if (ofs[i] < 0 || len[i] < 0 || (size_t)ofs[i] + (size_t)len[i] > (size_t)filelen)
+            ok = false;
+    }
+    if (!ok) {
+        FS_FreeFile(file);
+        return;
+    }
+    // lumps: 1 shaders (72 bytes), 10 vertices (44), 11 indexes (4), 13 surfaces (104), 14 lightmaps (128 x 128 x 3)
+    const int num_shaders = len[1] / 72, num_verts = len[10] / 44, num_indexes = len[11] / 4, num_surfaces = len[13] / 104;
+    const int internal = len[14] / (128 * 128 * 3);
+    char base[MAX_QPATH];
+    Q_strlcpy(base, bsp->name, sizeof(base));
+    char *dot = strrchr(base, '.');
+    if (dot)
+        *dot = 0;
+    // (an Enemy Territory map's file is renamed as its pak loads, maps/<x>.bsp to
+    // maps/et/<x>.bsp - common files.c; its lightmaps' folder is not)
+    if (!Q_strncasecmp(base, "maps/et/", 8))
+        memmove(base + 5, base + 8, strlen(base + 8) + 1);
+
+    b.acc = Z_Malloc(b.n * 4 * sizeof(float));
+    int used = 0, pictures = 0, corners = 0;
+    // the layers side by side, as the light grid's are; a way with a fiftieth of a cell's face of surface counts
+    const float least = 0.02f / (b.inv[0] * b.inv[1]);
+    qhandle_t images[6];
+    size_t known = 0;
+
+    serial++;
+    for (int d = 0; d < 6; d++) {
+    b.way = d;
+    memset(b.acc, 0, b.n * 4 * sizeof(float));
+    for (int s = 0; s < num_surfaces; s++) {
+        const byte *sf = file + ofs[13] + (size_t)s * 104;
+        const int shader = et_rdi(sf), type = et_rdi(sf + 8);
+        const int first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16), first_index = et_rdi(sf + 20), nindexes = et_rdi(sf + 24);
+        const int lm = et_rdi(sf + 28);
+
+        // (1 a flat face, 2 a curve, 3 triangles)
+        if (type < 1 || type > 3 || lm >= ET_BAKE_MAX_LIGHTMAPS)
+            continue;
+        if (shader < 0 || shader >= num_shaders
+            || (et_rdi(file + ofs[1] + (size_t)shader * 72 + 64) & (Q3_SURF_SKY | Q3_SURF_NODRAW | Q3_SURF_NOLIGHTMAP)))
+            continue;
+        if (first_vert < 0 || nverts < 3 || first_vert + nverts > num_verts)
+            continue;
+
+        if (lm < 0) {
+            b.lm = NULL;
+            if (!d)
+                corners++;
+        } else {
+        if (!lm_tried[lm]) {
+            lm_tried[lm] = true;
+            if (lm < internal) {
+                lms[lm] = Z_Malloc(128 * 128 * 3);
+                memcpy(lms[lm], file + ofs[14] + (size_t)lm * 128 * 128 * 3, 128 * 128 * 3);
+                lm_w[lm] = lm_h[lm] = 128;
+            } else {
+                lms[lm] = et_read_tga(va("%s/lm_%04d.tga", base, lm), &lm_w[lm], &lm_h[lm]);
+            }
+            if (lms[lm])
+                pictures++;
+        }
+        if (!lms[lm])
+            continue;
+        b.lm = lms[lm];
+        b.lm_w = lm_w[lm];
+        b.lm_h = lm_h[lm];
+        }
+
+        const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
+        if (type == 2) {
+            // a curve: its control points, as a mesh
+            const int pw = et_rdi(sf + 96), ph = et_rdi(sf + 100);
+            if (pw < 2 || ph < 2 || pw * ph > nverts)
+                continue;
+            for (int y = 0; y + 1 < ph; y++)
+                for (int x = 0; x + 1 < pw; x++) {
+                    const byte *q = verts + (size_t)(y * pw + x) * 44;
+                    et_bake_triangle(&b, q, q + 44, q + (size_t)pw * 44);
+                    et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
+                }
+        } else {
+            if (first_index < 0 || nindexes < 3 || first_index + nindexes > num_indexes)
+                continue;
+            const byte *idx = file + ofs[11] + (size_t)first_index * 4;
+            for (int t = 0; t + 2 < nindexes; t += 3) {
+                const int i0 = et_rdi(idx + t * 4), i1 = et_rdi(idx + t * 4 + 4), i2 = et_rdi(idx + t * 4 + 8);
+                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= nverts || i1 >= nverts || i2 >= nverts)
+                    continue;
+                et_bake_triangle(&b, verts + (size_t)i0 * 44, verts + (size_t)i1 * 44, verts + (size_t)i2 * 44);
+            }
+        }
+        if (!d)
+            used++;
+    }
+    {
+        byte *px = Z_Malloc((size_t)W * H * 4);
+
+        memset(px, 0, (size_t)W * H * 4);
+        for (int z = 0; z < b.nb[2]; z++) {
+            const int ox = (z % layers_x) * b.nb[0], oy = (z / layers_x) * b.nb[1];
+            for (int y = 0; y < b.nb[1]; y++) {
+                byte *row = px + 4 * ((size_t)ox + (size_t)(oy + y) * W);
+                const float *from = b.acc + ((size_t)y * b.nb[0] + (size_t)z * b.nb[0] * b.nb[1]) * 4;
+                for (int x = 0; x < b.nb[0]; x++) {
+                    if (from[x * 4 + 3] <= least)
+                        continue;
+                    for (int c = 0; c < 3; c++)
+                        row[x * 4 + c] = (byte)max(0.f, min(255.f, from[x * 4 + c] / from[x * 4 + 3] * 255.f + 0.5f));
+                    row[x * 4 + 3] = 255;
+                    known++;
+                }
+            }
+        }
+        images[d] = R_RegisterRawImage(va("**etbake%d_%d**", d, serial), W, H, px, IT_SPRITE, IF_NO_MIPMAPS);
+    }
+    }
+    Z_Free(b.acc);
+    FS_FreeFile(file);
+    for (int i = 0; i < ET_BAKE_MAX_LIGHTMAPS; i++)
+        if (lms[i])
+            Z_Free(lms[i]);
+
+    float spacing[3];
+    for (int k = 0; k < 3; k++)
+        spacing[k] = 1.f / b.inv[k];
+    R_SetLightBakeFill(images, b.org, spacing, b.nb, layers_x);
+    Com_Printf("Enemy Territory map: its lightmaps as fill light, %d surfaces of %d lightmaps and %d lit at their corners, %u places "
+               "sampled, into %d x %d x %d points %.0f apart, six %d x %d pictures, %u point-ways known\n",
+               used - corners, pictures, corners, (unsigned)b.samples, b.nb[0], b.nb[1], b.nb[2], spacing[0], W, H, (unsigned)known);
+}
+
+static void CL_ETGridLamps(void)
+{
+    const bsp_t *bsp = cl.bsp;
+
+    et_num_grid_lamps = 0;
+    // what the open ground gets, for the renderer's sun and sky (below): none known yet
+    Cvar_Set("pt_q3_outdoor", "0");
+    Cvar_Set("pt_q3_outdoor_sun", "0");
+    Cvar_Set("pt_q3_outdoor_sky", "0");
+    Cvar_Set("pt_q3_outdoor_sky_rgb", "");
+    Cvar_Set("pt_q3_outdoor_flood", "0");
+    R_SetLightGridFill(NULL, NULL, NULL, NULL, 0);
+    R_SetLightBakeFill(NULL, NULL, NULL, NULL, 0);
+    if (!bsp || !bsp->et || !bsp->q3_lightgrid)
+        return;
+    CL_ETGridFill(bsp);
+    CL_ETBakeFill(bsp);
+    if (cl_et_grid_lamps->integer <= 0)
+        return;
+
+    const int *nb = bsp->q3_lightgrid_bounds;
+    const float *org = bsp->q3_lightgrid_origin, *size = bsp->q3_lightgrid_size;
+    const int vmin = max(1, cl_et_grid_lamp_min->integer);
+
+    // the light the open ground gets: the directed light of points whose light
+    // comes from the sky, three quarters of the way up them (one in 18 looked at)
+    int hist[256] = { 0 }, open_points = 0, outdoor = 0;
+    for (int z = 0; z < nb[2]; z += 2)
+        for (int y = 0; y < nb[1]; y += 3)
+            for (int x = 0; x < nb[0]; x += 3) {
+                const byte *g = et_grid_at(bsp, x, y, z);
+                vec3_t p, d;
+
+                if (!g || !et_grid_light(g))
+                    continue;
+                VectorSet(p, org[0] + x * size[0], org[1] + y * size[1], org[2] + z * size[2]);
+                et_grid_dir(g, d);
+                if (et_ray_sky(p, d)) {
+                    hist[et_grid_light(g)]++;
+                    open_points++;
+                }
+            }
+    for (int v = 0, acc = 0; v < 256 && open_points; v++) {
+        acc += hist[v];
+        if (acc * 4 >= open_points * 3) {
+            outdoor = v;
+            break;
+        }
+    }
+    /* THE BAKE'S OWN MEASURE OF THE SUN AND SKY (2026-12-09). A grid point's
+       directed light is in the compiler's units, 64 = full light: on the
+       game's own maps it is the sun and the sky's light added as vectors,
+       to within a few in a hundred of what their sky shaders say (goldrush
+       81 against 81, railgun 109 against 109, battery 98 against 100). The
+       remade etl_ maps were lit with more than their shaders say - etl_base
+       43 against 6, etl_adlernest 56 against 19, etl_warbell 48 against 25 -
+       and came out far too dark. The renderer scales its sun and sky to this
+       (q3stages.c q3_outdoor_gain, pt_q3_outdoor_match). */
+    Cvar_Set("pt_q3_outdoor", va("%d", outdoor));
+
+    /* ... AND OF EACH ALONE. The sum does not say how the light is shared
+       between the sun and the sky, which is what makes a shadow light or
+       heavy. So the same points again, those with open sky straight above
+       them, in two lots: the ones the sun reaches (a ray toward the sun of
+       the map's sky shader finds sky) and the ones it does not, whose
+       directed light is the sky's alone. Three quarters of the way up each
+       lot, as above. The renderer takes the sky's light from the second and
+       works the sun out of the first (q3stages.c, pt_q3_outdoor_match 2). */
+    int sun_units = 0, sky_units = 0, sun_points = 0, sky_points = 0;
+    // (the way to the sun)
+    vec3_t sun_dir = { 0.f, 0.f, 1.f };
+    bool have_sun = false;
+    {
+        static const vec3_t up = { 0.f, 0.f, 1.f };
+
+        for (int i = 0; i < bsp->numtexinfo && !have_sun; i++) {
+            if (!(bsp->texinfo[i].c.flags & SURF_SKY))
+                continue;
+            const q3shader_t *sky = Q3Shader_Find(bsp->texinfo[i].name);
+            if (!sky)
+                sky = Q3Shader_Find(va("textures/%s", bsp->texinfo[i].name));
+            if (sky && sky->has_sun && sky->sun_intensity > 0.f) {
+                const float e = sky->sun_elevation * (float)M_PI / 180.f, a = sky->sun_degrees * (float)M_PI / 180.f;
+                VectorSet(sun_dir, cosf(e) * cosf(a), cosf(e) * sinf(a), sinf(e));
+                have_sun = true;
+            }
+        }
+
+        // (a point out of the sun counts only if its light comes from nearly
+        // straight above, as a whole sky's does: goldrush's yards are full of
+        // lamps, whose light comes from the side, and its sky measured 75
+        // where its shader, and the game's picture, say 44)
+        int hist_sun[256] = { 0 }, hist_sky[256] = { 0 };
+        // (and the colour of the sky's light: those points' directed light)
+        double sky_rgb[3] = { 0.0, 0.0, 0.0 };
+        // (cl_et_grid_debug: the ambient light of each lot)
+        int amb_sun[256] = { 0 }, amb_sky[256] = { 0 };
+        for (int z = 0; z < nb[2]; z++)
+            for (int y = 0; y < nb[1]; y += 2)
+                for (int x = 0; x < nb[0]; x += 2) {
+                    const byte *g = et_grid_at(bsp, x, y, z);
+                    vec3_t p, d;
+
+                    if (!g || !et_grid_light(g))
+                        continue;
+                    VectorSet(p, org[0] + x * size[0], org[1] + y * size[1], org[2] + z * size[2]);
+                    if (!et_ray_sky(p, up))
+                        continue;
+                    et_grid_dir(g, d);
+                    if (have_sun && et_ray_sky(p, sun_dir)) {
+                        hist_sun[et_grid_light(g)]++;
+                        amb_sun[max(g[0], max(g[1], g[2]))]++;
+                        sun_points++;
+                    } else if (d[2] > 0.85f) {
+                        hist_sky[et_grid_light(g)]++;
+                        amb_sky[max(g[0], max(g[1], g[2]))]++;
+                        sky_points++;
+                        for (int k = 0; k < 3; k++)
+                            sky_rgb[k] += g[3 + k] / (double)et_grid_light(g);
+                    }
+                }
+        for (int v = 0, acc = 0; v < 256 && sun_points; v++) {
+            acc += hist_sun[v];
+            if (acc * 4 >= sun_points * 3) {
+                sun_units = v;
+                break;
+            }
+        }
+        for (int v = 0, acc = 0; v < 256 && sky_points; v++) {
+            acc += hist_sky[v];
+            if (acc * 4 >= sky_points * 3) {
+                sky_units = v;
+                break;
+            }
+        }
+        // (cl_et_grid_debug: how each lot is spread, and its commonest value)
+        if (Cvar_VariableValue("cl_et_grid_debug") > 0.f) {
+            for (int lot = 0; lot < 4; lot++) {
+                const int *h = (lot == 0) ? hist_sun : (lot == 1) ? hist_sky : (lot == 2) ? amb_sun : amb_sky, total = (lot & 1) ? sky_points : sun_points;
+                int at[5] = { 0 }, mode = 0, best = -1;
+                static const int pc[5] = { 10, 25, 50, 75, 90 };
+
+                for (int k = 0; k < 5; k++)
+                    for (int v = 0, acc = 0; v < 256 && total; v++) {
+                        acc += h[v];
+                        if (acc * 100 >= total * pc[k]) {
+                            at[k] = v;
+                            break;
+                        }
+                    }
+                for (int v = 2; v < 254; v++) {
+                    const int n = h[v - 2] + h[v - 1] + h[v] + h[v + 1] + h[v + 2];
+                    if (n > best) {
+                        best = n;
+                        mode = v;
+                    }
+                }
+                Com_Printf("  grid debug, %s: %d points, 10/25/50/75/90 in a hundred at %d %d %d %d %d, commonest %d (%d points within 2), at 255: %d\n",
+                           (lot == 0) ? "in the sun" : (lot == 1) ? "out of the sun" : (lot == 2) ? "AMBIENT in the sun" : "AMBIENT out of the sun", total, at[0], at[1], at[2], at[3], at[4], mode, max(best, 0), h[255]);
+            }
+        }
+        // too few points to go by: not known
+        if (sun_points < 12)
+            sun_units = 0;
+        if (sky_points < 12)
+            sky_units = 0;
+        // (less the floodlight a floodlit map's grid has from above, CL_ETGridFill;
+        // where that is most of it, what is left says nothing of the sky's colour)
+        const float in_grid = Cvar_VariableValue("pt_q3_outdoor_flood");
+        if (in_grid > 0.f && sky_units > 0)
+            for (int k = 0; k < 3; k++)
+                sky_rgb[k] = max(sky_rgb[k] / sky_points * sky_units - bsp->q3_flood_rgb[k] * in_grid, 0.0);
+        if (sky_units > 0 && sky_units - in_grid >= 0.4f * sky_units) {
+            const double peak = max(max(sky_rgb[0], max(sky_rgb[1], sky_rgb[2])), 1e-6);
+            Cvar_Set("pt_q3_outdoor_sky_rgb", va("%.3f %.3f %.3f", sky_rgb[0] / peak, sky_rgb[1] / peak, sky_rgb[2] / peak));
+            Com_Printf("Enemy Territory map: the colour of its sky's light in the bake %.2f %.2f %.2f\n",
+                       sky_rgb[0] / peak, sky_rgb[1] / peak, sky_rgb[2] / peak);
+        }
+        Com_Printf("Enemy Territory map: the bake's own measure of the open ground's light, 64 = full: %d in the sun "
+                   "(%d points), %d out of it (%d points), %d wherever its light is the sky's\n",
+                   sun_units, sun_points, sky_units, sky_points, outdoor);
+    }
+    Cvar_Set("pt_q3_outdoor_sun", va("%d", sun_units));
+    Cvar_Set("pt_q3_outdoor_sky", va("%d", sky_units));
+
+    et_grid_lamp_t *found = Z_Mallocz(sizeof(*found) * ET_GRID_LAMPS_FOUND);
+    int num = 0, peaks = 0, apart = 0, sky = 0;
+
+    for (int z = 0; z < nb[2]; z++)
+        for (int y = 0; y < nb[1]; y++)
+            for (int x = 0; x < nb[0] && num < ET_GRID_LAMPS_FOUND; x++) {
+                const byte *g = et_grid_at(bsp, x, y, z);
+                const int v = g ? et_grid_light(g) : 0;
+                bool top = true;
+
+                if (v < vmin)
+                    continue;
+
+                // brighter than all around it (of equals, the first)
+                for (int k = 0; k < 27 && top; k++) {
+                    const int dx = k % 3 - 1, dy = k / 3 % 3 - 1, dz = k / 9 - 1;
+                    const byte *n = k == 13 ? NULL : et_grid_at(bsp, x + dx, y + dy, z + dz);
+
+                    if (n && (et_grid_light(n) > v || (et_grid_light(n) == v && n < g)))
+                        top = false;
+                }
+                if (!top)
+                    continue;
+                peaks++;
+
+                // where the rays of this point and its neighbours meet
+                double A[3][3] = { { 0 } }, rhs[3] = { 0 };
+                vec3_t pts[27], dirs[27], p, d;
+                int lights[27], rays = 0;
+
+                VectorSet(p, org[0] + x * size[0], org[1] + y * size[1], org[2] + z * size[2]);
+                et_grid_dir(g, d);
+                for (int k = 0; k < 27; k++) {
+                    const int dx = k % 3 - 1, dy = k / 3 % 3 - 1, dz = k / 9 - 1;
+                    const byte *n = et_grid_at(bsp, x + dx, y + dy, z + dz);
+
+                    if (!n || et_grid_light(n) * 20 < v * 7)
+                        continue;
+                    VectorSet(pts[rays], org[0] + (x + dx) * size[0], org[1] + (y + dy) * size[1],
+                              org[2] + (z + dz) * size[2]);
+                    et_grid_dir(n, dirs[rays]);
+                    lights[rays] = et_grid_light(n);
+                    for (int r = 0; r < 3; r++)
+                        for (int c = 0; c < 3; c++) {
+                            const double m = (r == c ? 1.0 : 0.0) - (double)dirs[rays][r] * dirs[rays][c];
+                            A[r][c] += lights[rays] * m;
+                            rhs[r] += lights[rays] * m * pts[rays][c];
+                        }
+                    rays++;
+                }
+
+                const double det =
+                    A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+                    A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                    A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+                const double third = (A[0][0] + A[1][1] + A[2][2]) / 3.0;
+
+                // parallel rays: the sun's, the sky's
+                if (rays < 4 || third <= 0.0 || det < 1e-3 * third * third * third) {
+                    apart++;
+                    continue;
+                }
+
+                vec3_t at, to;
+                at[0] = (float)((rhs[0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+                                 A[0][1] * (rhs[1] * A[2][2] - A[1][2] * rhs[2]) +
+                                 A[0][2] * (rhs[1] * A[2][1] - A[1][1] * rhs[2])) / det);
+                at[1] = (float)((A[0][0] * (rhs[1] * A[2][2] - A[1][2] * rhs[2]) -
+                                 rhs[0] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                                 A[0][2] * (A[1][0] * rhs[2] - rhs[1] * A[2][0])) / det);
+                at[2] = (float)((A[0][0] * (A[1][1] * rhs[2] - rhs[1] * A[2][1]) -
+                                 A[0][1] * (A[1][0] * rhs[2] - rhs[1] * A[2][0]) +
+                                 rhs[0] * (A[1][0] * A[2][1] - A[1][1] * A[2][0])) / det);
+
+                VectorSubtract(at, p, to);
+                float dist = VectorNormalize(to);
+                if (dist > 384.0f || (dist > 8.0f && DotProduct(to, d) <= 0.0f)) {
+                    apart++;
+                    continue;
+                }
+                if (dist <= 8.0f)
+                    VectorCopy(d, to);
+
+                // not through a wall: up to it, and a little back
+                trace_t tr;
+                CM_BoxTrace(&tr, p, at, vec3_origin, vec3_origin, bsp->nodes, MASK_SOLID);
+                if (tr.startsolid || tr.allsolid) {
+                    apart++;
+                    continue;
+                }
+                if (tr.fraction < 1.0f) {
+                    dist = max(0.0f, dist * tr.fraction - 8.0f);
+                    VectorMA(p, dist, to, at);
+                }
+
+                // how many of the rays do point at it, and the strength each asks
+                // for - by each of the two laws a light may have (THE FALLOFF)
+                static const vec3_t lamp_up = { 0.f, 0.f, 1.f };
+                float asks[27], lin[27], lin_least = 0.0f;
+                int agree = 0, nlin = 0;
+                for (int k = 0; k < rays; k++) {
+                    vec3_t way;
+
+                    VectorSubtract(at, pts[k], way);
+                    const float far_k = VectorNormalize(way);
+                    if (far_k < 8.0f || DotProduct(way, dirs[k]) > 0.85f) {
+                        // the lamp's own part: less the sun's or the sky's there
+                        float rest = 0.0f;
+                        if (have_sun && sun_units > 0 && et_ray_sky(pts[k], sun_dir))
+                            rest = (float)sun_units;
+                        else if (sky_units > 0 && et_ray_sky(pts[k], lamp_up))
+                            rest = (float)sky_units;
+                        const float own = max(lights[k] - rest, 1.0f);
+
+                        asks[agree++] = own * max(far_k, 16.0f) * max(far_k, 16.0f);
+                        // (a point at 255 holds no more than 255: at least this)
+                        if (lights[k] < 250)
+                            lin[nlin++] = own + far_k;
+                        else
+                            lin_least = max(lin_least, own + far_k);
+                    }
+                }
+                if (agree < 4 || agree * 3 < rays * 2) {
+                    apart++;
+                    continue;
+                }
+
+                // the sky through an opening, not a lamp
+                if (v * 2 < outdoor * 3 + 32 && (et_ray_sky(p, to) || et_ray_sky(at, to))) {
+                    sky++;
+                    continue;
+                }
+
+                /* (cl_et_grid_lamp_list 1: each lamp as it is found. etl_beach's
+                   31 lamps in its moon's colour, in rows 384 units apart along
+                   its sea wall, are the map's own: lights of about 400 with the
+                   LINEAR falloff that is Enemy Territory's default (light -
+                   distance, nothing beyond: the grid 400 units from them has
+                   the moon's light and no more). Here they fall off with the
+                   square of the distance and never end - see the limits in the
+                   comment above CL_ETGridLamps.) */
+                if (Cvar_Get("cl_et_grid_lamp_list", "0", 0)->integer)
+                    Com_Printf("  peak at %6.0f %6.0f %6.0f light %3d (rgb %3d %3d %3d) from %5.2f %5.2f %5.2f: lamp %4.0f away at %6.0f %6.0f %6.0f, sky %4.0f above it\n",
+                               p[0], p[1], p[2], v, g[3], g[4], g[5], d[0], d[1], d[2], dist, at[0], at[1], at[2],
+                               et_sky_dist(at, (const vec3_t) { 0.f, 0.f, 1.f }));
+
+                qsort(asks, agree, sizeof(asks[0]), et_float_cmp);
+
+                et_grid_lamp_t *lamp = &found[num++];
+                VectorCopy(at, lamp->origin);
+                for (int k = 0; k < 3; k++)
+                    lamp->color[k] = g[3 + k] / (float)v;
+                lamp->strength = min(asks[agree / 2], 255.0f * 384.0f * 384.0f);
+                lamp->reach = 0.0f;
+
+                /* THE FALLOFF: LINEAR, WITH A REACH (2026-12-09). An Enemy
+                   Territory "light" is linear unless its "nonlinear" box is
+                   ticked (the game's entity definition, g_misc.c; q3map2's wolf
+                   defaults): light value less distance, nothing beyond. So each
+                   point also says "light + distance", which is the same from
+                   every point round a linear light, as light x distance^2 is
+                   round the other kind. The lamp is the kind whose figure
+                   varies less (linear on a tie, and where too few points are
+                   under 255 to tell); a linear one gets its reach, and the
+                   sphere light's strength it meets at two thirds of it
+                   (dlight_t.reach). cl_et_grid_lamp_linear 0: none, as before. */
+                /* (Which figure: the points that ask for MOST. A wall between a
+                   point and the lamp only ever takes light away, so the points
+                   that get less than the rest are the shadowed ones - the
+                   middle of them all gave etl_beach's wall lights a reach of
+                   287 where the point straight under one, 381 away, still has
+                   36 of its light. The second highest, so one point that has
+                   another lamp's light as well does not set it. And the kind:
+                   by how far apart the three highest are.) */
+                if (Cvar_Get("cl_et_grid_lamp_linear", "1", 0)->integer) {
+                    float reach = 0.0f;
+
+                    qsort(lin, nlin, sizeof(lin[0]), et_float_cmp);
+                    if (nlin >= 3) {
+                        const float var_lin = (lin[nlin - 1] - lin[nlin - 3]) / max(lin[nlin - 1], 1.0f);
+                        const float var_sq = (asks[agree - 1] - asks[agree - 3]) / max(asks[agree - 1], 1.0f);
+                        if (var_lin <= var_sq)
+                            reach = max(lin[nlin - 2], lin_least);
+                    } else {
+                        reach = max(lin_least, nlin ? lin[nlin - 1] : 0.0f);
+                    }
+                    if (reach > 0.0f) {
+                        reach = min(max(reach, 32.0f), 4096.0f);
+                        lamp->reach = reach;
+                        lamp->strength = reach * reach * reach * (4.0f / 27.0f);
+                    }
+                }
+                if (Cvar_Get("cl_et_grid_lamp_list", "0", 0)->integer)
+                    Com_Printf("    %s%s%.0f\n", lamp->reach > 0.0f ? "linear, reach " : "inverse square, light at 128 units ",
+                               "", lamp->reach > 0.0f ? lamp->reach : lamp->strength / (128.0f * 128.0f));
+            }
+
+    // two within 64 units are one lamp found twice: the stronger stays
+    qsort(found, num, sizeof(found[0]), et_grid_lamp_cmp);
+    for (int i = 0; i < num && et_num_grid_lamps < ET_GRID_LAMPS_MAX; i++) {
+        bool twice = false;
+
+        for (int k = 0; k < et_num_grid_lamps && !twice; k++) {
+            vec3_t gap;
+            VectorSubtract(found[i].origin, et_grid_lamps[k].origin, gap);
+            twice = VectorLength(gap) < 64.0f;
+        }
+        if (!twice)
+            et_grid_lamps[et_num_grid_lamps++] = found[i];
+    }
+    Z_Free(found);
+
+    // (cl_et_grid_lamp_list 1: each lamp, to see what a map's are)
+    if (Cvar_Get("cl_et_grid_lamp_list", "0", 0)->integer) {
+        const vec3_t up = { 0, 0, 1 };
+        for (int i = 0; i < et_num_grid_lamps; i++) {
+            const et_grid_lamp_t *l = &et_grid_lamps[i];
+            Com_Printf("  grid lamp %2d at %6.0f %6.0f %6.0f  colour %.2f %.2f %.2f  %s %4.0f  %s\n",
+                       i, l->origin[0], l->origin[1], l->origin[2], l->color[0], l->color[1], l->color[2],
+                       l->reach > 0.0f ? "linear, reach" : "inverse square, light at 128 units",
+                       l->reach > 0.0f ? l->reach : l->strength / (128.0f * 128.0f),
+                       et_ray_sky(l->origin, up) ? "under the sky" : "under a roof");
+        }
+    }
+
+    Com_Printf("Enemy Territory map: %d lamps found again in the light grid (%d x %d x %d points, %d peaks; "
+               "%d the sun's or the sky's parallel light, %d the sky through an opening; open ground gets %d of 255)\n",
+               et_num_grid_lamps, nb[0], nb[1], nb[2], peaks, apart, sky, outdoor);
+}
+
+/*
 =================
 CL_LoadDynamicLights
 
@@ -385,6 +1733,13 @@ void CL_LoadDynamicLights(void)
 
     if (!cl.bsp || !cl.bsp->entitystring)
         return;
+
+    // an Enemy Territory map's lamps, found again in its light grid
+    CL_ETGridLamps();
+    num_lights = et_num_grid_lamps;
+    et_coronas_lit = 0;
+    et_num_coronas = 0;
+    et_corona_image = 0;
 
     // pass 1: count, so both arrays can be sized exactly
     data = cl.bsp->entitystring;
@@ -422,8 +1777,58 @@ void CL_LoadDynamicLights(void)
             continue;
 
         float q1_brightness = 0.0f, q1_light = 0.0f, q1_peak = 1.0f;
+        float et_emitter = 0.0f;
 
-        if (cl.bsp->q1 && strcmp(ent.classname, "dynamic_light")) {
+        if (CL_IsETLamp(&ent)) {
+            // Enemy Territory (ENEMY TERRITORY's LAMPS above)
+            const bool corona = ent.classname[0] == 'c';
+            float scale = ent.et_scale > 0.0f ? ent.et_scale : 1.0f;
+
+            if (ent.spawnflags & (corona ? 1 : 2))
+                continue;       // starts off
+            // (as the game draws it: THE CORONAS AS THE GAME DRAWS THEM)
+            if (corona && et_num_coronas < MAX_ET_CORONAS) {
+                const bool black = ent.color[0] <= 0.0f && ent.color[1] <= 0.0f && ent.color[2] <= 0.0f;
+                VectorCopy(ent.origin, et_coronas[et_num_coronas].origin);
+                // (colour and scale wrap as the game's do: 8 and 10 bits - cgame cg_spawn.c SP_corona)
+                for (int c = 0; c < 3; c++)
+                    et_coronas[et_num_coronas].color[c] = black ? 1.0f : (float)((int)(ent.color[c] * 255.0f) & 255) / 255.0f;
+                et_coronas[et_num_coronas].scale = (float)((int)(scale * 255.0f) & 0x3FF) / 255.0f;
+                et_num_coronas++;
+            }
+            /* A corona is the same lamp as one the grid gave (CL_ETGridLamps) -
+               where the grid gave one. It finds few on a map with a coarse grid
+               (radar 7, railgun and oasis 2: 128 units a step), and a room it
+               found none in was black - etl_supply's, radar's and railgun's huts
+               from their limbo cameras (2026-12-09). So a corona with no grid
+               lamp within cl_et_corona_near units lights as it did before there
+               were grid lamps; 0 = none does when the grid found any. */
+            if (corona && et_num_grid_lamps) {
+                const float near_d = cl_et_corona_near->value;
+                bool have = near_d <= 0.0f;
+
+                for (int k = 0; k < et_num_grid_lamps && !have; k++)
+                    have = Distance(et_grid_lamps[k].origin, ent.origin) < near_d;
+                if (have)
+                    continue;
+                et_coronas_lit++;
+            }
+            clamp(scale, 0.5f, 3.0f);
+            ent.q3_light = corona ? cl_et_corona_light->value * scale : cl_et_dlight_light->value;
+            if (ent.q3_light <= 0.0f)
+                continue;
+            if (ent.color[0] <= 0.0f && ent.color[1] <= 0.0f && ent.color[2] <= 0.0f)
+                VectorSet(ent.color, 1.0f, 1.0f, 1.0f);     // SP_corona, SP_dlight: black is white
+            et_colour_as_light(ent.color);
+            ent.target[0] = 0;
+            ent.targetname[0] = 0;
+            ent.style = 0;
+            ent.has_cone = false;
+            ent.d3light = 0;
+            CL_Q3LightKeys(&ent, NULL, 0);
+            ent.intensity = cl_et_lamp_scale->value;    // 0 or less: no light (the reach test below)
+            et_emitter = max(cl_et_lamp_radius->value, 0.5f);
+        } else if (cl.bsp->q1 && strcmp(ent.classname, "dynamic_light")) {
             // Quake 1 (CL_IsQ1KexLight): no CS_DYNAMICLIGHTS - a light the
             // game switches is switched through its style
             ent.targetname[0] = 0;
@@ -487,7 +1892,7 @@ void CL_LoadDynamicLights(void)
         dl->q1_light = q1_light;
         // the size the old import gave a Quake 1 light, so replacing one is
         // the light it was
-        dl->emitter_radius = q1_brightness > 0.0f ? Q1_EMITTER_RADIUS : 0.0f;
+        dl->emitter_radius = q1_brightness > 0.0f ? Q1_EMITTER_RADIUS : et_emitter;
 
         // the maps are consistent about writing _color in 0..1, but a stray
         // 0..255 value would be blindingly wrong rather than subtly wrong
@@ -540,6 +1945,36 @@ void CL_LoadDynamicLights(void)
 
     Z_Free(named);
 
+    // the lamps of an Enemy Territory map's light grid (CL_ETGridLamps): each
+    // as bright as gives the grid's points the light they have - light x
+    // distance squared, in the sun's units (pt_q3_sun_scale), as a sphere
+    // light's radiance x 25 (add_dlights) / the frame's cl_dynamic_light_scale
+    if (et_num_grid_lamps) {
+        const float radius = max(cl_et_lamp_radius->value, 0.5f);
+        float sun_scale = Cvar_VariableValue("pt_q3_sun_scale");
+        const float frame_scale = max(cl_dynamic_light_scale->value, 0.01f);
+
+        if (sun_scale <= 0.0f)
+            sun_scale = 0.05f;
+        for (int i = 0; i < et_num_grid_lamps; i++) {
+            cdynamiclight_t *dl = &cl_dynamiclights[cl_num_dynamiclights++];
+
+            VectorCopy(et_grid_lamps[i].origin, dl->origin);
+            VectorCopy(et_grid_lamps[i].color, dl->color);
+            et_colour_as_light(dl->color);
+            dl->switch_index = -1;
+            dl->vol_scale = LIGHT_VOLUMETRIC_SCALE_UNSET;
+            dl->emitter_radius = radius;
+            dl->reach = et_grid_lamps[i].reach;
+            dl->intensity = et_grid_lamps[i].strength * sun_scale * 25.0f / ((float)M_PI * radius * radius)
+                / frame_scale * max(0.0f, cl_et_grid_lamp_scale->value);
+            VectorCopy(dl->origin, dl->spawn_origin);
+        }
+    }
+
+    if (cl.bsp->et)
+        Com_Printf("Enemy Territory map: %d lamps in all (the grid's, dlights, %d coronas with no grid lamp near)%s\n", cl_num_dynamiclights, et_coronas_lit,
+                   cl_dynamic_lights->integer ? "" : " (dormant: cl_dynamic_lights is 0)");
     Com_DPrintf("%s: %d dynamic_light (%d switchable, %d off at spawn, %d unresolved targets)\n",
                 cl.mapname, cl_num_dynamiclights, num_switchable, skipped_off, unresolved);
 }
@@ -573,6 +2008,9 @@ void CL_AddDynamicLightsToScene(void)
 
     // the Quake III skull lamps' spot lights (q3lamps.c)
     CL_AddQ3LampsToScene();
+
+    // Enemy Territory's coronas as the game draws them
+    CL_AddETCoronaSprites();
 
     if (!cl_num_dynamiclights)
         return;
@@ -652,6 +2090,8 @@ void CL_AddDynamicLightsToScene(void)
         // retunes the light just added; the sentinel puts it back on the
         // pt_fog_scale_dynamic class default, which is the normal case
         V_SetLightVolumetricScale(dl->vol_scale);
+        if (dl->reach > 0.0f && !dl->is_spot)
+            V_SetLightReach(dl->reach);
 
         // a map light, not a flash: the fog keeps it on the long history
         V_MarkLightFixture();
@@ -728,6 +2168,20 @@ void CL_InitDynamicLights(void)
     // clamped to its radius and these are inverse-square - so this is the
     // knob to turn if the maps come out too bright or too dark.
     cl_dynamic_light_scale = Cvar_Get("cl_dynamic_light_scale", "0.5", CVAR_ARCHIVE);
+
+    // Enemy Territory's coronas and dlights as lights (ENEMY TERRITORY's LAMPS
+    // above); read as a map loads
+    cl_et_corona_light = Cvar_Get("cl_et_corona_light", "300", CVAR_ARCHIVE);
+    cl_et_dlight_light = Cvar_Get("cl_et_dlight_light", "300", CVAR_ARCHIVE);
+    cl_et_lamp_scale = Cvar_Get("cl_et_lamp_scale", "20", CVAR_ARCHIVE);
+    cl_et_lamp_radius = Cvar_Get("cl_et_lamp_radius", "4", CVAR_ARCHIVE);
+    cl_et_corona_near = Cvar_Get("cl_et_corona_near", "256", CVAR_ARCHIVE);
+    cl_et_corona_sprites = Cvar_Get("cl_et_corona_sprites", "0", 0);
+    cl_et_corona_far = Cvar_Get("cl_et_corona_far", "1536", 0);
+    // its lamps found again in the light grid (CL_ETGridLamps)
+    cl_et_grid_lamps = Cvar_Get("cl_et_grid_lamps", "1", CVAR_ARCHIVE);
+    cl_et_grid_lamp_scale = Cvar_Get("cl_et_grid_lamp_scale", "1", CVAR_ARCHIVE);
+    cl_et_grid_lamp_min = Cvar_Get("cl_et_grid_lamp_min", "24", CVAR_ARCHIVE);
 
     // Full cone angle, in degrees, for a light that aims at something but
     // sets no shadowlightconeangle of its own.

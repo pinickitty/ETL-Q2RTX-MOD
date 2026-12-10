@@ -36,6 +36,7 @@ hitAttributeEXT vec2 hit_attribs;
 
 void main()
 {
+	pt_mask_hit_t = gl_HitTEXT;
 	if (!pt_logic_masked(gl_PrimitiveID, gl_InstanceID, gl_GeometryIndexEXT, gl_InstanceCustomIndexEXT, hit_attribs.xy))
 		ignoreIntersectionEXT;
 }

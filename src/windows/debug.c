@@ -243,16 +243,23 @@ LONG WINAPI Sys_ExceptionFilter(LPEXCEPTION_POINTERS exceptionInfo)
     VID_Shutdown();
 #endif
 
-    ret = MessageBox(NULL,
-                     PRODUCT " has encountered an unhandled "
-                     "exception and needs to be terminated.\n"
-                     "Would you like to generate a crash report?",
-                     CRASH_TITLE,
-                     MB_ICONERROR | MB_YESNO
-#if !USE_CLIENT
-                     | MB_SERVICE_NOTIFICATION
-#endif
-                    );
+    // Q2RTX_CRASH_REPORT set in the environment: the report is written without
+    // asking - a run with nobody at the screen (a script loading a list of
+    // maps) must not sit behind a dialog
+    if (GetEnvironmentVariableA("Q2RTX_CRASH_REPORT", NULL, 0)) {
+        ret = IDYES;
+    } else {
+        ret = MessageBox(NULL,
+                         PRODUCT " has encountered an unhandled "
+                         "exception and needs to be terminated.\n"
+                         "Would you like to generate a crash report?",
+                         CRASH_TITLE,
+                         MB_ICONERROR | MB_YESNO
+    #if !USE_CLIENT
+                         | MB_SERVICE_NOTIFICATION
+    #endif
+                        );
+    }
     if (ret == IDNO) {
         goto finalize;
     }
@@ -538,7 +545,8 @@ LONG WINAPI Sys_ExceptionFilter(LPEXCEPTION_POINTERS exceptionInfo)
 
     pSymCleanup(processHandle);
 
-    pShellExecuteA(NULL, "open", path, NULL, execdir, SW_SHOW);
+    if (!GetEnvironmentVariableA("Q2RTX_CRASH_REPORT", NULL, 0))   // nobody to show it to
+        pShellExecuteA(NULL, "open", path, NULL, execdir, SW_SHOW);
 
 finalize:
     // Try to quit nicely, most importantly, try to flush and close the console log.

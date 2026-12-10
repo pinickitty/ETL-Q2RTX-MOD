@@ -293,6 +293,26 @@ sample_spherical_triangle(vec3 pt, mat3 positions, vec2 rnd, out vec3 light_norm
    flying sideways): the side away from the fire 1/30 of what he saw, the
    fire's side lit; hovering, an even glow about 1/14 of it. The shadow ray
    goes to the middle of the line's fire. */
+/* A SPHERE LIGHT WITH A REACH (2026-12-09; positions[1].z, dlight_t.reach). An
+   Enemy Territory "light" is linear unless told otherwise: the compiler gave a
+   point its light value less the distance, and nothing beyond. A sphere light
+   gives S / d^2 for ever. This is what turns the one into the other: with the
+   light as bright as S = 4/27 reach^3 (client dynamiclights.c), S / d^2 times
+   this is reach - d. It is 1 at two thirds of the reach and less everywhere
+   else, so nothing is ever brighter than the sphere light it is made of.
+   Both the pick (light_lists.h projected_sphere_area) and the sample
+   (sample_projected_sphere, below: 1 / pdfw) carry it, so every user does:
+   the path tracer, ReSTIR, the fog. 1 = no reach. */
+float
+sphere_light_reach(mat3 positions, float dist)
+{
+	float reach = positions[1].z;
+	if (!(reach > 0.0))
+		return 1.0;
+	float x = dist / reach;
+	return x < 1.0 ? 6.75 * x * x * (1.0 - x) : 0.0;
+}
+
 vec3
 sample_projected_sphere(vec3 p, mat3 positions, vec2 rnd, out vec3 light_normal, out float pdfw)
 {
@@ -324,7 +344,9 @@ sample_projected_sphere(vec3 p, mat3 positions, vec2 rnd, out vec3 light_normal,
 
 	float projected_area = 2 * (1 - sqrt(max(0, 1 - ls_square(sphere_radius * rdist))));
 	projected_area = min(projected_area, 2 * M_PI); //max solid angle
-	pdfw = 1.0 / projected_area;
+	// (a light with a reach: less of it, none beyond)
+	projected_area *= sphere_light_reach(positions, dist);
+	pdfw = projected_area > 0.0 ? 1.0 / projected_area : 0.0;
 
 	mat3 onb = construct_ONB_frisvad(L);
 	vec3 diskpt;

@@ -119,6 +119,325 @@ static int SV_InlineModelSlots(int nummodels)
     return nummodels + (nummodels >= MODELINDEX_PLAYER);
 }
 
+/*
+An Enemy Territory map has no deathmatch start: its players spawn at
+team_CTF_redspawn and team_CTF_bluespawn, by team and by which spawn the team
+holds. The game here is still Quake II's, which ends the map with an error when
+it finds nowhere to put a player. So the map's entities go to the game with an
+info_player_deathmatch added at each team spawn, and one info_player_start at
+the first, for walking around the map. (The map viewer's stand-in: the real
+game arrives with Enemy Territory's own game code.)
+*/
+#define ET_MAX_STARTS   64
+#define ET_MAX_HIDDEN   512
+
+typedef struct {
+    int     count;
+    char    names[ET_MAX_HIDDEN][64];
+} et_hidden_t;
+
+// where a key's value starts and ends in an entity's text
+static bool et_entity_span(const char *ent, const char *end, const char *key, const char **v0, const char **v1)
+{
+    const size_t keylen = strlen(key);
+
+    for (const char *p = ent; p < end; p++) {
+        if (*p != '"' || p + keylen + 2 > end || Q_strncasecmp(p + 1, key, keylen) || p[keylen + 1] != '"')
+            continue;
+        const char *v = memchr(p + keylen + 2, '"', end - (p + keylen + 2));
+        if (!v)
+            return false;
+        const char *vend = memchr(v + 1, '"', end - (v + 1));
+        if (!vend)
+            return false;
+        *v0 = v + 1;
+        *v1 = vend;
+        return true;
+    }
+    return false;
+}
+
+static bool et_entity_key(const char *ent, const char *end, const char *key, char *out, size_t size)
+{
+    const char *v0, *v1;
+
+    if (!et_entity_span(ent, end, key, &v0, &v1))
+        return false;
+    Q_strlcpy(out, v0, min(size, (size_t)(v1 - v0) + 1));
+    return true;
+}
+
+static void et_hide(et_hidden_t *h, const char *name, bool hide)
+{
+    for (int i = 0; i < h->count; i++) {
+        if (!Q_stricmp(h->names[i], name)) {
+            if (!hide)
+                h->names[i][0] = 0;
+            return;
+        }
+    }
+    if (hide && h->count < ET_MAX_HIDDEN)
+        Q_strlcpy(h->names[h->count++], name, sizeof(h->names[0]));
+}
+
+static bool et_is_hidden(const et_hidden_t *h, const char *name)
+{
+    if (!name[0])
+        return false;
+    for (int i = 0; i < h->count; i++)
+        if (!Q_stricmp(h->names[i], name))
+            return true;
+    return false;
+}
+
+/*
+What the map's script hides before the first frame: "setstate <targetname>
+invisible" in an entity's spawn event (maps/<map>.script). A map keeps the
+broken and the whole version of a wall, a tank or a bridge in the same place
+and its script shows one of them; with none of the script run, both were there.
+Only the spawn events are read - what the script does later is the game's.
+*/
+static void et_script_hidden(et_hidden_t *h)
+{
+    char        path[MAX_QPATH], prev[64] = "", name[64];
+    char        *data;
+    const char  *s;
+    int         depth = 0;
+    bool        in_spawn = false;
+
+    // sv.name is "et/<map>"
+    if (Q_snprintf(path, sizeof(path), "maps/%s.script", sv.name + 3) >= sizeof(path))
+        return;
+    if (FS_LoadFile(path, (void **)&data) < 0 || !data)
+        return;
+
+    s = data;
+    while (s) {
+        const char *tok = COM_Parse(&s);
+
+        if (!s)
+            break;
+        if (!strcmp(tok, "{")) {
+            depth++;
+            if (depth == 2 && !Q_stricmp(prev, "spawn"))
+                in_spawn = true;
+        } else if (!strcmp(tok, "}")) {
+            if (depth == 2)
+                in_spawn = false;
+            if (depth > 0)
+                depth--;
+        } else if (in_spawn && !Q_stricmp(tok, "setstate")) {
+            Q_strlcpy(name, COM_Parse(&s), sizeof(name));
+            if (!s)
+                break;
+            tok = COM_Parse(&s);
+            if (!s)
+                break;
+            et_hide(h, name, !Q_stricmp(tok, "invisible"));
+            continue;
+        }
+        Q_strlcpy(prev, tok, sizeof(prev));
+    }
+    FS_FreeFile(data);
+}
+
+/*
+An Enemy Territory map's entities, for a game that is not Enemy Territory's.
+
+Until its own game runs here (ET-LEGACY-RTX-PLAN.md step 4) the Quake II game
+spawns the map, and it knows none of ET's classes: the tank, the gates, the
+crates, the doors and every placed model were missing. So the entity text is
+rewritten on its way to the game:
+
+  * a start for each team spawn - ET has no deathmatch start, and the game
+    will not run a map without one;
+  * what ET shows at the start, standing still: script_mover, func_explosive,
+    func_constructible that starts built, func_door_rotating become
+    func_static (the game's Quake III table makes that a func_wall, and draws
+    "model2" on it);
+  * what ET hides at the start is left out: a constructible not yet built,
+    START_INVIS, and what the map's script sets invisible (et_script_hidden);
+  * misc_gamemodel keeps its class (game g_q3.c draws it), with "modelscale"
+    as the game's "scale". An .mdc model is left out: no loader for it yet.
+
+Nothing moves, breaks or gets built, and a model the script hangs on another
+(attachtotag) stands where the map put it.
+*/
+static void et_entity_string(void)
+{
+    const char *in = sv.cm.cache->entitystring;
+    const size_t inlen = strlen(in);
+    const size_t size = inlen * 2 + ET_MAX_STARTS * 160 + 4096;
+    char *out, *cursor, *limit;
+    et_hidden_t *hidden;
+    int starts = 0, shown = 0, models = 0, left_out = 0;
+    bool has_start = false;
+
+    hidden = SV_Mallocz(sizeof(*hidden));
+    et_script_hidden(hidden);
+
+    out = SV_Malloc(size);
+    cursor = out;
+    limit = out + size - 1;
+
+    for (const char *p = in; (p = strchr(p, '{')) != NULL; ) {
+        const char *end = strchr(p, '}');
+        const char *v0 = NULL, *v1 = NULL;
+        char classname[64], model[MAX_QPATH], name[64], value[64], skin[MAX_QPATH];
+        const char *rename = NULL;
+        bool drop = false, gamemodel = false;
+        int flags = 0;
+
+        if (!end)
+            break;
+        if (!et_entity_key(p, end, "classname", classname, sizeof(classname)))
+            classname[0] = 0;
+        if (!et_entity_key(p, end, "model", model, sizeof(model)))
+            model[0] = 0;
+        if (!et_entity_key(p, end, "targetname", name, sizeof(name)))
+            name[0] = 0;
+        if (et_entity_key(p, end, "spawnflags", value, sizeof(value)))
+            flags = atoi(value);
+
+        if (!strcmp(classname, "info_player_start") || !strcmp(classname, "info_player_deathmatch"))
+            has_start = true;
+
+        if (model[0] == '*') {
+            if (!strcmp(classname, "func_constructible")) {
+                rename = "func_static";
+                drop = !(flags & 1);    // not START_BUILT
+            } else if (!strcmp(classname, "func_explosive") || !strcmp(classname, "func_static") ||
+                       !strcmp(classname, "script_mover")) {
+                rename = "func_static";
+                drop = (flags & 1) != 0;    // START_INVIS, TRIGGERSPAWN
+            } else if (!strcmp(classname, "func_door_rotating")) {
+                rename = "func_static";
+            }
+            if (rename && et_is_hidden(hidden, name))
+                drop = true;
+        } else if (!strcmp(classname, "misc_gamemodel")) {
+            const size_t len = strlen(model);
+
+            gamemodel = true;
+            drop = et_is_hidden(hidden, name) || (len > 4 && !Q_stricmp(model + len - 4, ".mdc"));
+
+            /* THE ENTITY'S OWN SKIN (2026-12-09; Nick: "crates for engineer
+               building required are rendering only white on fuel dump"). The
+               construction markers - cmarker_crates.md3, cmarker_flag.md3,
+               cmarker_sandbags.md3 - have no textures of their own: the entity
+               names a skin file ("skin" "models/mapobjects/cmarker/axis_crates.skin"),
+               one for each side. The model is handed over under the skin's name
+               and the renderer finds the mesh again from the map (refresh
+               models.c MOD_SkinModel), so the two sides' crates are two models. */
+            const size_t slen = et_entity_key(p, end, "skin", skin, sizeof(skin)) ? strlen(skin) : 0;
+            if (!(slen > 5 && !Q_stricmp(skin + slen - 5, ".skin") && len > 4 && !Q_stricmp(model + len - 4, ".md3")))
+                skin[0] = 0;
+        } else {
+            skin[0] = 0;
+        }
+        if (!gamemodel)
+            skin[0] = 0;
+
+        if (drop) {
+            left_out++;
+        } else if (cursor + (end - p) + 640 < limit) {
+            char *const copied = cursor;
+            char extra[512];
+
+            extra[0] = 0;
+            if (rename && et_entity_span(p, end, "classname", &v0, &v1)) {
+                memcpy(cursor, p, v0 - p);
+                cursor += v0 - p;
+                cursor += Q_scnprintf(cursor, limit - cursor, "%s", rename);
+                memcpy(cursor, v1, end - v1);
+                cursor += end - v1;
+                shown++;
+            } else if (skin[0] && et_entity_span(p, end, "model", &v0, &v1)) {
+                memcpy(cursor, p, v0 - p);
+                cursor += v0 - p;
+                cursor += Q_scnprintf(cursor, limit - cursor, "%s", skin);
+                memcpy(cursor, v1, end - v1);
+                cursor += end - v1;
+            } else {
+                memcpy(cursor, p, end - p);
+                cursor += end - p;
+            }
+            if (gamemodel) {
+                models++;
+                if (et_entity_key(p, end, "modelscale", value, sizeof(value)) && atof(value) > 0)
+                    cursor += Q_scnprintf(cursor, limit - cursor, "\"scale\" \"%s\"\n", value);
+            }
+            // A brush object whose model is scaled (etl_bergen's transmitter:
+            // a script_mover with "model2" and "modelscale" 2, drawn half its
+            // height). The game's "scale" would scale the brush with it, so
+            // the model is handed over as a placed model of its own at the
+            // same place, and taken off the brush ("model2" renamed).
+            if (rename) {
+                char model2[MAX_QPATH], origin[64], angles[64];
+                const size_t len = et_entity_key(p, end, "model2", model2, sizeof(model2)) ? strlen(model2) : 0;
+
+                if (len > 4 && Q_stricmp(model2 + len - 4, ".mdc") &&
+                    et_entity_key(p, end, "modelscale", value, sizeof(value)) && atof(value) > 0 && atof(value) != 1) {
+                    char *key;
+
+                    *cursor = 0;
+                    key = strstr(copied, "\"model2\"");
+                    if (key) {
+                        key[6] = '_';
+                        if (!et_entity_key(p, end, "origin", origin, sizeof(origin)))
+                            strcpy(origin, "0 0 0");
+                        if (!et_entity_key(p, end, "angles", angles, sizeof(angles)))
+                            strcpy(angles, "0 0 0");
+                        Q_snprintf(extra, sizeof(extra),
+                                   "{\n\"classname\" \"misc_gamemodel\"\n\"model\" \"%s\"\n\"origin\" \"%s\"\n"
+                                   "\"angles\" \"%s\"\n\"scale\" \"%s\"\n}\n",
+                                   model2, origin, angles, value);
+                        models++;
+                    }
+                }
+            }
+            *cursor++ = '}';
+            *cursor++ = '\n';
+            if (extra[0]) {
+                const size_t n = strlen(extra);
+                memcpy(cursor, extra, n);
+                cursor += n;
+            }
+        }
+        p = end + 1;
+    }
+
+    for (const char *p = in; starts < ET_MAX_STARTS && (p = strchr(p, '{')) != NULL; ) {
+        const char *end = strchr(p, '}');
+        char classname[64], origin[64], angle[32];
+
+        if (!end)
+            break;
+        if (et_entity_key(p, end, "classname", classname, sizeof(classname)) &&
+            (!strcmp(classname, "team_CTF_redspawn") || !strcmp(classname, "team_CTF_bluespawn")) &&
+            et_entity_key(p, end, "origin", origin, sizeof(origin)) && cursor + 400 < limit) {
+            if (!et_entity_key(p, end, "angle", angle, sizeof(angle)))
+                strcpy(angle, "0");
+            if (!starts && !has_start)
+                cursor += Q_scnprintf(cursor, limit - cursor,
+                                      "{\n\"classname\" \"info_player_start\"\n\"origin\" \"%s\"\n\"angle\" \"%s\"\n}\n",
+                                      origin, angle);
+            cursor += Q_scnprintf(cursor, limit - cursor,
+                                  "{\n\"classname\" \"info_player_deathmatch\"\n\"origin\" \"%s\"\n\"angle\" \"%s\"\n}\n",
+                                  origin, angle);
+            starts++;
+        }
+        p = end + 1;
+    }
+    *cursor = 0;
+
+    Com_Printf("Enemy Territory map: %d brush objects and %d placed models shown standing still, "
+               "%d hidden at the start left out (%d by the map's script), %d team spawns as starts\n",
+               shown, models, left_out, hidden->count, starts);
+    Z_Free(hidden);
+    sv.entitystring = out;
+}
+
 // optionally load the entity string from external source
 static void override_entity_string(const char *server)
 {
@@ -293,6 +612,8 @@ void SV_SpawnServer(mapcmd_t *cmd, qboolean isMguMap)
 
         sv.cm = cmd->cm;
         sprintf(sv.configstrings[CS_MAPCHECKSUM], "%d", (int)sv.cm.cache->checksum);
+        if (sv.cm.cache->et && !sv.entitystring)
+            et_entity_string();
 
         // set inline model names: "*N" at model index N + 1, except that
         // MODELINDEX_PLAYER is never a model (see PF_FindIndex), so from "*254"
@@ -463,9 +784,18 @@ bool SV_ParseMapCmd(mapcmd_t *cmd)
         cmd->state = ss_cinematic;
     }
     else {
+        // An Enemy Territory map is "et/<name>" (files.c FS_SEARCH_ET). Its
+        // data goes on the path, in Quake III's place, BEFORE the map is
+        // read: the loader looks the map's shaders up as it goes. Any other
+        // map takes it off again. Put back if the map does not load, so the
+        // map still showing keeps finding its own files.
+        const bool et_was = FS_SetETMode(!Q_strncasecmp(s, "et/", 3));
+
         if (Q_concat(expanded, sizeof(expanded), "maps/", s, ".bsp") < sizeof(expanded)) {
             ret = CM_LoadMap(&cmd->cm, expanded);
         }
+        if (ret < 0)
+            FS_SetETMode(et_was);
         cmd->state = ss_game;
         Com_LoadMark("collision map");
 
@@ -479,6 +809,7 @@ bool SV_ParseMapCmd(mapcmd_t *cmd)
                            "model indexes up to %d (the most is %d)\n", expanded,
                            cmd->cm.cache->nummodels - 1, slots, MAX_MODELS - 1);
                 CM_FreeMap(&cmd->cm);
+                FS_SetETMode(et_was);
                 return false;
             }
         }

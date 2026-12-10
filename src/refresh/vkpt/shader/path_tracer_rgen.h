@@ -143,6 +143,23 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog)
 		// a Quake III sky's cloud layers, over its far box
 		if (Q3_SHADERS && global_ubo.q3_sky_num_layers > 0)
 			envmap = q3_sky_clouds_fogged(direction, envmap, q1_fog);
+		// the picture decoded (pt_env_srgb, global_ubo.h)
+		if (global_ubo.pt_env_srgb > 0)
+		{
+			envmap = max(envmap, vec3(0.0));
+			// 1 = the light that comes out as the number the game shows (q3stages.c
+			// vkpt_q3_picture_decode); else a plain power
+			if (abs(global_ubo.pt_env_srgb - 1.0) < 0.001)
+			{
+				float g = global_ubo.tm_gamma > 0.0 ? global_ubo.tm_gamma : 1.0;
+				// (with the gamma on the picture's numbers, tm_gamma_encoded: sRGB's own decode)
+				if (global_ubo.tm_gamma_encoded > 0.0)
+					g = 1.0;
+				envmap = pow(q1_sky_srgb_to_linear(pow(envmap, vec3(1.0 / g))), vec3(g));
+			}
+			else
+				envmap = pow(envmap, vec3(global_ubo.pt_env_srgb));
+		}
 #if DESATURATE_ENVIRONMENT_MAP
 		float avg = (envmap.x + envmap.y + envmap.z) / 3.0;
 		envmap = mix(envmap, avg.xxx, 0.1) * 0.5;
@@ -167,7 +184,20 @@ env_map_seen(vec3 direction, bool remove_sun)
 vec3
 env_map(vec3 direction, bool remove_sun)
 {
-	return env_map_sky(direction, remove_sun, vec4(0.0)) * global_ubo.q1_sky_light_tint.rgb;
+	vec3 light = env_map_sky(direction, remove_sun, vec4(0.0)) * global_ubo.q1_sky_light_tint.rgb;
+	/* AN ENEMY TERRITORY SKY'S LIGHT AS AN EVEN DOME (2026-12-09, q3_sky_even,
+	   pt_q3_sky_even). The game's compiler lit a map with its sky as a dome
+	   of equal lights, one colour from every direction - not with the sky's
+	   picture. A night sky's picture is near black overhead and lighter at its
+	   edge, and its light here is set by its average: open ground got what the
+	   map asked, but a yard between buildings sees only the dark overhead part
+	   and got half of it - goldrush's bank yard, whose light is nearly all sky
+	   (its bake has 50 of the sky's 54 at head height there), was 0.70 of the
+	   game's. So the same light from every direction: the picture's average
+	   in the tint's colour. The sky as drawn is untouched (env_map_seen). */
+	if (global_ubo.q3_sky_even.a > 0.0)
+		light = mix(light, global_ubo.q3_sky_even.rgb, min(global_ubo.q3_sky_even.a, 1.0));
+	return light;
 }
 
 // depends on env_map
@@ -533,7 +563,7 @@ trace_geometry_ray(Ray ray, bool cull_back_faces, int instance_mask)
 		switch (sbtOffset)
 		{
 		case SBTO_MASKED:
-			if (pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary))
+			if (pt_mask_at(rayQueryGetIntersectionTEXT(rayQuery, false)) && pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary))
 				rayQueryConfirmIntersectionEXT(rayQuery);
 			break;
 		}
@@ -597,7 +627,7 @@ trace_geometry_ray_skip_liquid(Ray ray, bool cull_back_faces, int instance_mask)
 		if (is_water(t.material_id) || is_slime(t.material_id))
 			continue;
 
-		if (sbtOffset != SBTO_MASKED || pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary))
+		if (sbtOffset != SBTO_MASKED || (pt_mask_at(rayQueryGetIntersectionTEXT(rayQuery, false)) && pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary)))
 			rayQueryConfirmIntersectionEXT(rayQuery);
 	}
 
@@ -885,7 +915,7 @@ trace_shadow_ray(Ray ray, int cull_mask)
 
 		if (!isProcedural && sbtOffset == SBTO_MASKED)
 		{
-			if (pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary))
+			if (pt_mask_at(rayQueryGetIntersectionTEXT(rayQuery, false)) && pt_logic_masked(primitiveID, instanceID, geometryIndex, instanceCustomIndex, bary))
 				rayQueryConfirmIntersectionEXT(rayQuery);
 		}
 	}

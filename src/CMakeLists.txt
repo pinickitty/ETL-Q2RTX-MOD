@@ -695,6 +695,14 @@ function(CCompilerFlagStringAppend flagvar flagstr)
     endif()
 endfunction()
 
+# A call to a function with no declaration in sight is an error, not a warning
+# (C4013): the compiler takes it to return int, and a float comes back as
+# garbage. It gave every Enemy Territory map with fog a random fog colour
+# (2026-12-09, vkpt fog.c).
+if(MSVC)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /we4013")
+endif()
+
 if(NOT MSVC)
     CCompilerFlagStringAppend(CMAKE_C_FLAGS "-fsigned-char")
     CCompilerFlagStringAppend(CMAKE_C_FLAGS "-Wall")
@@ -977,7 +985,7 @@ IF (WIN32)
         TARGET_LINK_LIBRARIES(client winmm ws2_32)
         SET_TARGET_PROPERTIES(client PROPERTIES VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
         # macro redefinition, deprecation
-        TARGET_COMPILE_OPTIONS(client PRIVATE /wd4005 /wd4996)
+        TARGET_COMPILE_OPTIONS(client PRIVATE /wd4005 /wd4996 /we4013)
     ENDIF()
 
     TARGET_INCLUDE_DIRECTORIES(server PRIVATE ../VC/inc)

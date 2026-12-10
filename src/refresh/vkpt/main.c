@@ -166,6 +166,9 @@ static void q1_sky_light_tint(vec3_t out)
 {
 	for (int i = 0; i < 3; i++)
 		out[i] = q1_sky_shown() ? max(cvar_pt_q1_sky_light_rgb[i]->value, 0.f) : 1.f;
+	// an Enemy Territory map's sky light in the colour its bake had (q3stages.c)
+	if (!q1_sky_shown())
+		vkpt_q3_sky_light_tint(out);
 }
 
 static cvar_t *cvar_pt_q1_skyfog;
@@ -4374,7 +4377,9 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 				// own `inside` (a lost soul's Flow fire) - and the slot may hold
 				// a spot light's profile from an earlier frame
 				light->positions[4] = max(dlight->inside, 0.f);
-				light->positions[5] = 0.f;
+				// its reach, 0 = none (dlight_t.reach; shader light_sampling.h
+				// sphere_light_reach)
+				light->positions[5] = max(dlight->reach, 0.f);
 				hash.model = 0xFE;
 				break;
 			case DLIGHT_SPOT:
@@ -7608,6 +7613,10 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		vec3_t tint;
 		q1_sky_light_tint(tint);    // its light's colour: env_map, not the sky as drawn
 		Vector4Set(ubo->q1_sky_light_tint, tint[0], tint[1], tint[2], 0.f);
+		// an Enemy Territory sky's light from every direction alike (pt_q3_sky_even)
+		Vector4Clear(ubo->q3_sky_even);
+		if (!shown)
+			vkpt_q3_sky_even(tint, ubo->q3_sky_even);
 		q1_sky_fog(ubo->q1_sky_fog);    // the sky as drawn: the rerelease's "_skyfog"
 		if (shown) {
 			ubo->pt_sky_brightness *= max(0.f, cvar_pt_q1_sky_brightness->value) / (q1_sky_scale * q1_sky_light());
@@ -11958,6 +11967,15 @@ IMG_ReadPixels_RTX(int *width, int *height, int *rowbytes)
 		return NULL;
 	}
 
+	// No swap chain at this moment (it is taken down while the window has no
+	// size, and rebuilt): nothing to read. A level shot asked for just then
+	// crashed here on the null list of images (2026-12-09).
+	if (!qvk.swap_chain_images || qvk.current_swap_chain_image_index >= qvk.num_swap_chain_images)
+	{
+		Com_EPrintf("IMG_ReadPixels: no swap chain image to read\n");
+		return NULL;
+	}
+
 	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 	VkImage swap_chain_image = qvk.swap_chain_images[qvk.current_swap_chain_image_index];
@@ -12249,6 +12267,15 @@ IMG_ReadPixelsHDR_RTX(int *width, int *height)
 		return NULL;
 	}
 
+	// No swap chain at this moment (it is taken down while the window has no
+	// size, and rebuilt): nothing to read. A level shot asked for just then
+	// crashed here on the null list of images (2026-12-09).
+	if (!qvk.swap_chain_images || qvk.current_swap_chain_image_index >= qvk.num_swap_chain_images)
+	{
+		Com_EPrintf("IMG_ReadPixels: no swap chain image to read\n");
+		return NULL;
+	}
+
 	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
 	VkImage swap_chain_image = qvk.swap_chain_images[qvk.current_swap_chain_image_index];
@@ -12497,15 +12524,21 @@ static byte *q3_sky_faces(const char *shader_name, const char *const suf[6], int
 		for (int f = 0; f < 6; f++) {
 			Q_concat(path, sizeof(path), sh->sky_farbox, "_", suf[f], ".tga");
 			box[f] = q3_sky_load(path);
-			// square and all one size: the faces are copied as size x size
-			if (!box[f] || box[f]->upload_width != box[0]->upload_width ||
-				box[f]->upload_height != box[0]->upload_width) {
+			if (!box[f] || box[f]->upload_width <= 0 || box[f]->upload_height <= 0) {
 				have_box = false;
 				break;
 			}
 		}
-		if (have_box)
-			size = box[0]->upload_width;
+		/* The faces need not be one size: Enemy Territory's etl_base ships
+		   five faces of 2048 and a "dn" of 128 - nobody sees under the map -
+		   and the box was thrown away for it ("no far box or cloud layer to
+		   show"), leaving the procedural sky. The largest sets the size; a
+		   smaller one is stretched to it in the copy below. */
+		if (have_box) {
+			size = 0;
+			for (int f = 0; f < 6; f++)
+				size = max(size, max(box[f]->upload_width, box[f]->upload_height));
+		}
 	}
 
 	// the cloud layers
@@ -12526,10 +12559,31 @@ static byte *q3_sky_faces(const char *shader_name, const char *const suf[6], int
 		num_layers++;
 	}
 
+	/* A SKY WITH NOTHING TO DRAW (Enemy Territory's railgun: "skyparms - 200 -"
+	   and no stage). The game draws no sky there at all - the map's white fog
+	   is what fills the view - and here the map fell back to the built-in
+	   evening sky, orange over a snow map, with that sky's sun in place of the
+	   map's own. A sky that states its light (q3map_skylight) is given one
+	   flat overcast colour instead: grey, in the hue of its sun. It then
+	   lights the map as any other sky does (q3stages.c THE SKY'S OWN LIGHT)
+	   and the map's own sun stands. */
+	bool flat = false;
+	byte flat_rgba[4] = { 153, 153, 153, 255 };
 	if (!have_box && !num_layers) {
-		q3_sky_unload_all(box, layers, 0);
-		Com_WPrintf("Quake III sky shader %s: no far box or cloud layer to show\n", shader_name);
-		return NULL;
+		if (sh->sky_light <= 0.f) {
+			q3_sky_unload_all(box, layers, 0);
+			Com_WPrintf("Quake III sky shader %s: no far box or cloud layer to show\n", shader_name);
+			return NULL;
+		}
+		flat = true;
+		size = 4;
+		if (sh->has_sun) {
+			const float peak = max(sh->sun_color[0], max(sh->sun_color[1], sh->sun_color[2]));
+			for (int k = 0; k < 3 && peak > 0.f; k++)
+				flat_rgba[k] = (byte)(153.f * sh->sun_color[k] / peak);
+		}
+		Com_Printf("Sky shader %s draws nothing: a flat overcast sky (%d %d %d)\n", shader_name,
+			flat_rgba[0], flat_rgba[1], flat_rgba[2]);
 	}
 
 	size_t face_bytes = (size_t)size * size * 4;
@@ -12546,10 +12600,24 @@ static byte *q3_sky_faces(const char *shader_name, const char *const suf[6], int
 			if (!strcmp(gl_faces[a], suf[f]))
 				axis = a;
 
-		if (have_box)
+		if (have_box && box[f]->upload_width == size && box[f]->upload_height == size) {
 			memcpy(out, box[f]->pix_data, face_bytes);
-		else
+		} else if (have_box) {
+			const int bw = box[f]->upload_width, bh = box[f]->upload_height;
+			const uint32_t *src = (const uint32_t *)box[f]->pix_data;
+			uint32_t *dst = (uint32_t *)out;
+
+			for (int y = 0; y < size; y++) {
+				const uint32_t *row = src + (size_t)((int64_t)y * bh / size) * bw;
+				for (int x = 0; x < size; x++)
+					dst[(size_t)y * size + x] = row[(int64_t)x * bw / size];
+			}
+		} else if (flat) {
+			for (size_t p = 0; p < face_bytes; p += 4)
+				memcpy(out + p, flat_rgba, 4);
+		} else {
 			memset(out, 0, face_bytes);
+		}
 
 		if (box_data)
 			memcpy(box_data + face_bytes * f, out, face_bytes);
@@ -12908,11 +12976,27 @@ R_SetSky_RTX(const char *name, float rotate, int autorotate, const vec3_t axis)
 			vkpt_q3_sky_set(NULL);
 		if (data) {
 			const uint32_t *pix = (const uint32_t *)data;
+			// and its brightness as light, decoded (pt_env_srgb): each
+			// pixel's, not the average's - a few bright clouds on a dark
+			// sky are most of its light
+			float decode[256];
+			double light = 0.0, each[3] = { 0.0, 0.0, 0.0 };
+			for (int v = 0; v < 256; v++)
+				decode[v] = vkpt_q3_picture_decode(v / 255.f);
 			for (size_t p = 0; p < (size_t)w_prev * h_prev * 6; p++) {
 				avg_color[0] += pix[p] & 0xff;
 				avg_color[1] += (pix[p] >> 8) & 0xff;
 				avg_color[2] += (pix[p] >> 16) & 0xff;
+				light += 0.299f * decode[pix[p] & 0xff] + 0.587f * decode[(pix[p] >> 8) & 0xff]
+					+ 0.114f * decode[(pix[p] >> 16) & 0xff];
+				each[0] += decode[pix[p] & 0xff];
+				each[1] += decode[(pix[p] >> 8) & 0xff];
+				each[2] += decode[(pix[p] >> 16) & 0xff];
 			}
+			vkpt_q3_sky_decoded((float)(light / ((double)w_prev * h_prev * 6)));
+			vkpt_q3_sky_decoded_peak((float)(max(each[0], max(each[1], each[2])) / ((double)w_prev * h_prev * 6)));
+			vkpt_q3_sky_decoded_rgb((float)(each[0] / ((double)w_prev * h_prev * 6)), (float)(each[1] / ((double)w_prev * h_prev * 6)),
+				(float)(each[2] / ((double)w_prev * h_prev * 6)));
 		}
 		i = 6;
 	} else if (name[0] == '&') {
@@ -13087,7 +13171,8 @@ static bool map_is_quake3(const char *name)
 	uint32_t header[2] = { 0, 0 };
 	bool q3 = len >= (int64_t)sizeof(header) &&
 		FS_Read(header, sizeof(header), f) == (int)sizeof(header) &&
-		LittleLong(header[0]) == IDBSPHEADER && LittleLong(header[1]) == 46;   // Q3_BSPVERSION
+		LittleLong(header[0]) == IDBSPHEADER &&
+		(LittleLong(header[1]) == 46 || LittleLong(header[1]) == 47);   // Q3_BSPVERSION, ET_BSPVERSION
 	FS_CloseFile(f);
 	return q3;
 }
@@ -13153,6 +13238,11 @@ vkpt_begin_registration(const char *name)
 	// loaded as q1/<map>), the same way, before its own maps/q1/<map>.cfg
 	if (!Q_strncasecmp(name, "q1/", 3))
 		Com_AddConfigFile("maps/quake1.cfg", 0);
+	// Every Enemy Territory map's (baseq2/maps/et.cfg - they are loaded as
+	// et/<map>, and no cfg is read from ET's own folder), before its own
+	// maps/et/<map>.cfg
+	if (!Q_strncasecmp(name, "et/", 3))
+		Com_AddConfigFile("maps/et.cfg", 0);
 	Com_AddConfigFile(va("maps/%s.cfg", name), 0);
 
 	// Quake III's quad damage look (powerups/quad) for this map, or none
@@ -13171,6 +13261,23 @@ vkpt_begin_registration(const char *name)
 		vkpt_fog_set_world(NULL);
 	}
 
+	// Enemy Territory's data or Quake III's (files.c FS_SEARCH_ET): the two games
+	// give different images, models and shaders the same names, and a name asked
+	// for again is answered from what is already loaded. So when the map's game
+	// is not the last map's, nothing registered before this map is kept - the
+	// frees a map load ends with, run now, while nothing has this map's sequence
+	// but what was registered just above. Pictures the menus and the HUD hold
+	// (IF_PERMANENT) stay, as they do through any map change.
+	{
+		static bool registered_et;
+		if (FS_ETMode() != registered_et) {
+			registered_et = FS_ETMode();
+			IMG_FreeUnused();
+			MOD_FreeUnused();
+			MAT_FreeUnused();
+		}
+	}
+
 	char bsp_path[MAX_QPATH];
 	Q_concat(bsp_path, sizeof(bsp_path), "maps/", name, ".bsp");
 	bsp_t *bsp;
@@ -13185,6 +13292,7 @@ vkpt_begin_registration(const char *name)
 	}
 	bsp_world_model = bsp;
 	vkpt_fog_set_world(bsp);  // a Quake III map's fog brushes
+	vkpt_q3_set_minlight(bsp->et ? bsp->q3_minlight : 0.f, bsp->q3_mincolor);    // an Enemy Territory map's least light
 	vkpt_flow_set_bsp(bsp);   // the view's PVS: Flow skips effects out of sight
 	vkpt_q1_sun_load(bsp->q1 ? bsp->entitystring : NULL);  // a Quake 1 map's sun
 	// Map load: the map's cfgs and BSP file, its textures (read and decoded on

@@ -1084,6 +1084,57 @@ fail:
 #define TAB_SIN(x) qvk.sintab[(x) & 255]
 #define TAB_COS(x) qvk.sintab[((x) + 64) & 255]
 
+/* ENEMY TERRITORY's SKIN FILE BESIDE THE MODEL (2026-12-09). Nick, etl_supply:
+   "a command post was rendered all white". Its model
+   (models/mapobjects/radios_sd/compostneutralclosed.md3) names no usable
+   shader on its surfaces; the map entity gives a "skin" -
+   compostneutralclosed.skin, lines of "surface,shader" - and the game draws
+   each surface with the shader that file names. Every command post's skin has
+   its model's own name, so a .skin file of that name beside the model is read
+   here, when the model loads, and a surface it names takes its shader. A
+   "skin" of another name (the construction flags' axis_cflag.skin on
+   cmarker_flag.md3) is not followed yet: the entity's key does not reach here.
+   False when there is no such file or it does not name the surface. */
+static bool md3_sibling_skin(const char *model_name, const char *surface, char *out, size_t out_size)
+{
+	char path[MAX_QPATH];
+	char *text = NULL;
+	bool found = false;
+
+	if (COM_StripExtension(path, model_name, sizeof(path)) >= sizeof(path) - 5)
+		return false;
+	Q_strlcat(path, ".skin", sizeof(path));
+	if (FS_LoadFile(path, (void **)&text) <= 0 || !text)
+		return false;
+
+	const size_t want = strlen(surface);
+	for (const char *line = text; line && *line && !found; ) {
+		const char *eol = strchr(line, 10);
+		const char *comma = strchr(line, ',');
+
+		while (*line == ' ' || *line == 9)
+			line++;
+		if (comma && (!eol || comma < eol) && (size_t)(comma - line) == want && !Q_strncasecmp(line, surface, want)) {
+			const char *v = comma + 1;
+			size_t n = 0;
+
+			while (*v == ' ' || *v == 9)
+				v++;
+			while (v[n] && v[n] != 10 && v[n] != 13 && v[n] != ' ' && v[n] != 9)
+				n++;
+			if (n > 0 && n < out_size) {
+				memcpy(out, v, n);
+				out[n] = 0;
+				found = true;
+			}
+		}
+		line = eol ? eol + 1 : NULL;
+	}
+
+	FS_FreeFile(text);
+	return found;
+}
+
 static int MOD_LoadMD3Mesh(model_t *model, maliasmesh_t *mesh,
 		const byte *rawdata, size_t length, size_t *offset_p)
 {
@@ -1157,10 +1208,32 @@ static int MOD_LoadMD3Mesh(model_t *model, maliasmesh_t *mesh,
 			return Q_ERR_STRING_TRUNCATED;
 		FS_NormalizePath(skinname);
 
+		// Enemy Territory names a surface's shader without an extension (the
+		// gun on oasis: models/mapobjects/pak75_sd/pak75), and a name with
+		// none is no path here ("Invalid quake path"): as the image it is
+		if (skinname[0] && !*COM_FileExtension(skinname))
+			Q_strlcat(skinname, ".tga", sizeof(skinname));
+
 		pbr_material_t * mat = MAT_Find(skinname, IT_SKIN, IF_NONE);
 		
 		mesh->materials[i] = mat;
     }
+
+	// the shader a skin file beside the model gives this surface (above)
+	{
+		char surface[sizeof(header.name) + 1];
+
+		memcpy(surface, header.name, sizeof(header.name));
+		surface[sizeof(header.name)] = 0;
+		if (surface[0] && md3_sibling_skin(model->name, surface, skinname, sizeof(skinname) - 4)) {
+			FS_NormalizePath(skinname);
+			if (!*COM_FileExtension(skinname))
+				Q_strlcat(skinname, ".tga", sizeof(skinname));
+			mesh->materials[0] = MAT_Find(skinname, IT_SKIN, IF_NONE);
+			if (mesh->numskins < 1)
+				mesh->numskins = 1;
+		}
+	}
 
 	// load all vertices
 	src_vert = (dmd3vertex_t *)(rawdata + header.ofs_verts);
