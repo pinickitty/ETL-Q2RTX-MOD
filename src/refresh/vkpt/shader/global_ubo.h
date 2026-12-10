@@ -724,7 +724,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	/* its three pictures: ambient light, directed light, the directed light's way */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_fill_images) \
 	/* x: how far into the room the fill is read, in grid cells (pt_q3_grid_fill_reach) */ \
-	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_fill_more) \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_fill_more) 	/* an Enemy Territory sky portal (props_skyportal, cameras.c): xyz where its view is seen from, w 1 = on (primary_rays.rgen) */ 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_portal) \
 	/* an Enemy Territory sky's light as an even dome: rgb what every direction gives, a how far toward it (pt_q3_sky_even; path_tracer_rgen.h env_map) */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_even) \
 	/* an Enemy Territory map's lightmaps as fill light (q3stages.c THE LIGHTMAPS AS FILL LIGHT): the first point and the strength; 1 / the spacing, and w 1 = in the grid fill's place; the points each way and the layers in a row; the six pictures, +x -x +y -y, +z -z */ \

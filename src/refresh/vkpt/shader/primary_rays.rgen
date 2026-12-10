@@ -1462,6 +1462,29 @@ main()
 		// reads it (indirect_lighting.rgen's reader is commented out), so it is gone.
 	}
 
+	/* AN ENEMY TERRITORY SKY PORTAL (cameras.c, props_skyportal): where the eye
+	   sees the sky, the view from the portal's origin the same way - etl_ice's
+	   mountains round the horizon. Its hit is the pixel's surface from here on;
+	   the effects and the Flow march below keep the eye's ray (smoke in front of
+	   the sky), which goes over to the portal after them, and the motion vector
+	   and depth are the sky's: what is seen there turns with the eye and never
+	   moves with it. The program pass (below) sees the portal's surface, so a
+	   program on it is run there. */
+	bool sky_portal = false;
+	if (global_ubo.q3_sky_portal.w > 0.0 && global_ubo.pt_show_sky == 0
+		&& (!found_intersection(ray_payload_geometry) || is_sky(get_hit_material_id(ray_payload_geometry))))
+	{
+		const RayPayloadGeometry sky_hit = ray_payload_geometry;
+		Ray portal_ray = ray;
+		portal_ray.origin = global_ubo.q3_sky_portal.xyz;
+		portal_ray.t_min = 0.0;
+		portal_ray.t_max = PRIMARY_RAY_T_MAX;
+		trace_geometry_ray(portal_ray, true, PRIMARY_RAY_CULL_MASK & ~AS_FLAG_VIEWER_WEAPON);
+		sky_portal = found_intersection(ray_payload_geometry) && !is_sky(get_hit_material_id(ray_payload_geometry));
+		if (!sky_portal)
+			ray_payload_geometry = sky_hit;
+	}
+
 	/* THE PROGRAMS IN A PASS OF THEIR OWN (spec_q3_program_pass, global_ubo.h). The
 	   surface is settled here (the decal walk and the beam's re-trace are done), and
 	   nothing below has been written yet: the first pass hands a pixel whose surface
@@ -1556,6 +1579,14 @@ main()
 	}
 	if (spec_flow_mode != 0u)
 		flow_split_hand_off(ipos, trace_overlay, ray.t_max, particle_layer ? overlay : effects);
+
+	// the sky portal's view (above): the ray from here on is the portal's
+	if (sky_portal)
+	{
+		ray.origin = global_ubo.q3_sky_portal.xyz;
+		ray.t_min = 0.0;
+		ray.t_max = ray_payload_geometry.hit_distance;
+	}
 
 	Triangle triangle;
 	if (found_intersection(ray_payload_geometry))
@@ -1737,6 +1768,15 @@ main()
 
 	vec3 pos_ws_curr = position;
 	vec3 pos_ws_prev = triangle.positions_prev * bary + texture_scroll_prev_offset(triangle, tex_coord);
+	if (sky_portal)
+	{
+		// as far along the eye's ray as it is along the portal's, round the eye
+		// now and round the eye of the last frame: it turns with the view only
+		const vec3 along = direction * ray_payload_geometry.hit_distance;
+		const vec3 cam_prev = -(transpose(mat3(global_ubo.V_prev)) * global_ubo.V_prev[3].xyz);
+		pos_ws_curr = global_ubo.cam_pos.xyz + along;
+		pos_ws_prev = cam_prev + along;
+	}
 
 	vec2 screen_pos_curr, screen_pos_prev;
 	float distance_curr, distance_prev;

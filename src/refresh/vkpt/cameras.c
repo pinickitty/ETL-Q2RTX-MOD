@@ -192,12 +192,39 @@ static const q3ent_t *q3_find(const q3ent_t *ents, int count, const char *target
 	return NULL;
 }
 
+/* AN ENEMY TERRITORY SKY PORTAL (2026-12-10). props_skyportal is Enemy
+   Territory's 3D sky: where the map's sky is, the game draws the view from the
+   portal's origin instead, turned as the eye is turned and never moved with it,
+   and then the far box behind that. etl_ice's is a room of mountains, the
+   snowy peaks round the horizon of every outdoor view; drawn as plain sky they
+   were missing, and the clouds were the far box's alone (HANDOVER's "etl_ice
+   camera 2 lacks the mountain backdrop"). Here the primary ray that meets the
+   sky goes on from the portal's origin, the same way (primary_rays.rgen). The
+   light of the world is not changed: the sun and the sky still light it as
+   before, and mirrors and bounces still see the far box. pt_sky_portal 0 = the
+   plain sky (any time). */
+static vec3_t   sky_portal_origin;
+static bool     sky_portal_found;
+static cvar_t   *cvar_pt_sky_portal;
+
+void vkpt_cameras_sky_portal(float out[4])
+{
+	if (!cvar_pt_sky_portal)
+		cvar_pt_sky_portal = Cvar_Get("pt_sky_portal", "1", 0);
+	out[0] = out[1] = out[2] = out[3] = 0.f;
+	if (!sky_portal_found || !cvar_pt_sky_portal->integer)
+		return;
+	VectorCopy(sky_portal_origin, out);
+	out[3] = 1.f;
+}
+
 void vkpt_cameras_load_q3(bsp_mesh_t* wm, const bsp_t* bsp)
 {
 	const char  *data;
 	q3ent_t     e, *ents;
 	int         count = 0, max = 0;
 
+	sky_portal_found = false;
 	if (!bsp->q3 || !bsp->entitystring)
 		return;
 
@@ -211,6 +238,14 @@ void vkpt_cameras_load_q3(bsp_mesh_t* wm, const bsp_t* bsp)
 	data = bsp->entitystring;
 	while (count < max && q3_parse_entity(&data, &e))
 		ents[count++] = e;
+
+	for (int i = 0; i < count && !sky_portal_found; i++) {
+		if (!strcmp(ents[i].classname, "props_skyportal") && ents[i].has_origin) {
+			VectorCopy(ents[i].origin, sky_portal_origin);
+			sky_portal_found = true;
+			Com_Printf("Sky portal at %.0f %.0f %.0f\n", sky_portal_origin[0], sky_portal_origin[1], sky_portal_origin[2]);
+		}
+	}
 
 	for (int i = 0; i < count; i++) {
 		const q3ent_t *surf = &ents[i], *cam, *aim;

@@ -63,3 +63,7 @@ baseq2/**/*.txt
 # After staging any asset directory, diff it:
 #   comm -13 <(git ls-files -- <dir> | sort) <(find <dir> -type f | sort)
 !rerelease/overrides/**
+
+# Game data is never committed (see ETL-ASSETS.md for where to get it)
+*.pk3
+*.PK3

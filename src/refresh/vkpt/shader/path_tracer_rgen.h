@@ -124,6 +124,8 @@ struct Ray {
 vec3
 env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog)
 {
+	// the cloud layers' own (main.c q3_sky_turn_box turns a far box only)
+	const vec3 world_direction = direction;
 	direction = (global_ubo.environment_rotation_matrix * vec4(direction, 0)).xyz;
 
 	vec3 envmap = vec3(0);
@@ -142,7 +144,7 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog)
 		envmap = textureLod(TEX_ENVMAP, direction.xzy, 0).rgb;
 		// a Quake III sky's cloud layers, over its far box
 		if (Q3_SHADERS && global_ubo.q3_sky_num_layers > 0)
-			envmap = q3_sky_clouds_fogged(direction, envmap, q1_fog);
+			envmap = q3_sky_clouds_fogged(world_direction, envmap, q1_fog);
 		// the picture decoded (pt_env_srgb, global_ubo.h)
 		if (global_ubo.pt_env_srgb > 0)
 		{

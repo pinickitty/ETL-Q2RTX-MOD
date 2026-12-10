@@ -30,6 +30,7 @@ void vkpt_cameras_load(bsp_mesh_t* wm, const char* map_name);
 typedef struct bsp_s bsp_t;
 typedef struct mface_s mface_t;
 void vkpt_cameras_load_q3(bsp_mesh_t* wm, const bsp_t* bsp);
+void vkpt_cameras_sky_portal(float out[4]);
 // The portal a face of a portal shader belongs to: the misc_portal_surface
 // within 64 units of its plane, as Quake III picks it. -1 for none - then the
 // face is a mirror, as in Quake III.

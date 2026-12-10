@@ -6776,6 +6776,19 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
 	}
 }
 
+/* A QUAKE III FAR BOX A QUARTER TURN ROUND (2026-12-10). The cube map is looked
+   up as direction.xzy with its faces in R_SetSky_RTX's order (ft bk up dn rt
+   lf), which shows ft to the east (+x) and rt to the north. Quake III's sky
+   (R_DrawSkyBox, MakeSkyVec's st_to_vec and sky_texorder) draws rt to the east,
+   bk to the north, lf to the west and ft to the south - stock ET: Legacy looking
+   each way shows exactly those, and etl_ice's sky (vanilla_sky_frost, the one
+   far box of the 16 maps) was the wrong clouds in every direction here. So a
+   Quake III far box is looked up turned 90 degrees about +z; its cloud layers
+   are drawn from the true direction (path_tracer_rgen.h env_map_sky), as
+   before. pt_q3_sky_turn 0 = as it was. Quake II's own skies are left as they
+   are. */
+static bool q3_sky_turn_box;
+
 static void
 prepare_sky_matrix(float time, vec3_t sky_matrix[3])
 {
@@ -7871,7 +7884,21 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	VectorCopy(sky_matrix[0], ubo->environment_rotation_matrix[0]);
 	VectorCopy(sky_matrix[1], ubo->environment_rotation_matrix[1]);
 	VectorCopy(sky_matrix[2], ubo->environment_rotation_matrix[2]);
+	// a Quake III far box: east to where its rt face is (q3_sky_turn_box)
+	if (q3_sky_turn_box && Cvar_Get("pt_q3_sky_turn", "1", 0)->integer)
+	{
+		for (int c = 0; c < 3; c++)
+		{
+			const float x = ubo->environment_rotation_matrix[c][0];
+			const float y = ubo->environment_rotation_matrix[c][1];
+			ubo->environment_rotation_matrix[c][0] = -y;
+			ubo->environment_rotation_matrix[c][1] = x;
+		}
+	}
 	
+
+	// an Enemy Territory sky portal (cameras.c): where the view through the sky is from
+	vkpt_cameras_sky_portal(ubo->q3_sky_portal);
 
 	if (wm->num_cameras > 0)
 	{
@@ -12600,6 +12627,8 @@ static byte *q3_sky_faces(const char *shader_name, const char *const suf[6], int
 			if (!strcmp(gl_faces[a], suf[f]))
 				axis = a;
 
+		if (have_box)
+			q3_sky_turn_box = true;
 		if (have_box && box[f]->upload_width == size && box[f]->upload_height == size) {
 			memcpy(out, box[f]->pix_data, face_bytes);
 		} else if (have_box) {
@@ -12965,6 +12994,7 @@ R_SetSky_RTX(const char *name, float rotate, int autorotate, const vec3_t axis)
 
 	// none unless this is a Quake III sky
 	vkpt_q3_sky_set(NULL);
+	q3_sky_turn_box = false;
 	// and not a Quake 1 one unless q1_sky_faces says so
 	q1_sky_scale = 0.f;
 

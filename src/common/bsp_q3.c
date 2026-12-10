@@ -825,6 +825,10 @@ static bool validate_patch(const q3dsurface_t *s, int numverts)
     return true;
 }
 
+#if USE_REF
+static bool dark_decal_left_out(const q3load_t *L, int shader);
+#endif
+
 static void build_patch(q3load_t *L, int surfnum)
 {
     const q3dsurface_t *s = &L->surfaces[surfnum];
@@ -865,6 +869,17 @@ static void build_patch(q3load_t *L, int surfnum)
     if (L->surfflags[shader] & SURF_NODRAW && !(L->surfflags[shader] & SURF_SKY))
         return;
 
+    /* A darkening decal on a curve (2026-12-10): etl_adlernest's tyre tracks
+       by the Allied spawn are patches of textures/snow_sd/snow_track03, the
+       shader fueldump's flat tracks use. Faces of it are left out
+       (build_trisurf: "BUT NOT ONE THAT ONLY DARKENS"), but patches were drawn,
+       and as the black cut-out they came out as black blotches on the road
+       where stock ET: Legacy shows faint marks. They are left out the same
+       way, with the same switch, until there is a soft darkening to draw them
+       with. */
+    if (dark_decal_left_out(L, shader))
+        return;
+
     q3vtx_t *grid = tessellate_patch(ctrl, width, height, L->drawsteps + base,
                                      L->drawsteps + base + uspans, &cols, &rows);
 
@@ -893,6 +908,21 @@ static void build_patch(q3load_t *L, int surfnum)
 }
 
 #if USE_REF
+// a polygonOffset decal that only darkens what is under it, while decals are
+// lifted (map_q3_decal_lift) and map_q3_decal_dark is 0: not drawn - see
+// build_trisurf's "BUT NOT ONE THAT ONLY DARKENS"
+static bool dark_decal_left_out(const q3load_t *L, int shader)
+{
+    char name[sizeof(L->shaders[shader].shader) + 1];
+
+    memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+    name[sizeof(name) - 1] = 0;
+    const q3shader_t *sh = Q3Shader_Find(name);
+    return sh && sh->polygon_offset && sh->dark_cutout &&
+           Cvar_Get("map_q3_decal_lift", "0.3", 0)->value > 0.f &&
+           !Cvar_Get("map_q3_decal_dark", "0", 0)->integer;
+}
+
 static void vertex_from_draw(const q3drawvert_t *dv, q3vtx_t *out)
 {
     VectorCopy(dv->xyz, out->xyz);
