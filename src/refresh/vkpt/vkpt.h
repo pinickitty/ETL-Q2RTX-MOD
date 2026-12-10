@@ -1036,6 +1036,7 @@ image_t *vkpt_alpha_mask_texture(image_t *image, int func);
 image_t *vkpt_colour_mask_texture(image_t *image, int threshold);
 image_t *vkpt_solid_texture(image_t *image, const char *tag, byte r, byte g, byte b);
 image_t *vkpt_tinted_texture(image_t *image, byte r, byte g, byte b);
+image_t *vkpt_darken_texture(image_t *image, byte r, byte g, byte b);
 image_t *vkpt_recoloured_texture(image_t *image, byte r, byte g, byte b, byte share);
 image_t *vkpt_glow_core_texture(image_t *image, byte percent);
 image_t *vkpt_solid_texture_named(image_t *like, imagetype_t type, const char *name, byte r, byte g, byte b);

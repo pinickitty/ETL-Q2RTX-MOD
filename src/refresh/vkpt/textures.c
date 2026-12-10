@@ -1344,6 +1344,60 @@ image_t *vkpt_tinted_texture(image_t *image, byte r, byte g, byte b)
 
 /*
 =================
+vkpt_darken_texture
+
+What a Quake III darkening decal (blendFunc GL_ZERO GL_ONE_MINUS_SRC_COLOR)
+leaves of what is under it: 1 - its colour x (r, g, b) bytes / 255 (rgbGen
+const; 255 for identity), in a clone named "<image>*D<rrggbb>.wal" - the
+multiply a multiply decal applies (material.c apply_q3_shader, A DARKENING
+DECAL). As stored (sRGB), as the game blended on the screen. NULL if (image)
+has no pixels left to clone.
+=================
+*/
+image_t *vkpt_darken_texture(image_t *image, byte r, byte g, byte b)
+{
+	if (!image || image == R_NOTEXTURE)
+		return NULL;
+
+	char name[MAX_IMAGE_PATH];
+	char suffix[16];
+	Q_snprintf(suffix, sizeof(suffix), "*D%02x%02x%02x.wal", r, g, b);
+	Q_strlcpy(name, image->name, sizeof(name));
+	char *dot = strrchr(name, '.');
+	if (dot && dot > strrchr(name, '/'))
+		*dot = 0;
+	if (strlen(name) + strlen(suffix) >= sizeof(name))
+		name[sizeof(name) - strlen(suffix) - 1] = 0;
+	Q_strlcat(name, suffix, sizeof(name));
+
+	image_t *prev_image = IMG_FindExisting(name, image->type);
+	if (prev_image != R_NOTEXTURE)
+	{
+		prev_image->registration_sequence = registration_sequence;
+		return prev_image;
+	}
+	if (!image->pix_data)
+		return NULL;
+
+	image_t *dark = IMG_Clone(image, name);
+	if (dark == R_NOTEXTURE || !dark->pix_data)
+		return NULL;
+
+	const byte k[3] = { r, g, b };
+	byte *pixel = dark->pix_data;
+	const int count = dark->upload_width * dark->upload_height;
+	for (int i = 0; i < count; i++, pixel += 4)
+	{
+		for (int c = 0; c < 3; c++)
+			pixel[c] = (byte)(255 - (pixel[c] * k[c] + 127) / 255);
+		pixel[3] = 255;
+	}
+
+	return dark;
+}
+
+/*
+=================
 vkpt_glow_core_texture
 
 (image), a Doom 3 lamp's glow, with its halo taken off: texels under

@@ -3431,7 +3431,29 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   darkened - and black where it is kept. The mask is made from the image
 	   before the black base takes its place. bsp_mesh.c keeps the faces solid
 	   (q3_cutout) rather than see-through. */
-	const bool dark_cutout = q3->dark_cutout && !program && mat->image_base != NULL;
+	/* A DARKENING DECAL (bsp_q3.c BSP_Q3_DarkDecal): not the cut-out below but a
+	   multiply decal, as Doom 3's stains are - the camera ray goes on through
+	   to the ground (primary_rays.rgen skip_multiply_decals) and multiplies its
+	   albedo by this base: 1 - the image's colour x its rgbGen const
+	   (vkpt_darken_texture). Other rays see it through its FILTER program
+	   (below). fueldump's and etl_adlernest's tank tracks, fueldump's river
+	   edge (the user's review, 2026-12-10). */
+	const bool dark_decal = BSP_Q3_DarkDecal(q3) && !program && mat->image_base != NULL;
+	if (dark_decal && !MAT_SPECIFIED(mat, MAT_TEXTURE_BASE))
+	{
+		const q3stage_t* st = &q3->stages[q3->diffuse_stage >= 0 ? q3->diffuse_stage : 0];
+		byte k[3] = { 255, 255, 255 };
+		if (st->rgbgen == Q3RGB_CONST)
+			for (int c = 0; c < 3; c++)
+				k[c] = (byte)Q_rint(min(max(st->rgb_const[c], 0.f), 1.f) * 255.f);
+		image_t* dark = vkpt_darken_texture(mat->image_base, k[0], k[1], k[2]);
+		if (dark)
+		{
+			mat->image_base = dark;
+			Q_strlcpy(mat->filename_base, dark->name, sizeof(mat->filename_base));
+		}
+	}
+	const bool dark_cutout = q3->dark_cutout && !program && !dark_decal && mat->image_base != NULL;
 	if (dark_cutout && !MAT_SPECIFIED(mat, MAT_TEXTURE_MASK) && !mat->image_mask)
 	{
 		mat->image_mask = vkpt_colour_mask_texture(mat->image_base, 64);
@@ -3489,7 +3511,7 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		// see-through: an effect that only adds light, or a layered program
 		// whose stages leave some of what is behind it showing (per pixel, in
 		// the program's alpha)
-		else if (q3->additive || env_light || (program && q3->translucent))
+		else if (q3->additive || env_light || (program && q3->translucent) || dark_decal)
 			kind = MATERIAL_KIND_TRANSPARENT;
 
 		mat->flags = MAT_SetKind(mat->flags, kind);
@@ -3623,8 +3645,13 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	if (program && (!is_glass || glass_program) && !is_chrome)
 		vkpt_q3_build_program(mat, q3, type, flags,
 			MAT_SPECIFIED(mat, MAT_TEXTURE_BASE), MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE));
+	// A DARKENING DECAL (above): what is behind it times its base, for the rays
+	// that do not pass it as a multiply decal
+	else if (dark_decal && MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT))
+		vkpt_q3_build_overlay_program(mat, mat->image_base, Q3_OVERLAY_FILTER);
 	else
 		mat->q3_program = 0;
+	mat->multiply_decal = dark_decal && mat->q3_program && MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT);
 
 	/* pt_q3_env_shine (q3stages.c): a reflection map that stood in for a shine is
 	   not drawn; the surface reflects the scene instead. Its starting values go

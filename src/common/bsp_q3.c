@@ -347,6 +347,45 @@ bool BSP_Q3_GlassByStages(const q3shader_t *sh)
     return Cvar_Get("map_et_glass_stages", "1", 0)->integer != 0;
 }
 
+/* A DECAL BY ITS STAGES (2026-12-10; map_et_decal_stages, 1 = on, Enemy
+   Territory maps only; 0 = as before). A decal lying on a wall or floor
+   (polygonOffset) whose one image is blended over it by the image's own alpha
+   (GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA: textures/etl_decals/edelweiss, the
+   "one" and "two" signs, the maps, implicitBlend decals such as
+   textures/decals/trim_m01). With one image it had no stage program, so it was
+   drawn see-through by a flat two thirds all over its square (translate_shaders
+   SURF_TRANS66) - the image's alpha left out: etl_supply's doors wore a pale
+   hexagon where the game shows the edelweiss on the wood (the user's review,
+   2026-12-10). Drawn by its stages it covers by its alpha per pixel, as the
+   panes above do. Not a darkening decal (BSP_Q3_DarkDecal), not an additive
+   glow, not a cut-out. */
+bool BSP_Q3_DecalByStages(const q3shader_t *sh)
+{
+    if (!q3_liquid_map_is_et || !sh || !sh->polygon_offset || !sh->translucent || sh->no_draw ||
+        sh->alpha_test || sh->additive || sh->dark_cutout)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA))
+        return false;
+    if (sh->diffuse_stage < 0 || sh->stages[sh->diffuse_stage].blend != Q3BLEND_BLEND)
+        return false;
+    return Cvar_Get("map_et_decal_stages", "1", 0)->integer != 0;
+}
+
+/* A DARKENING DECAL (2026-12-10; map_q3_decal_multiply, 1 = on, 0 = left out
+   as before). A decal (polygonOffset) of one image that only darkens what is
+   under it - blendFunc GL_ZERO GL_ONE_MINUS_SRC_COLOR, the q3shader.c
+   dark_cutout form: fueldump's and etl_adlernest's tank tracks in the snow
+   (textures/snow_sd/snow_track03*), fueldump's river edge. They were left out
+   (the black cut-out drew them as black strokes). Now they are multiply decals
+   as Doom 3's stains are (material.c apply_q3_shader, primary_rays.rgen
+   skip_multiply_decals): the camera ray goes on through to the ground and
+   multiplies its albedo by 1 - the image's colour (x rgbGen const). */
+bool BSP_Q3_DarkDecal(const q3shader_t *sh)
+{
+    return sh && sh->polygon_offset && sh->dark_cutout && !sh->no_draw &&
+           Cvar_Get("map_q3_decal_multiply", "1", 0)->integer != 0;
+}
+
 static void translate_shaders(q3load_t *L)
 {
     q3_liquid_map_is_et = LittleLong(L->header->version) == ET_BSPVERSION;
@@ -883,6 +922,22 @@ static void build_patch(q3load_t *L, int surfnum)
     q3vtx_t *grid = tessellate_patch(ctrl, width, height, L->drawsteps + base,
                                      L->drawsteps + base + uspans, &cols, &rows);
 
+    /* A curved decal is lifted off what it lies on as a flat one is
+       (build_trisurf, A DECAL LYING ON ITS WALL): fueldump's tank tracks are
+       mostly patches of snow_track03 over the curved snow, and lying on it a
+       ray found the snow and never the tracks (2026-12-10). */
+    {
+        char name[sizeof(L->shaders[shader].shader) + 1];
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        const q3shader_t *sh = Q3Shader_Find(name);
+        if (sh && sh->polygon_offset) {
+            float lift = max(0.f, min(Cvar_Get("map_q3_decal_lift", "0.3", 0)->value, 4.f));
+            for (int k = 0; k < cols * rows && lift > 0.f; k++)
+                VectorMA(grid[k].xyz, lift, grid[k].normal, grid[k].xyz);
+        }
+    }
+
     range->firsttri = L->tris.count;
     for (int r = 0; r < rows - 1; r++) {
         for (int c = 0; c < cols - 1; c++) {
@@ -918,7 +973,7 @@ static bool dark_decal_left_out(const q3load_t *L, int shader)
     memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
     name[sizeof(name) - 1] = 0;
     const q3shader_t *sh = Q3Shader_Find(name);
-    return sh && sh->polygon_offset && sh->dark_cutout &&
+    return sh && sh->polygon_offset && sh->dark_cutout && !BSP_Q3_DarkDecal(sh) &&
            Cvar_Get("map_q3_decal_lift", "0.3", 0)->value > 0.f &&
            !Cvar_Get("map_q3_decal_dark", "0", 0)->integer;
 }
@@ -975,7 +1030,8 @@ static int build_trisurf(q3load_t *L, int surfnum)
            the ground they had not shown at all, so they are not drawn - the
            game's faint tracks are missing - until there is a soft darkening
            to draw them with. map_q3_decal_dark 1 = lifted and drawn, black. */
-        if (lift > 0.f && sh->dark_cutout && !Cvar_Get("map_q3_decal_dark", "0", 0)->integer)
+        if (lift > 0.f && sh->dark_cutout && !BSP_Q3_DarkDecal(sh) &&
+            !Cvar_Get("map_q3_decal_dark", "0", 0)->integer)
             return Q_ERR_SUCCESS;
     }
 

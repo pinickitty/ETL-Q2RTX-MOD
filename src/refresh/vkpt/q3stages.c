@@ -528,8 +528,10 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
         images++;
     }
 
-    // (and an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES)
-    return q3->animated || images >= 2 || ((liquid_by_stages || BSP_Q3_GlassByStages(q3)) && images >= 1);
+    // (and an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES,
+    // or decal: A DECAL BY ITS STAGES)
+    return q3->animated || images >= 2 ||
+           ((liquid_by_stages || BSP_Q3_GlassByStages(q3) || BSP_Q3_DecalByStages(q3)) && images >= 1);
 }
 
 static image_t *load_stage_image(const char *path, imagetype_t type, imageflags_t flags)
