@@ -1122,7 +1122,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     }
     if (cl_et_bake_fill->integer <= 0)
         return;
-    const size_t most = (size_t)(max(0.25f, min(cl_et_bake_fill_points->value, 16.f)) * 1e6f);
+    const size_t most = (size_t)(max(0.25f, min(cl_et_bake_fill_points->value, 32.f)) * 1e6f);
 
     // as fine as asked, while it is small enough
     memset(&b, 0, sizeof(b));
@@ -1140,10 +1140,10 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         layers_y = (b.nb[2] + layers_x - 1) / layers_x;
         W = layers_x * b.nb[0];
         H = layers_y * b.nb[1];
-        if (b.n <= most && W <= 4096 && H <= 4096)
+        if (b.n <= most && W <= 8192 && H <= 8192)
             break;
     }
-    if (!b.n || b.n > most || W > 4096 || H > 4096)
+    if (!b.n || b.n > most || W > 8192 || H > 8192)
         return;
     b.step = 0.25f / max(b.inv[0], max(b.inv[1], b.inv[2]));
 
