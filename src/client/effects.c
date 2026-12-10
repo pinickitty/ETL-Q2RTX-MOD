@@ -252,6 +252,15 @@ void CL_MuzzleFlash(void)
     if (mz.weapon == MZ_HEATBEAM && CL_FlowHeatbeamLit())
         return;
 
+    /* NONE OF QUAKE II'S ARRIVAL ON AN ENEMY TERRITORY MAP (2026-12-10). Each
+       ET map starts the Quake II game in deathmatch, which greets the player
+       with MZ_LOGIN: the grenade launcher's firing sound and a burst of
+       particles where they appear. The user: "can the grenade launch on map
+       start be removed ... its a standard q2 thing". ET has nothing like it,
+       so on an ET map login, logout and respawn show and sound nothing. */
+    if (cl.bsp && cl.bsp->et && (mz.weapon == MZ_LOGIN || mz.weapon == MZ_LOGOUT || mz.weapon == MZ_RESPAWN))
+        return;
+
     dl = CL_AllocDlight(mz.entity);
     VectorCopy(pl->current.origin,  dl->origin);
     AngleVectors(pl->current.angles, fv, rv, NULL);
