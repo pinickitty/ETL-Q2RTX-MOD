@@ -252,6 +252,50 @@ static void etl_stop(const char *why)
     etl.active = false;
 }
 
+/* THE BOTS ASKED FOR (etl_bots): Omni-Bot fills the game to its own cfg's
+   MinBots and MaxBots (6), and reads them again at every level restart (the
+   end of the warm-up). "bot minbots / maxbots" on ET's console did not take
+   (sent before Omni-Bot is loaded, and forgotten at the restart), so the two
+   are written into the cfg in our own ET home (etl_engine_dir/etlhome/omni-bot,
+   never the player's ET: Legacy folders) before the engine starts. 24 bots
+   then joined goldrush (Step 7, 2026-12-11; sv_maxclients made room). */
+static void etl_omni_bot_counts(const char *omni, int bots)
+{
+    char path[MAX_OSPATH], line[256];
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    bool changed = false;
+
+    if (Q_snprintf(path, sizeof(path), "%s/et/user/omni-bot.cfg", omni) >= sizeof(path))
+        return;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f)) {
+        char want[64] = "";
+        if (!Q_strncasecmp(line, "MinBots", 7) || !Q_strncasecmp(line, "MaxBots", 7)) {
+            Q_snprintf(want, sizeof(want), "%.7s%*s= %d\r\n", line, 24, "", bots);
+            if (strcmp(line, want))
+                changed = true;
+        }
+        const char *text = *want ? want : line;
+        const size_t n = strlen(text);
+        if (len + n + 1 > cap) {
+            cap = max(cap * 2, len + n + 1024);
+            out = Z_Realloc(out, cap);
+        }
+        memcpy(out + len, text, n + 1);
+        len += n;
+    }
+    fclose(f);
+    if (changed && (f = fopen(path, "wb"))) {
+        fwrite(out, 1, len, f);
+        fclose(f);
+        Com_Printf("ET: Omni-Bot set to fill the game to %d bots (%s)\n", bots, path);
+    }
+    Z_Free(out);
+}
+
 static bool etl_start(const char *map)
 {
     char    path[MAX_OSPATH], omni[MAX_OSPATH];
@@ -273,6 +317,8 @@ static bool etl_start(const char *map)
     Q_strlcpy(etl_base_path, sys_basedir->string, sizeof(etl_base_path));
     Q_snprintf(etl_home_path, sizeof(etl_home_path), "%s/%s/etlhome", sys_basedir->string, etl_engine_dir->string);
     Q_snprintf(omni, sizeof(omni), "%s/omni-bot", etl_home_path);
+    if (etl_bots->integer > 0)
+        etl_omni_bot_counts(omni, etl_bots->integer);
 
     memset(&etl_import, 0, sizeof(etl_import));
     etl_import.api_version = ETE_API_VERSION;
@@ -297,6 +343,9 @@ static bool etl_start(const char *map)
     Q_snprintf(sh, sizeof(sh), "%d", etl.screen_h);
 
     const bool bots = etl_bots->integer > 0;
+    // room for the bots: ET's 20 players held 13 of 24 (Step 7, 2026-12-11)
+    char maxclients[16];
+    Q_snprintf(maxclients, sizeof(maxclients), "%d", max(20, min(etl_bots->integer + 4, 64)));
     const char *argv[40];
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
@@ -308,6 +357,7 @@ static bool etl_start(const char *map)
     ARG3("+set", "omnibot_enable", bots ? "1" : "0");
     if (bots)
         ARG3("+set", "omnibot_path", omni);
+    ARG3("+set", "sv_maxclients", maxclients);
 #undef ARG3
     argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
     argv[argc++] = map;
@@ -328,15 +378,9 @@ static bool etl_start(const char *map)
 // starts in it, the camera on the limbo panel)
 static void etl_map_started(void)
 {
-    char cmd[64];
-
     etl.start_ms = cls.realtime;
     etl.script_next = 0;
     etl.have_view = false;
-    if (etl_bots->integer > 0) {
-        Q_snprintf(cmd, sizeof(cmd), "bot maxbots %d", etl_bots->integer);
-        etl.api->command(cmd);
-    }
 }
 
 void CL_ETL_MapLoaded(void)
