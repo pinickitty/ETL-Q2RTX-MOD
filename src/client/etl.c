@@ -71,6 +71,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
+static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
@@ -291,7 +292,7 @@ static bool etl_start(const char *map)
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
     ARG3("+set", "fs_game", etl_fs_game->string);
-    ARG3("+set", "s_initsound", "0");
+    ARG3("+set", "s_initsound", etl_sound->integer ? "1" : "0");
     ARG3("+set", "net_enabled", "0");
     ARG3("+set", "r_customwidth", sw);
     ARG3("+set", "r_customheight", sh);
@@ -1600,6 +1601,7 @@ void CL_ETL_Init(void)
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
+    etl_sound = Cvar_Get("etl_sound", "1", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
