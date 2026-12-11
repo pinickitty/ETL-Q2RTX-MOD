@@ -293,6 +293,43 @@ vec3 texture_scroll_prev_offset(Triangle triangle, vec2 tex_coord)
 // ...and the surfaces the first pass leaves to the second: a program's (q3_stages.glsl),
 // and STAINED GLASS's, whose look (get_material) is out of the first too - 64 B local
 // memory there, 32 without it. Matt's mars_city2 floodlights, 12-08.
+/* GLOW PAST THE SKY (pt_effects_past_sky, Enemy Territory). The game draws its
+   sky behind everything, so a card that stands out past the map's sky brush
+   still shows - etl_beach's three searchlight beams (textures/sfx/beam_dusty2)
+   rise from the bunkers to z 2500 through a sky at 1792, and were cut off where
+   they met it. Where the eye's ray meets the sky, the see-through geometry past
+   it is looked at (trace_caustic_hit, two surfaces at most) and each glowing
+   kind-TRANSPARENT surface's emissive map, times its emissive factor, is added:
+   an additive card, as the game adds it. ray_payload_geometry is the sky's
+   again on return. */
+vec3 glow_past_sky(Ray ray, float t_sky)
+{
+	const RayPayloadGeometry sky_hit = ray_payload_geometry;
+	Ray r = ray;
+	r.t_min = t_sky + 0.01;
+	r.t_max = PRIMARY_RAY_T_MAX;
+	vec3 sum = vec3(0);
+	for (int k = 0; k < 2; k++)
+	{
+		trace_caustic_hit(r);
+		if (!found_intersection(ray_payload_geometry))
+			break;
+		const Triangle t = get_hit_triangle(ray_payload_geometry);
+		if ((t.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT && t.emissive_factor > 0.0)
+		{
+			const MaterialInfo mi = get_material_info(t.material_id);
+			if (mi.emissive_texture != 0u)
+			{
+				const vec2 uv = t.tex_coords * get_hit_barycentric(ray_payload_geometry);
+				sum += sample_emissive_texture(t.material_id, mi, uv, vec2(0), vec2(0), 0.0) * t.emissive_factor;
+			}
+		}
+		r.t_min = ray_payload_geometry.hit_distance + 0.01;
+	}
+	ray_payload_geometry = sky_hit;
+	return sum;
+}
+
 bool program_pass_surface(uint material_id)
 {
 	return q3_material_has_program(material_id)
@@ -1620,6 +1657,9 @@ main()
 			env *= global_ubo.pt_sky_brightness;
 		else
 			env *= global_ubo.pt_physical_sky_brightness;
+		// cards past the sky brush (glow_past_sky), not dimmed with the sky
+		if (global_ubo.pt_effects_past_sky > 0 && found_intersection(ray_payload_geometry))
+			env += glow_past_sky(ray, ray.t_max);
 		
 		vec4 transparent = alpha_blend(effects, vec4(env, 1));
 

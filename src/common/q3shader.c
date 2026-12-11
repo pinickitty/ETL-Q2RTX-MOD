@@ -1041,7 +1041,14 @@ static void q3_analyze(q3shader_t *s)
             if (Q_stristr(st->map, "beam"))
                 beam = true;
         }
-        if (all_add && (flare || (beam && (s->surface_flags & Q3_SURF_NONSOLID))))
+        /* (2026-12-11) NOT IN ENEMY TERRITORY: its light shafts are kept and
+           drawn as the game draws them, added on. Nothing here draws them for
+           real - etl_beach's three searchlight beams over the bunkers (world
+           cards of textures/sfx/beam_dusty2, camera 8) were simply missing.
+           map_et_light_shafts 0 drops them as in Quake III. */
+        const bool et_shaft = beam && !flare && FS_ETMode() &&
+                              Cvar_Get("map_et_light_shafts", "1", 0)->integer;
+        if (all_add && (flare || (beam && !et_shaft && (s->surface_flags & Q3_SURF_NONSOLID))))
             s->fake_effect = true;
     }
 
