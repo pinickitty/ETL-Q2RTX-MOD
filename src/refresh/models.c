@@ -22,6 +22,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "shared/list.h"
 #include "common/common.h"
 #include "common/files.h"
+#include "common/q3shader.h"
 #include "system/hunk.h"
 #include "format/md2.h"
 #if USE_MD3
@@ -427,10 +428,158 @@ skinnum onto the merged list.
    MOD_ETSkinFile). Kept for the whole run; a few hundred at most. */
 #define ET_SKINNED_MAX  1024
 static struct {
-    char model[MAX_QPATH];
-    char skin[MAX_QPATH];
+    char     model[MAX_QPATH];
+    char     skin[MAX_QPATH];
+    unsigned remaps;        // et_remap_key of the remaps it was made under
 } et_skinned[ET_SKINNED_MAX];
 static int et_num_skinned;
+
+/* ET's shader remaps (its RemapShader: a map script swaps a shader -
+   goldrush's tank MG42 for its damaged one, its tracks for moving ones), as
+   the game has them now (R_ETShaderRemaps). A model whose surfaces use a
+   remapped shader is made through R_ETSkinnedModel as a model of its own for
+   those remaps, and the MD3 loader swaps its surfaces' shaders by them
+   (MOD_ETRemapShader). Models with none of them stay as they are, and a
+   remap that comes back (the tank stops, moves again) finds its model made.
+   World surfaces are not swapped. */
+#define ET_REMAPS_MAX   256
+static struct {
+    char from[MAX_QPATH];
+    char to[MAX_QPATH];
+} et_remaps[ET_REMAPS_MAX];
+static int et_num_remaps;
+
+void R_ETShaderRemaps(int count, const char *const *from, const char *const *to)
+{
+    et_num_remaps = 0;
+    for (int i = 0; i < count && et_num_remaps < ET_REMAPS_MAX; i++) {
+        if (!from[i] || !to[i] || !*from[i] || !*to[i])
+            continue;
+        COM_StripExtension(et_remaps[et_num_remaps].from, from[i], MAX_QPATH);
+        COM_StripExtension(et_remaps[et_num_remaps].to, to[i], MAX_QPATH);
+        FS_NormalizePath(et_remaps[et_num_remaps].from);
+        FS_NormalizePath(et_remaps[et_num_remaps].to);
+        if (Q_stricmp(et_remaps[et_num_remaps].from, et_remaps[et_num_remaps].to))
+            et_num_remaps++;    // a shader put back as itself is no remap
+    }
+}
+
+/* The shaders a model's surfaces are drawn with (its MD3 or MDC's own, then
+   its skin's), without extensions, read once per model and skin. */
+#define ET_SHADERS_MAX  64
+typedef struct {
+    char model[MAX_QPATH];
+    char skin[MAX_QPATH];
+    int  count;
+    char names[ET_SHADERS_MAX][MAX_QPATH];
+} et_shaders_t;
+static et_shaders_t *et_shaders[ET_SKINNED_MAX];
+static int et_num_shaders;
+
+static void et_shaders_add(et_shaders_t *s, const char *name)
+{
+    if (!*name || s->count >= ET_SHADERS_MAX)
+        return;
+    COM_StripExtension(s->names[s->count], name, MAX_QPATH);
+    FS_NormalizePath(s->names[s->count]);
+    s->count++;
+}
+
+static const et_shaders_t *et_model_shaders(const char *model, const char *skin)
+{
+    byte *data = NULL;
+    char *text = NULL;
+    int len;
+
+    for (int i = 0; i < et_num_shaders; i++)
+        if (!Q_stricmp(et_shaders[i]->model, model) && !Q_stricmp(et_shaders[i]->skin, skin))
+            return et_shaders[i];
+    if (et_num_shaders == ET_SKINNED_MAX)
+        return NULL;
+
+    et_shaders_t *s = Z_Mallocz(sizeof(*s));
+    Q_strlcpy(s->model, model, sizeof(s->model));
+    Q_strlcpy(s->skin, skin, sizeof(s->skin));
+    et_shaders[et_num_shaders++] = s;
+
+    len = FS_LoadFile(model, (void **)&data);
+    if (!data && strlen(model) > 4 && !Q_stricmp(model + strlen(model) - 4, ".md3")) {
+        char mdc[MAX_QPATH];
+        Q_strlcpy(mdc, model, sizeof(mdc));
+        mdc[strlen(mdc) - 1] = 'c';
+        len = FS_LoadFile(mdc, (void **)&data);
+    }
+#if USE_MD3
+    if (data && MOD_IsMDC(data, len) && !MOD_ConvertMDC(&data, &len)) {
+        FS_FreeFile(data);
+        data = NULL;
+    }
+    if (data && len >= (int)sizeof(dmd3header_t) && LittleLong(((dmd3header_t *)data)->ident) == MD3_IDENT) {
+        const dmd3header_t *h = (const dmd3header_t *)data;
+        uint32_t ofs = LittleLong(h->ofs_meshes);
+        for (uint32_t m = 0; m < LittleLong(h->num_meshes); m++) {
+            if (ofs > (uint32_t)len - sizeof(dmd3mesh_t))
+                break;
+            const dmd3mesh_t *mesh = (const dmd3mesh_t *)(data + ofs);
+            uint32_t ofs_skins = ofs + LittleLong(mesh->ofs_skins);
+            for (uint32_t k = 0; k < LittleLong(mesh->num_skins); k++) {
+                if (ofs_skins + (k + 1) * sizeof(dmd3skin_t) > (uint32_t)len)
+                    break;
+                char name[MD3_MAX_PATH + 1];
+                memcpy(name, ((const dmd3skin_t *)(data + ofs_skins))[k].name, MD3_MAX_PATH);
+                name[MD3_MAX_PATH] = 0;
+                et_shaders_add(s, name);
+            }
+            if (!LittleLong(mesh->meshsize))
+                break;
+            ofs += LittleLong(mesh->meshsize);
+        }
+    }
+#endif
+    if (data)
+        FS_FreeFile(data);
+
+    // the skin: "surface,shader" lines
+    if (FS_LoadFile(skin, (void **)&text) > 0 && text) {
+        const char *p = text;
+        while (*p) {
+            const char *line = p;
+            while (*p && *p != '\n')
+                p++;
+            const char *comma = memchr(line, ',', p - line);
+            if (comma) {
+                char name[MAX_QPATH];
+                size_t n = 0;
+                const char *q = comma + 1;
+                while (q < p && (*q == ' ' || *q == '\t' || *q == '"'))
+                    q++;
+                while (q < p && *q != '\r' && *q != '"' && *q != ' ' && *q != '\t' && n < sizeof(name) - 1)
+                    name[n++] = *q++;
+                name[n] = 0;
+                et_shaders_add(s, name);
+            }
+            if (*p)
+                p++;
+        }
+        FS_FreeFile(text);
+    }
+    return s;
+}
+
+// a key for the remaps now in force on these shaders; 0: none of them
+static unsigned et_remap_key(const et_shaders_t *s)
+{
+    unsigned key = 0;
+
+    for (int i = 0; s && i < et_num_remaps; i++)
+        for (int k = 0; k < s->count; k++)
+            if (!Q_stricmp(s->names[k], et_remaps[i].from)) {
+                key = key * 31 + Com_HashString(et_remaps[i].from, 1u << 30) + 1;
+                key = key * 31 + Com_HashString(et_remaps[i].to, 1u << 30) + 1;
+                break;
+            }
+    return key;
+}
 
 static int et_skinned_index(const char *name)
 {
@@ -442,18 +591,34 @@ static int et_skinned_index(const char *name)
 
 bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t size)
 {
+    char sibling[MAX_QPATH];
+    unsigned key = 0;
     int i;
 
-    if (!model || !*model || !skin || !*skin || strlen(model) >= MAX_QPATH || strlen(skin) >= MAX_QPATH)
+    if (!model || !*model || !skin || strlen(model) >= MAX_QPATH || strlen(skin) >= MAX_QPATH)
         return false;
+    const bool own_skin = !*skin;
+    // no skin: a model asked for under the remaps, with the skin beside it
+    if (own_skin) {
+        if (COM_StripExtension(sibling, model, sizeof(sibling)) >= sizeof(sibling) - 5)
+            return false;
+        Q_strlcat(sibling, ".skin", sizeof(sibling));
+        skin = sibling;
+    }
+    if (et_num_remaps)
+        key = et_remap_key(et_model_shaders(model, skin));
+    if (own_skin && !key)
+        return false;   // no remap of its: the model as it is
     for (i = 0; i < et_num_skinned; i++)
-        if (!Q_stricmp(et_skinned[i].model, model) && !Q_stricmp(et_skinned[i].skin, skin))
+        if (!Q_stricmp(et_skinned[i].model, model) && !Q_stricmp(et_skinned[i].skin, skin) &&
+            et_skinned[i].remaps == key)
             break;
     if (i == et_num_skinned) {
         if (i == ET_SKINNED_MAX)
             return false;
         Q_strlcpy(et_skinned[i].model, model, sizeof(et_skinned[i].model));
         Q_strlcpy(et_skinned[i].skin, skin, sizeof(et_skinned[i].skin));
+        et_skinned[i].remaps = key;
         et_num_skinned++;
     }
     return Q_snprintf(out, size, "etskin/%d.md3", i) < size;
@@ -463,6 +628,35 @@ const char *MOD_ETSkinFile(const char *model_name)
 {
     const int i = et_skinned_index(model_name);
     return i < 0 ? NULL : et_skinned[i].skin;
+}
+
+/* A surface's shader (name, any extension) of an ET model made through
+   R_ETSkinnedModel under remaps, swapped if ET remapped it: the picture of
+   the shader it became (its colour stage), or that name as a .tga. False:
+   as it was. */
+bool MOD_ETRemapShader(const char *model_name, char *name, size_t size)
+{
+    char base[MAX_QPATH];
+    const int e = et_skinned_index(model_name);
+
+    if (!et_num_remaps || e < 0 || !et_skinned[e].remaps || !name || !*name)
+        return false;
+    COM_StripExtension(base, name, sizeof(base));
+    FS_NormalizePath(base);
+    for (int i = 0; i < et_num_remaps; i++) {
+        if (Q_stricmp(base, et_remaps[i].from))
+            continue;
+        const q3shader_t *sh = Q3Shader_Find(et_remaps[i].to);
+        int st = sh ? (sh->diffuse_stage >= 0 ? sh->diffuse_stage : sh->emissive_stage) : -1;
+        if (sh && st >= 0 && sh->stages[st].map[0] && !sh->stages[st].lightmap && !sh->stages[st].white)
+            Q_strlcpy(name, sh->stages[st].map, size);
+        else
+            Q_concat(name, size, et_remaps[i].to, ".tga");
+        FS_NormalizePath(name);
+        Com_DPrintf("ET: %s (%s): %s drawn as %s\n", model_name, et_skinned[e].model, base, name);
+        return true;
+    }
+    return false;
 }
 
 static bool MOD_SkinModel(const char *name, char *source, size_t size)

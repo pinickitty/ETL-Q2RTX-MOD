@@ -813,6 +813,9 @@ bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t siz
 // ...and an .mdm's bones as ET's game posed them (count 3x4 row-major
 // matrices, model space): where its bind pose is fitted from when it loads
 void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count);
+// ET's shader remaps now (its RemapShader): models made by R_ETSkinnedModel
+// from here on have their surfaces' shaders swapped by them (refresh/models.c)
+void R_ETShaderRemaps(int count, const char *const *from, const char *const *to);
 // for a model only R_DrawModel2D draws (models.c): kept out of the path tracer's
 // decision to compile the Quake III code in
 qhandle_t R_RegisterModel2D(const char *name);

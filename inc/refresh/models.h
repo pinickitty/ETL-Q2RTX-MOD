@@ -445,6 +445,7 @@ bool MOD_IsMDM(const byte *data, size_t len);
 bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name);
 // the .skin a model registered through R_ETSkinnedModel draws with, or NULL
 const char *MOD_ETSkinFile(const char *model_name);
+bool MOD_ETRemapShader(const char *model_name, char *name, size_t size);
 
 // GL and software: skin a skeletal model (model->iqmData) on the CPU for one
 // entity. Writes num_vertexes positions and normals, model space, from

@@ -1218,6 +1218,8 @@ static int MOD_LoadMD3Mesh(model_t *model, maliasmesh_t *mesh,
 		// Enemy Territory names a surface's shader without an extension (the
 		// gun on oasis: models/mapobjects/pak75_sd/pak75), and a name with
 		// none is no path here ("Invalid quake path"): as the image it is
+		// ...or as ET's game remapped it (client/etl.c, MOD_ETRemapShader)
+		MOD_ETRemapShader(model->name, skinname, sizeof(skinname) - 4);
 		if (skinname[0] && !*COM_FileExtension(skinname))
 			Q_strlcat(skinname, ".tga", sizeof(skinname));
 
@@ -1234,6 +1236,7 @@ static int MOD_LoadMD3Mesh(model_t *model, maliasmesh_t *mesh,
 		surface[sizeof(header.name)] = 0;
 		if (surface[0] && md3_sibling_skin(model->name, surface, skinname, sizeof(skinname) - 4)) {
 			FS_NormalizePath(skinname);
+			MOD_ETRemapShader(model->name, skinname, sizeof(skinname) - 4);
 			if (!*COM_FileExtension(skinname))
 				Q_strlcat(skinname, ".tga", sizeof(skinname));
 			mesh->materials[0] = MAT_Find(skinname, IT_SKIN, IF_NONE);

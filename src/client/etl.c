@@ -126,6 +126,8 @@ static struct {
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
     int                 lights_total;   // etl_show: lights added
+    int                 remap_serial;   // ete_scene_t.remap_serial last taken
+    int                 num_remaps;     // ET's shader remaps in force
     int                 decal_serial;   // the scene whose decals were taken
     int                 decal_next, num_decals_kept;
 
@@ -185,6 +187,34 @@ static void etl_clear_models(void)
     etl.numskinned = 0;
     etl.numfx = 0;
     etl.num_decals_kept = etl.decal_next = 0;
+    etl.remap_serial = -1;
+    etl.num_remaps = 0;
+    R_ETShaderRemaps(0, NULL, NULL);
+}
+
+/* ET's SHADER REMAPS (its RemapShader: a map script swaps a model's shader -
+   goldrush's tank turret for its damaged one). When they change, the models
+   are asked for again: an MD3 or MDC through R_ETSkinnedModel, which makes
+   it a model of its own with its surfaces' shaders swapped (refresh/models.c
+   MOD_ETRemapShader). The world's surfaces are not swapped. */
+static void etl_take_remaps(const ete_scene_t *scene)
+{
+    const char *from[256], *to[256];
+    int n = 0;
+
+    if (scene->remap_serial == etl.remap_serial)
+        return;
+    etl.remap_serial = scene->remap_serial;
+    for (int i = 0; i < scene->num_remaps && n < (int)q_countof(from); i++, n++) {
+        from[n] = scene->remaps[i].old_name;
+        to[n] = scene->remaps[i].new_name;
+        if (etl_show->integer > 1)
+            Com_Printf("ET: shader remap %s -> %s\n", from[n], to[n]);
+    }
+    R_ETShaderRemaps(n, from, to);
+    etl.num_remaps = n;
+    memset(etl.models, 0, sizeof(etl.models));
+    etl.numskinned = 0;
 }
 
 static void etl_stop(const char *why)
@@ -642,7 +672,17 @@ static qhandle_t etl_model(const ete_entity_t *e)
     }
     if (e->model_type == ETE_MODEL_MDM && e->num_bones > 0 && etl_num_joints >= e->num_bones)
         R_ETSetMDMPose(name, (const float (*)[12])etl_joints[etl_num_joints - e->num_bones], e->num_bones);
-    qhandle_t h = R_RegisterModel(name);
+    qhandle_t h = 0;
+    // under shader remaps, an MD3 or MDC as a model of its own (etl_take_remaps)
+    if (etl.num_remaps && (e->model_type == ETE_MODEL_MD3 || e->model_type == ETE_MODEL_MDC)) {
+        char alias[MAX_QPATH];
+        if (R_ETSkinnedModel(name, "", alias, sizeof(alias)))
+            h = R_RegisterModel(alias);
+        if (etl_show->integer > 1)
+            Com_Printf("ET: model %s under %d shader remaps: %s\n", name, etl.num_remaps, h ? alias : "as it is");
+    }
+    if (!h)
+        h = R_RegisterModel(name);
     if (slot)
         *slot = h ? h : -1;
     if (etl_show->integer > 1)
@@ -1109,6 +1149,7 @@ void CL_ETL_RenderView(void)
     r_numentities = 0;
     etl_num_joints = 0;
     etl.num_quads = 0;
+    etl_take_remaps(scene);
     if (view) {
         for (int i = 0; i < view->num_entities; i++) {
             const ete_entity_t *e = &scene->entities[view->first_entity + i];
