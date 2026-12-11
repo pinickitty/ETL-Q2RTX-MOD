@@ -65,6 +65,8 @@ static cvar_t *etl_engine_dir;      // the DLL's folder under the base dir
 static cvar_t *etl_fs_game;         // ET's mod
 static cvar_t *etl_bots;            // bots to fill the game with (Omni-Bot), 0 none
 static cvar_t *etl_devmap;          // 1: devmap (cheats: setviewpos, noclip), 0: map
+static cvar_t *etl_connect;         // a server to join (host:port): ET's network on, no local game
+static cvar_t *etl_password;        // its join password (ET's "password")
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
 static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
@@ -317,7 +319,12 @@ static bool etl_start(const char *map)
     Q_strlcpy(etl_base_path, sys_basedir->string, sizeof(etl_base_path));
     Q_snprintf(etl_home_path, sizeof(etl_home_path), "%s/%s/etlhome", sys_basedir->string, etl_engine_dir->string);
     Q_snprintf(omni, sizeof(omni), "%s/omni-bot", etl_home_path);
-    if (etl_bots->integer > 0)
+    /* ONLINE (etl_connect; Step 7): ET's network on, joining that server - its
+       map, its bots. ET's socket is net_port 27990 and up, never 27960, which
+       the player's own etl.exe holds. Not online: no socket at all, a devmap
+       over the loopback. */
+    const bool online = etl_connect->string[0] != 0;
+    if (etl_bots->integer > 0 && !online)
         etl_omni_bot_counts(omni, etl_bots->integer);
 
     memset(&etl_import, 0, sizeof(etl_import));
@@ -342,7 +349,7 @@ static bool etl_start(const char *map)
     Q_snprintf(sw, sizeof(sw), "%d", etl.screen_w);
     Q_snprintf(sh, sizeof(sh), "%d", etl.screen_h);
 
-    const bool bots = etl_bots->integer > 0;
+    const bool bots = etl_bots->integer > 0 && !online;
     // room for the bots: ET's 20 players held 13 of 24 (Step 7, 2026-12-11)
     char maxclients[16];
     Q_snprintf(maxclients, sizeof(maxclients), "%d", max(20, min(etl_bots->integer + 4, 64)));
@@ -351,7 +358,13 @@ static bool etl_start(const char *map)
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
     ARG3("+set", "fs_game", etl_fs_game->string);
     ARG3("+set", "s_initsound", etl_sound->integer ? "1" : "0");
-    ARG3("+set", "net_enabled", "0");
+    ARG3("+set", "net_enabled", online ? "1" : "0");
+    if (online) {
+        ARG3("+set", "net_port", "27990");
+        ARG3("+set", "com_motd", "0");     // no message-of-the-day request to etlegacy.com
+        if (etl_password->string[0])
+            ARG3("+set", "password", etl_password->string);
+    }
     ARG3("+set", "r_customwidth", sw);
     ARG3("+set", "r_customheight", sh);
     ARG3("+set", "omnibot_enable", bots ? "1" : "0");
@@ -359,10 +372,18 @@ static bool etl_start(const char *map)
         ARG3("+set", "omnibot_path", omni);
     ARG3("+set", "sv_maxclients", maxclients);
 #undef ARG3
-    argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
-    argv[argc++] = map;
+    if (online) {
+        argv[argc++] = "+connect";
+        argv[argc++] = etl_connect->string;
+    } else {
+        argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
+        argv[argc++] = map;
+    }
 
-    Com_Printf("ET: starting the engine (%s), map %s\n", etl_fs_game->string, map);
+    if (online)
+        Com_Printf("ET: starting the engine (%s), joining a server\n", etl_fs_game->string);
+    else
+        Com_Printf("ET: starting the engine (%s), map %s\n", etl_fs_game->string, map);
     int result = etl.api->init(argc, argv);
     if (result != ETE_RUNNING) {
         Com_EPrintf("ET: the engine did not start: %s\n", etl.api->error());
@@ -412,7 +433,8 @@ void CL_ETL_MapLoaded(void)
         if (!etl_start(name))
             return;
     } else if (etl.state == ETL_RUNNING) {
-        if (Q_stricmp(name, etl.map)) {
+        // (online the server says the map: ours follows it, etl_follow_world)
+        if (Q_stricmp(name, etl.map) && !etl_connect->string[0]) {
             char cmd[MAX_QPATH + 16];
             Q_snprintf(cmd, sizeof(cmd), "%s %s", etl_devmap->integer ? "devmap" : "map", name);
             etl.api->command(cmd);
@@ -518,7 +540,7 @@ void CL_ETL_Frame(void)
        as a server holds the game's own by sv_cvar. devmap is for testing.
        ET's network is off today (net_enabled 0); when a remote server can be
        joined, that must hold whatever etl_fair_play says. */
-    Cmd_HoldMapCvars(CL_ETL_Active() && (etl_fair_play->integer >= 2
+    Cmd_HoldMapCvars(CL_ETL_Active() && (etl_connect->string[0] || etl_fair_play->integer >= 2
         || (etl_fair_play->integer == 1 && !etl_devmap->integer)));
 
     if (!CL_ETL_Active())
@@ -1888,6 +1910,8 @@ void CL_ETL_Init(void)
     etl_bots = Cvar_Get("etl_bots", "6", 0);
     etl_devmap = Cvar_Get("etl_devmap", "1", 0);
     etl_fair_play = Cvar_Get("etl_fair_play", "1", 0);
+    etl_connect = Cvar_Get("etl_connect", "", 0);
+    etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);
     etl_entities = Cvar_Get("etl_entities", "1", 0);
