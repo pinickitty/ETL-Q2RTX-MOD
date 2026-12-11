@@ -229,6 +229,7 @@ typedef struct q3shader_s {
     bool        sky;                // skyparms present
     char        sky_farbox[MAX_QPATH];  // "env/space1", or "" for "-"
     float       sky_cloud_height;
+    char        sun_shader[MAX_QPATH];  // sunshader (Enemy Territory): the picture drawn in the sky at the sun
 
     int         cull;               // Q3CULL_*
     bool        portal;             // "portal" keyword (mirror or portal view)

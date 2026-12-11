@@ -137,6 +137,52 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog)
 	return dst.rgb;
 }
 
+/* AN ENEMY TERRITORY SUN PICTURE (sunshader, global_ubo.q3_sky_sun). The game
+   draws its sky shader's "sunshader" as a square far out along the q3map_sun,
+   after the clouds (tr_sky.c RB_DrawSun): half its side is 0.2 of its distance,
+   so it covers 0.2 either way of the sun in the plane facing it. Corners as
+   RB_AddQuadStamp lays them: s runs against the first side, t against the
+   second. Blended over the clouds as its stage says, in the same picture
+   numbers - etl_frostbite's moon is added on (GL_SRC_ALPHA GL_ONE). Only the
+   sky as SEEN takes it (env_map_sky's seen): the game's picture lights nothing. */
+vec3 q3_sky_sun_picture(vec3 direction, vec3 sky)
+{
+	if (!Q3_SHADERS)
+		return sky;
+	vec4 sd = global_ubo.q3_sky_sun[0];
+	if (sd.w <= 0.0)
+		return sky;
+	vec3 d = normalize(direction);
+	float c = dot(d, sd.xyz);
+	if (c <= 0.0)
+		return sky;
+	vec3 p = d / c - sd.xyz;
+	vec3 e1 = global_ubo.q3_sky_sun[1].xyz;
+	vec3 e2 = cross(sd.xyz, e1);
+	vec2 q = vec2(dot(p, e1), dot(p, e2)) / sd.w;
+	if (any(greaterThan(abs(q), vec2(1.0))))
+		return sky;
+	vec2 st = 0.5 - 0.5 * q;
+
+	vec4 m = global_ubo.q3_sky_sun[2];
+	vec4 k = global_ubo.q3_sky_sun[3];
+	vec4 colour = global_ubo.q3_sky_sun[4];
+	uint blend = floatBitsToUint(k.w);
+	vec2 uv = vec2(m.x * st.x + m.y * st.y + k.x,
+	               m.z * st.x + m.w * st.y + k.y);
+	vec4 src = global_textureLod(floatBitsToUint(k.z), uv, 0.0);
+	if ((blend & Q3_SKY_LAYER_SRGB) != 0u && global_ubo.pt_env_srgb > 0)
+	{
+		vec3 lin = max(src.rgb, vec3(0.0));
+		src.rgb = mix(lin * 12.92, 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055, greaterThan(lin, vec3(0.0031308)));
+	}
+	src *= colour;
+	vec4 dst = vec4(sky, 1.0);
+	vec4 sf = q3_blend_factor(blend & 0xfu, src, dst);
+	vec4 df = q3_blend_factor((blend >> 4) & 0xfu, src, dst);
+	return clamp(src * sf + dst * df, vec4(0), vec4(1)).rgb;
+}
+
 // the sky with no fog: its light (flow_ambient), and every non-Quake 1 sky
 vec3 q3_sky_clouds(vec3 direction, vec3 farbox)
 {

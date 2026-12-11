@@ -2483,6 +2483,9 @@ space, as Quake III blended them into its framebuffer.
 static struct {
     int         num_layers;
     q3pstage_t  layers[Q3_SKY_MAX_LAYERS];
+    q3pstage_t  sun;                // sunshader's picture (q3_sky.glsl q3_sky_sun_picture)
+    bool        has_sun_picture;
+    vec3_t      sun_dir;            // towards the sun, as Enemy Territory has it
     float       cloud_height;
     bool        has_sun;
     vec3_t      sun_light;          // q3map_sun's normalised colour x its intensity
@@ -2510,6 +2513,7 @@ static cvar_t *cvar_pt_q3_cloud_shadow_height;
 static cvar_t *cvar_pt_q3_cloud_shadow_soft;
 
 static cvar_t *cvar_pt_q3_sky_clouds;
+static cvar_t *cvar_pt_q3_sun_picture;
 static cvar_t *cvar_pt_q3_sun;
 static cvar_t *cvar_pt_q3_sun_scale;
 static cvar_t *cvar_pt_env_srgb;        // the sky cube decoded from sRGB (global_ubo.h)
@@ -2927,6 +2931,9 @@ static void q3_sky_cvars(void)
     // 1 = a Quake III sky's cloud layers move, drawn per ray; 0 = baked still into
     // the cube map, as before. Read when a map's sky is set (the next map load).
     cvar_pt_q3_sky_clouds = Cvar_Get("pt_q3_sky_clouds", "1", 0);
+    // 1 = an Enemy Territory sky's "sunshader" picture (a sun or a moon) is drawn
+    // in the sky (sky_sun_picture_set); 0 = left out, as before. Next map load.
+    cvar_pt_q3_sun_picture = Cvar_Get("pt_q3_sun_picture", "1", 0);
     // 1 = a Quake III sky's q3map_sun lights the map under its own skybox; 0 = no
     // sun, the sky's own light only. Live. (Matt tried 0 and kept the sun,
     // 2026-11-16.)
@@ -3156,6 +3163,93 @@ static bool sky_cloud_warmth(const char *name, float *lo, float *hi)
     return true;
 }
 
+// Quake III's PerpendicularVector (q_math.c): the axis src is least along,
+// laid flat on the plane facing src - so the sun picture turns as the game's
+static void sky_perpendicular(vec3_t dst, const vec3_t src)
+{
+    int pos = 0;
+    float least = 1.f;
+    for (int i = 0; i < 3; i++) {
+        if (fabsf(src[i]) < least) {
+            pos = i;
+            least = fabsf(src[i]);
+        }
+    }
+    vec3_t axis = { 0.f, 0.f, 0.f };
+    axis[pos] = 1.f;
+    const float d = DotProduct(axis, src) / max(DotProduct(src, src), 1e-6f);
+    VectorMA(axis, -d, src, dst);
+    VectorNormalize(dst);
+}
+
+// one of a sky shader's stages as a layer: false when it draws no picture
+static bool sky_layer_from_stage(const q3stage_t *st, q3pstage_t *ps)
+{
+    // the same stages main.c's bake draws
+    if (st->lightmap || st->white || st->video || !st->map[0])
+        return false;
+
+    memset(ps, 0, sizeof(*ps));
+    if (st->num_frames > 1 && st->frames) {
+        for (int f = 0; f < st->num_frames && f < Q3S_MAX_ANIMFRAMES; f++) {
+            ps->images[f] = load_stage_image(st->frames[f], IT_WALL, IF_REPEAT);
+            ps->num_images = f + 1;
+        }
+    } else {
+        ps->images[0] = load_stage_image(st->map, IT_WALL, IF_REPEAT);
+        ps->num_images = ps->images[0] ? 1 : 0;
+    }
+    if (!ps->num_images || !ps->images[0])
+        return false;
+
+    ps->anim_freq = st->anim_freq;
+    ps->src_blend = st->src_blend;
+    ps->dst_blend = st->dst_blend;
+    if (ps->src_blend == Q3BF_NONE || ps->dst_blend == Q3BF_NONE) {
+        ps->src_blend = Q3BF_ONE;
+        ps->dst_blend = Q3BF_ZERO;
+    }
+    ps->rgbgen = st->rgbgen;
+    VectorCopy(st->rgb_const, ps->rgb_const);
+    ps->rgb_wave = st->rgb_wave;
+    ps->alphagen = st->alphagen;
+    ps->alpha_const = st->alpha_const;
+    ps->alpha_wave = st->alpha_wave;
+    ps->num_tcmods = st->num_tcmods;
+    memcpy(ps->tcmods, st->tcmods, sizeof(ps->tcmods));
+    return true;
+}
+
+/* AN ENEMY TERRITORY SUN PICTURE (2026-12-11; pt_q3_sun_picture). A sky shader's
+   "sunshader" names a shader the game draws as a square in the sky along its
+   q3map_sun (tr_sky.c RB_DrawSun): etl_frostbite's and etl_adlernest's full
+   moon, etl_beach's half moon, etl_supply's and etl_bergen's sun. Its first
+   stage with a picture, at the direction the game takes from the q3map_sun
+   (tr_shader.c: cos and sin of its degrees and elevation). Drawn by
+   q3_sky.glsl q3_sky_sun_picture where the sky is seen. */
+static void sky_sun_picture_set(const q3shader_t *sky)
+{
+    q3_sky.has_sun_picture = false;
+    if (!sky->sun_shader[0] || !sky->has_sun || !cvar_pt_q3_sun_picture->integer)
+        return;
+    const q3shader_t *sun = Q3Shader_Find(sky->sun_shader);
+    if (!sun) {
+        Com_DPrintf("%s: sunshader %s not found\n", sky->name, sky->sun_shader);
+        return;
+    }
+    for (int i = 0; i < sun->num_stages; i++) {
+        if (sky_layer_from_stage(&sun->stages[i], &q3_sky.sun)) {
+            const float a = sky->sun_degrees * (float)M_PI / 180.f;
+            const float b = sky->sun_elevation * (float)M_PI / 180.f;
+            q3_sky.sun_dir[0] = cosf(a) * cosf(b);
+            q3_sky.sun_dir[1] = sinf(a) * cosf(b);
+            q3_sky.sun_dir[2] = sinf(b);
+            q3_sky.has_sun_picture = true;
+            return;
+        }
+    }
+}
+
 bool vkpt_q3_sky_set(const q3shader_t *sky)
 {
     q3_sky_cvars();
@@ -3177,47 +3271,14 @@ bool vkpt_q3_sky_set(const q3shader_t *sky)
             * sky->sun_intensity * max(0.f, sinf(sky->sun_elevation * (float)M_PI / 180.f)));
     }
 
+    sky_sun_picture_set(sky);
+
     if (!cvar_pt_q3_sky_clouds->integer)
         return false;
 
     for (int i = 0; i < sky->num_stages && q3_sky.num_layers < Q3_SKY_MAX_LAYERS; i++) {
-        const q3stage_t *st = &sky->stages[i];
-        q3pstage_t *ps = &q3_sky.layers[q3_sky.num_layers];
-
-        // the same stages main.c's bake draws
-        if (st->lightmap || st->white || st->video || !st->map[0])
-            continue;
-
-        memset(ps, 0, sizeof(*ps));
-        if (st->num_frames > 1 && st->frames) {
-            for (int f = 0; f < st->num_frames && f < Q3S_MAX_ANIMFRAMES; f++) {
-                ps->images[f] = load_stage_image(st->frames[f], IT_WALL, IF_REPEAT);
-                ps->num_images = f + 1;
-            }
-        } else {
-            ps->images[0] = load_stage_image(st->map, IT_WALL, IF_REPEAT);
-            ps->num_images = ps->images[0] ? 1 : 0;
-        }
-        if (!ps->num_images || !ps->images[0])
-            continue;
-
-        ps->anim_freq = st->anim_freq;
-        ps->src_blend = st->src_blend;
-        ps->dst_blend = st->dst_blend;
-        if (ps->src_blend == Q3BF_NONE || ps->dst_blend == Q3BF_NONE) {
-            ps->src_blend = Q3BF_ONE;
-            ps->dst_blend = Q3BF_ZERO;
-        }
-        ps->rgbgen = st->rgbgen;
-        VectorCopy(st->rgb_const, ps->rgb_const);
-        ps->rgb_wave = st->rgb_wave;
-        ps->alphagen = st->alphagen;
-        ps->alpha_const = st->alpha_const;
-        ps->alpha_wave = st->alpha_wave;
-        ps->num_tcmods = st->num_tcmods;
-        memcpy(ps->tcmods, st->tcmods, sizeof(ps->tcmods));
-
-        q3_sky.num_layers++;
+        if (sky_layer_from_stage(&sky->stages[i], &q3_sky.layers[q3_sky.num_layers]))
+            q3_sky.num_layers++;
     }
 
     // pixels already freed and never seen: terrain1's range
@@ -3342,6 +3403,28 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
 
     ubo->q3_sky_num_layers = n;
     ubo->q3_sky_cloud_height = q3_sky.cloud_height;
+
+    // the sun picture (q3_sky.glsl q3_sky_sun_picture): its square's sides are
+    // tr_sky.c's - PerpendicularVector of the direction, then their cross
+    put_vec4(&ubo->q3_sky_sun[0], 0.f, 0.f, 0.f, 0.f);
+    if (q3_sky.has_sun_picture) {
+        const image_t *image = stage_frame(&q3_sky.sun, time);
+        if (image && image->name[0] && image->registration_sequence) {
+            float m1[6], m2[6], turb_amp, turb_now, colour[4];
+            vec3_t e1;
+            eval_tcmods(&q3_sky.sun, time, m1, m2, &turb_amp, &turb_now);
+            affine_then(m1, m2);
+            stage_colour(&q3_sky.sun, time, colour);
+            sky_perpendicular(e1, q3_sky.sun_dir);
+            put_vec4(&ubo->q3_sky_sun[0], q3_sky.sun_dir[0], q3_sky.sun_dir[1], q3_sky.sun_dir[2], 0.2f);
+            put_vec4(&ubo->q3_sky_sun[1], e1[0], e1[1], e1[2], 0.f);
+            put_vec4(&ubo->q3_sky_sun[2], m1[0], m1[1], m1[2], m1[3]);
+            put_uvec4(&ubo->q3_sky_sun[3], float_bits(m1[4]), float_bits(m1[5]), (uint32_t)(image - r_images),
+                      (uint32_t)q3_sky.sun.src_blend | ((uint32_t)q3_sky.sun.dst_blend << 4) |
+                      (image->is_srgb ? Q3_SKY_LAYER_SRGB : 0u));
+            put_vec4(&ubo->q3_sky_sun[4], colour[0], colour[1], colour[2], colour[3]);
+        }
+    }
 
     q3_cloud_shadow_upload(ubo);
     q3_grid_fill_upload(ubo);
@@ -3905,6 +3988,8 @@ int vkpt_q3_refresh_stage_images(void)
     }
     for (int i = 0; i < q3_sky.num_layers && i < Q3_SKY_MAX_LAYERS; i++)
         reloaded += refresh_stage(&q3_sky.layers[i]);
+    if (q3_sky.has_sun_picture)
+        reloaded += refresh_stage(&q3_sky.sun);
     reloaded += refresh_stage(&q3_quad);
 
     if (reloaded)

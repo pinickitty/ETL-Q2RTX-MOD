@@ -807,6 +807,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(int,             light_pin_slots) \
 	GLOBAL_UBO_VAR_LIST_DO(int,             count_rays) \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            haze_quads[MAX_HAZE_QUADS * HAZE_QUAD_VEC4S]) \
+	/* AN ENEMY TERRITORY SUN PICTURE (sunshader; q3stages.c, q3_sky.glsl      */ \
+	/* q3_sky_sun_picture): [0] the sun's direction, w its square's half size */ \
+	/* at distance 1 (0 = none); [1] the square's first side; [2..4] its      */ \
+	/* picture as a sky layer (Q3_SKY_LAYER_VEC4S).                           */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_sun[2 + Q3_SKY_LAYER_VEC4S]) \
 	\
 	UBO_CVAR_LIST // WARNING: Do not put any other members into global_ubo after this: the CVAR list is not vec4-aligned
 

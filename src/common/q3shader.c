@@ -1315,6 +1315,11 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             tok = q3_parse(&text, false);
             s->sky_cloud_height = (tok[0] && strcmp(tok, "-")) ? (float)atof(tok) : 512.f;
             s->sky = true;
+        } else if (!Q_stricmp(tok, "sunshader")) {
+            // Enemy Territory: a shader drawn as a square in the sky where the
+            // q3map_sun is (tr_sky.c RB_DrawSun) - a sun or a moon picture
+            tok = q3_parse(&text, false);
+            Q_strlcpy(s->sun_shader, tok, sizeof(s->sun_shader));
         } else if (!Q_stricmp(tok, "cull")) {
             tok = q3_parse(&text, false);
             if (!Q_stricmp(tok, "none") || !Q_stricmp(tok, "twosided") || !Q_stricmp(tok, "disable"))
@@ -1487,6 +1492,8 @@ static void Q3Shader_Print_f(void)
         Com_Printf("  surfacelight %g  lightimage %s\n", s->surface_light, s->light_image);
     if (s->sky)
         Com_Printf("  sky farbox '%s' cloudheight %g\n", s->sky_farbox, s->sky_cloud_height);
+    if (s->sun_shader[0])
+        Com_Printf("  sunshader %s\n", s->sun_shader);
     if (s->has_sun)
         Com_Printf("  sun (%g %g %g) x %g at %g deg, elevation %g\n", s->sun_color[0], s->sun_color[1],
                    s->sun_color[2], s->sun_intensity, s->sun_degrees, s->sun_elevation);
