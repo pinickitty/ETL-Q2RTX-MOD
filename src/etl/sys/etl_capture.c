@@ -1,5 +1,6 @@
 /*
- * etl_capture.c - the renderer boundary of etlengine.dll (STEP3-PLAN.md).
+ * etl_capture.c - the renderer boundary of etlengine.dll (STEP3-PLAN.md 3d,
+ * ET-LEGACY-RTX-PLAN.md Step 4a).
  *
  * Written for Q2RTX; compiled only into etlengine.dll. ET: Legacy's client
  * reaches its renderer through one table, refexport_t
@@ -7,27 +8,631 @@
  * from GetRefAPI. etlengine_targets.cmake builds the GL1 renderer statically
  * with its GetRefAPI renamed ETE_GL1_GetRefAPI, so the client's call lands
  * here: this GetRefAPI takes the GL1 renderer's table and hands the client a
- * copy of it.
+ * copy of it with the scene calls wrapped.
  *
- * The plan: every QUERY passes through to GL1 as it is (LerpTag, ModelBounds,
- * MarkFragments, LightForPoint, inPVS, GetEntityToken, the MDM skeleton calls,
- * RegisterModel / Shader / Skin); the SCENE calls (ClearScene,
- * AddRefEntityToScene, AddPoly(s)ToScene, AddPolyBufferToScene,
- * AddLightToScene, AddCoronaToScene, SetFog / SetGlobalFog, RemapShader,
- * ProjectDecal, RenderScene, and the 2D calls) are captured for the scene
- * export (3d), and still go to GL1 for what its front end keeps.
- *
- * STATE: 3a stub - the hook only: the copy is GL1's table unchanged.
+ * Every call still goes to GL1 as before (its front end keeps the world,
+ * the PVS, marks and the MDM skeletons; with the null GL it draws nothing).
+ * The SCENE calls are also copied, as plain structs, into the scene export of
+ * inc/etl/etlengine.h v2:
+ *   BeginFrame            a new scene starts
+ *   ClearScene            the view markers move up (as GL1's)
+ *   AddRefEntityToScene   an entity: names, kind, the MDM skeleton
+ *                         (sys/etl_tr_access.c), the tag it hangs on
+ *   AddPoly(s)ToScene, AddPolyBufferToScene    polys
+ *   AddLightToScene, AddCoronaToScene          lights, coronas
+ *   SetFog, SetGlobalFog  fog calls, in order
+ *   RenderScene           a view: the refdef, and the entities, polys,
+ *                         lights and coronas added since the last view
+ *   EndFrame              the scene is published (export scene())
+ *   LoadWorld             the world's name
+ *   RemapShader           the level's shader remaps
+ *   LerpTag               a query; remembered, so an entity put where a tag
+ *                         query put it is known to hang on that tag
+ * Two scenes: the one being built and the one published, swapped at EndFrame.
+ * The 2D calls are not captured yet (Step 5).
  */
 
 #include "../qcommon/q_shared.h"            /* ET: Legacy src/qcommon, through src/sys on the include path */
 #include "../renderercommon/tr_public.h"
+#include "etl/etlengine.h"
 
 /* the GL1 renderer's own GetRefAPI (renderer/tr_init.c, renamed) */
 refexport_t *ETE_GL1_GetRefAPI(int apiVersion, refimport_t *rimp);
 
+/* inside the renderer: sys/etl_tr_access.c */
+int ETE_R_ModelType(int handle);
+int ETE_R_AssetCount(int kind);
+const char *ETE_R_AssetName(int kind, int handle);
+void ETE_R_Sun(float color[3], float dir[3]);
+int ETE_R_MDMBones(const refEntity_t *refent, float (*out)[12], int max);
+
 static refexport_t ete_gl1;     /* GL1's table, as it gave it */
 static refexport_t ete_re;      /* what the client calls */
+
+/* ---- the scene being built and the one published ---- */
+
+#define ETE_MAX_VIEWS       64
+#define ETE_MAX_ENTITIES    4096
+#define ETE_MAX_BONES       32768       /* 256 MDM entities of 128 bones */
+#define ETE_MAX_POLYS       16384
+#define ETE_MAX_VERTS       131072
+#define ETE_MAX_INDEXES     262144
+#define ETE_MAX_LIGHTS      256
+#define ETE_MAX_CORONAS     256
+#define ETE_MAX_FOG_CALLS   64
+#define ETE_MAX_TAGS        2048
+#define ETE_MAX_REMAPS      256
+
+typedef struct
+{
+	int     parent_model;
+	vec3_t  parent_origin;
+	vec3_t  at;                 /* where the tag is in the world */
+	char    name[MAX_QPATH];
+} ete_tag_query_t;
+
+typedef struct
+{
+	ete_view_t      views[ETE_MAX_VIEWS];
+	ete_entity_t    entities[ETE_MAX_ENTITIES];
+	ete_bone_t      bones[ETE_MAX_BONES];
+	ete_poly_t      polys[ETE_MAX_POLYS];
+	ete_poly_vert_t verts[ETE_MAX_VERTS];
+	int             indexes[ETE_MAX_INDEXES];
+	ete_light_t     lights[ETE_MAX_LIGHTS];
+	ete_corona_t    coronas[ETE_MAX_CORONAS];
+	ete_fog_call_t  fog_calls[ETE_MAX_FOG_CALLS];
+	ete_tag_query_t tags[ETE_MAX_TAGS];
+	short           entity_tag[ETE_MAX_ENTITIES];   /* the tag query an entity matched, -1 none */
+	int             num_views, num_entities, num_bones, num_polys, num_verts, num_indexes;
+	int             num_lights, num_coronas, num_fog_calls, num_tags;
+	/* what the next view starts at (GL1's r_firstScene*) */
+	int             first_entity, first_poly, first_light, first_corona;
+	int             dropped_entities, dropped_polys, dropped_bones;
+	ete_scene_t     scene;
+} ete_frame_t;
+
+static qboolean ETE_Near(const float *a, const float *b);
+
+static ete_frame_t ete_frames[2];
+static int         ete_building;            /* index of the frame being built */
+static int         ete_published = -1;      /* index of the published one, -1 none */
+static int         ete_serial;
+
+static char        ete_world[MAX_QPATH];
+static int         ete_world_serial;
+static ete_remap_t ete_remaps[ETE_MAX_REMAPS];
+static int         ete_num_remaps;
+static int         ete_remap_serial;
+
+static const char *ETE_Name(int kind, int handle)
+{
+	const char *name;
+
+	if (handle <= 0)
+	{
+		return "";
+	}
+	name = ETE_R_AssetName(kind, handle);
+	return name ? name : "";
+}
+
+static void ETE_ResetFrame(ete_frame_t *f)
+{
+	f->num_views        = f->num_entities = f->num_bones = f->num_polys = f->num_verts = f->num_indexes = 0;
+	f->num_lights       = f->num_coronas = f->num_fog_calls = f->num_tags = 0;
+	f->first_entity     = f->first_poly = f->first_light = f->first_corona = 0;
+	f->dropped_entities = f->dropped_polys = f->dropped_bones = 0;
+}
+
+/* ---- the wrapped calls ---- */
+
+static void ETE_BeginFrame(void)
+{
+	ETE_ResetFrame(&ete_frames[ete_building]);
+	ete_gl1.BeginFrame();
+}
+
+static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+	ete_scene_t *s = &f->scene;
+	int         i, j;
+
+	/* parents added after their parts (an ammo stand after its boxes) */
+	for (i = 0; i < f->num_entities; i++)
+	{
+		ete_entity_t          *e = &f->entities[i];
+		const ete_tag_query_t *q;
+
+		if (e->tag_parent >= 0 || f->entity_tag[i] < 0)
+		{
+			continue;
+		}
+		q = &f->tags[f->entity_tag[i]];
+		for (j = 0; j < f->num_entities; j++)
+		{
+			if (j != i && f->entities[j].model == q->parent_model && ETE_Near(f->entities[j].origin, q->parent_origin))
+			{
+				e->tag_parent = j;
+				break;
+			}
+		}
+	}
+
+	Com_Memset(s, 0, sizeof(*s));
+	s->serial       = ++ete_serial;
+	s->world_serial = ete_world_serial;
+	s->world        = ete_world;
+	ETE_R_Sun(s->sun_color, s->sun_dir);
+	s->remap_serial     = ete_remap_serial;
+	s->num_views        = f->num_views;
+	s->views            = f->views;
+	s->num_entities     = f->num_entities;
+	s->entities         = f->entities;
+	s->num_bones        = f->num_bones;
+	s->bones            = f->bones;
+	s->num_polys        = f->num_polys;
+	s->polys            = f->polys;
+	s->num_poly_verts   = f->num_verts;
+	s->poly_verts       = f->verts;
+	s->num_poly_indexes = f->num_indexes;
+	s->poly_indexes     = f->indexes;
+	s->num_lights       = f->num_lights;
+	s->lights           = f->lights;
+	s->num_coronas      = f->num_coronas;
+	s->coronas          = f->coronas;
+	s->num_fog_calls    = f->num_fog_calls;
+	s->fog_calls        = f->fog_calls;
+	s->num_remaps       = ete_num_remaps;
+	s->remaps           = ete_remaps;
+	s->dropped_entities = f->dropped_entities;
+	s->dropped_polys    = f->dropped_polys;
+	s->dropped_bones    = f->dropped_bones;
+
+	ete_published = ete_building;
+	ete_building ^= 1;
+	ETE_ResetFrame(&ete_frames[ete_building]);
+
+	ete_gl1.EndFrame(frontEndMsec, backEndMsec);
+}
+
+static void ETE_ClearScene(void)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	f->first_entity = f->num_entities;
+	f->first_poly   = f->num_polys;
+	f->first_light  = f->num_lights;
+	f->first_corona = f->num_coronas;
+	ete_gl1.ClearScene();
+}
+
+static void ETE_CopyAxis(float out[3][3], const vec3_t in[3])
+{
+	int i;
+
+	for (i = 0; i < 3; i++)
+	{
+		VectorCopy(in[i], out[i]);
+	}
+}
+
+static qboolean ETE_Near(const float *a, const float *b)
+{
+	return fabs(a[0] - b[0]) < 0.05f && fabs(a[1] - b[1]) < 0.05f && fabs(a[2] - b[2]) < 0.05f;
+}
+
+/* the tag an entity hangs on: the latest tag query of this frame that put
+   something exactly where this entity is */
+static void ETE_FindTag(ete_frame_t *f, ete_entity_t *e)
+{
+	int i, j;
+
+	e->tag_parent       = -1;
+	e->tag_parent_model = 0;
+	e->tag_name         = "";
+	f->entity_tag[f->num_entities] = -1;
+	for (i = f->num_tags - 1; i >= 0; i--)
+	{
+		const ete_tag_query_t *q = &f->tags[i];
+
+		if (!ETE_Near(q->at, e->origin))
+		{
+			continue;
+		}
+		e->tag_parent_model = q->parent_model;
+		e->tag_name         = q->name;
+		f->entity_tag[f->num_entities] = (short)i;
+		for (j = f->num_entities - 1; j >= 0; j--)
+		{
+			if (f->entities[j].model == q->parent_model && ETE_Near(f->entities[j].origin, q->parent_origin))
+			{
+				e->tag_parent = j;
+				break;
+			}
+		}
+		return;
+	}
+}
+
+static void ETE_AddRefEntityToScene(const refEntity_t *re)
+{
+	ete_frame_t  *f = &ete_frames[ete_building];
+	ete_entity_t *e;
+
+	/* GL1 drops these too */
+	if (Q_isnan(re->origin[0]) || Q_isnan(re->origin[1]) || Q_isnan(re->origin[2])
+	    || (int)re->reType < 0 || re->reType >= RT_MAX_REF_ENTITY_TYPE)
+	{
+		ete_gl1.AddRefEntityToScene(re);
+		return;
+	}
+
+	if (f->num_entities >= ETE_MAX_ENTITIES)
+	{
+		f->dropped_entities++;
+	}
+	else
+	{
+		e = &f->entities[f->num_entities];
+		Com_Memset(e, 0, sizeof(*e));
+		e->type       = (int)re->reType;
+		e->renderfx   = re->renderfx;
+		e->model      = re->hModel;
+		e->model_type = ETE_R_ModelType(re->hModel);
+		e->model_name = ETE_Name(0, re->hModel);
+
+		VectorCopy(re->origin, e->origin);
+		ETE_CopyAxis(e->axis, re->axis);
+		e->scaled = re->nonNormalizedAxes ? 1 : 0;
+		VectorCopy(re->oldorigin, e->old_origin);
+		VectorCopy(re->lightingOrigin, e->lighting_origin);
+		e->shadow_plane = re->shadowPlane;
+
+		e->frame     = re->frame;
+		e->old_frame = re->oldframe;
+		e->backlerp  = re->backlerp;
+
+		e->frame_model           = re->frameModel;
+		e->old_frame_model       = re->oldframeModel;
+		e->torso_frame           = re->torsoFrame;
+		e->old_torso_frame       = re->oldTorsoFrame;
+		e->torso_frame_model     = re->torsoFrameModel;
+		e->old_torso_frame_model = re->oldTorsoFrameModel;
+		e->torso_backlerp        = re->torsoBacklerp;
+		ETE_CopyAxis(e->torso_axis, re->torsoAxis);
+		e->first_bone = f->num_bones;
+		if (e->model_type == ETE_MODEL_MDM)
+		{
+			int n = ETE_R_MDMBones(re, (float (*)[12])&f->bones[f->num_bones], ETE_MAX_BONES - f->num_bones);
+
+			if (!n && f->num_bones + 128 > ETE_MAX_BONES)
+			{
+				f->dropped_bones++;
+			}
+			e->num_bones  = n;
+			f->num_bones += n;
+		}
+
+		e->skin_num      = re->skinNum;
+		e->custom_skin   = re->customSkin;
+		e->skin_name     = ETE_Name(2, re->customSkin);
+		e->custom_shader = re->customShader;
+		e->shader_name   = ETE_Name(1, re->customShader);
+		Com_Memcpy(e->shader_rgba, re->shaderRGBA, 4);
+		e->shader_texcoord[0] = re->shaderTexCoord[0];
+		e->shader_texcoord[1] = re->shaderTexCoord[1];
+		e->shader_time        = re->shaderTime;
+
+		e->radius   = re->radius;
+		e->rotation = re->rotation;
+		VectorCopy(re->fireRiseDir, e->fire_rise_dir);
+		e->fade_start_time   = re->fadeStartTime;
+		e->fade_end_time     = re->fadeEndTime;
+		e->hilight_intensity = re->hilightIntensity;
+		e->reflags           = re->reFlags;
+		e->entity_num        = re->entityNum;
+
+		ETE_FindTag(f, e);
+		f->num_entities++;
+	}
+
+	ete_gl1.AddRefEntityToScene(re);
+}
+
+/* one poly; indexes NULL for a convex polygon */
+static void ETE_AddPoly(qhandle_t hShader, int numVerts, const polyVert_t *verts)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+	ete_poly_t  *p;
+	int         i;
+
+	if (numVerts <= 0 || !verts)
+	{
+		return;
+	}
+	if (f->num_polys >= ETE_MAX_POLYS || f->num_verts + numVerts > ETE_MAX_VERTS)
+	{
+		f->dropped_polys++;
+		return;
+	}
+	p              = &f->polys[f->num_polys++];
+	p->shader      = hShader;
+	p->shader_name = ETE_Name(1, hShader);
+	p->first_vert  = f->num_verts;
+	p->num_verts   = numVerts;
+	p->first_index = p->num_indexes = 0;
+	for (i = 0; i < numVerts; i++)
+	{
+		ete_poly_vert_t *v = &f->verts[f->num_verts++];
+
+		VectorCopy(verts[i].xyz, v->xyz);
+		v->st[0] = verts[i].st[0];
+		v->st[1] = verts[i].st[1];
+		Com_Memcpy(v->rgba, verts[i].modulate, 4);
+	}
+}
+
+static void ETE_AddPolyToScene(qhandle_t hShader, int numVerts, const polyVert_t *verts)
+{
+	ETE_AddPoly(hShader, numVerts, verts);
+	ete_gl1.AddPolyToScene(hShader, numVerts, verts);
+}
+
+static void ETE_AddPolysToScene(qhandle_t hShader, int numVerts, const polyVert_t *verts, int numPolys)
+{
+	int i;
+
+	for (i = 0; i < numPolys; i++)
+	{
+		ETE_AddPoly(hShader, numVerts, verts + i * numVerts);
+	}
+	ete_gl1.AddPolysToScene(hShader, numVerts, verts, numPolys);
+}
+
+static void ETE_AddPolyBufferToScene(polyBuffer_t *pb)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+	ete_poly_t  *p;
+	int         i;
+
+	if (pb && pb->numVerts > 0 && pb->numIndicies > 0)
+	{
+		if (f->num_polys >= ETE_MAX_POLYS || f->num_verts + pb->numVerts > ETE_MAX_VERTS
+		    || f->num_indexes + pb->numIndicies > ETE_MAX_INDEXES)
+		{
+			f->dropped_polys++;
+		}
+		else
+		{
+			p              = &f->polys[f->num_polys++];
+			p->shader      = pb->shader;
+			p->shader_name = ETE_Name(1, pb->shader);
+			p->first_vert  = f->num_verts;
+			p->num_verts   = pb->numVerts;
+			p->first_index = f->num_indexes;
+			p->num_indexes = pb->numIndicies;
+			for (i = 0; i < pb->numVerts; i++)
+			{
+				ete_poly_vert_t *v = &f->verts[f->num_verts++];
+
+				VectorCopy(pb->xyz[i], v->xyz);
+				v->st[0] = pb->st[i][0];
+				v->st[1] = pb->st[i][1];
+				Com_Memcpy(v->rgba, pb->color[i], 4);
+			}
+			for (i = 0; i < pb->numIndicies; i++)
+			{
+				f->indexes[f->num_indexes++] = (int)pb->indicies[i];
+			}
+		}
+	}
+	ete_gl1.AddPolyBufferToScene(pb);
+}
+
+static void ETE_AddLightToScene(const vec3_t org, float radius, float intensity, float r, float g, float b,
+                                qhandle_t hShader, int flags)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if (f->num_lights < ETE_MAX_LIGHTS)
+	{
+		ete_light_t *l = &f->lights[f->num_lights++];
+
+		VectorCopy(org, l->origin);
+		l->radius    = radius;
+		l->intensity = intensity;
+		l->color[0]  = r;
+		l->color[1]  = g;
+		l->color[2]  = b;
+		l->shader    = hShader;
+		l->flags     = flags;
+	}
+	ete_gl1.AddLightToScene(org, radius, intensity, r, g, b, hShader, flags);
+}
+
+static void ETE_AddCoronaToScene(const vec3_t org, float r, float g, float b, float scale, int id, qboolean visible)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if (f->num_coronas < ETE_MAX_CORONAS)
+	{
+		ete_corona_t *c = &f->coronas[f->num_coronas++];
+
+		VectorCopy(org, c->origin);
+		c->color[0] = r;
+		c->color[1] = g;
+		c->color[2] = b;
+		c->scale    = scale;
+		c->id       = id;
+		c->visible  = visible ? 1 : 0;
+	}
+	ete_gl1.AddCoronaToScene(org, r, g, b, scale, id, visible);
+}
+
+static void ETE_FogCall(int kind, int var, int arg1, int arg2, float r, float g, float b, float value)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if (f->num_fog_calls < ETE_MAX_FOG_CALLS)
+	{
+		ete_fog_call_t *c = &f->fog_calls[f->num_fog_calls++];
+
+		c->kind     = kind;
+		c->var      = var;
+		c->arg1     = arg1;
+		c->arg2     = arg2;
+		c->color[0] = r;
+		c->color[1] = g;
+		c->color[2] = b;
+		c->value    = value;
+	}
+}
+
+static void ETE_SetFog(int fogvar, int var1, int var2, float r, float g, float b, float density)
+{
+	ETE_FogCall(ETE_FOG_SET, fogvar, var1, var2, r, g, b, density);
+	ete_gl1.SetFog(fogvar, var1, var2, r, g, b, density);
+}
+
+static void ETE_SetGlobalFog(qboolean restore, int duration, float r, float g, float b, float depthForOpaque)
+{
+	ETE_FogCall(ETE_FOG_GLOBAL, restore ? 1 : 0, duration, 0, r, g, b, depthForOpaque);
+	ete_gl1.SetGlobalFog(restore, duration, r, g, b, depthForOpaque);
+}
+
+static void ETE_RenderScene(const refdef_t *fd)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if (fd && f->num_views < ETE_MAX_VIEWS)
+	{
+		ete_view_t *v = &f->views[f->num_views++];
+
+		v->x      = fd->x;
+		v->y      = fd->y;
+		v->width  = fd->width;
+		v->height = fd->height;
+		v->fov_x  = fd->fov_x;
+		v->fov_y  = fd->fov_y;
+		VectorCopy(fd->vieworg, v->origin);
+		ETE_CopyAxis(v->axis, fd->viewaxis);
+		v->time    = fd->time;
+		v->rdflags = fd->rdflags;
+		Com_Memcpy(v->area_mask, fd->areamask, sizeof(v->area_mask) < sizeof(fd->areamask) ? sizeof(v->area_mask) : sizeof(fd->areamask));
+
+		v->fog.mode             = fd->glfog.mode;
+		v->fog.start_time       = fd->glfog.startTime;
+		v->fog.finish_time      = fd->glfog.finishTime;
+		Com_Memcpy(v->fog.color, fd->glfog.color, sizeof(v->fog.color));
+		v->fog.start            = fd->glfog.start;
+		v->fog.end              = fd->glfog.end;
+		v->fog.end_is_far_plane = fd->glfog.useEndForClip ? 1 : 0;
+		v->fog.density          = fd->glfog.density;
+		v->fog.registered       = fd->glfog.registered ? 1 : 0;
+		v->fog.draw_sky         = fd->glfog.drawsky ? 1 : 0;
+		v->fog.clear_screen     = fd->glfog.clearscreen ? 1 : 0;
+
+		v->first_entity = f->first_entity;
+		v->num_entities = f->num_entities - f->first_entity;
+		v->first_poly   = f->first_poly;
+		v->num_polys    = f->num_polys - f->first_poly;
+		v->first_light  = f->first_light;
+		v->num_lights   = f->num_lights - f->first_light;
+		v->first_corona = f->first_corona;
+		v->num_coronas  = f->num_coronas - f->first_corona;
+	}
+	/* as GL1's RE_RenderScene: the next view starts after this one's
+	   entities, polys and lights; coronas only move on at ClearScene */
+	f->first_entity = f->num_entities;
+	f->first_poly   = f->num_polys;
+	f->first_light  = f->num_lights;
+
+	ete_gl1.RenderScene(fd);
+}
+
+static void ETE_LoadWorld(const char *name)
+{
+	Q_strncpyz(ete_world, name ? name : "", sizeof(ete_world));
+	ete_world_serial++;
+	ete_num_remaps = 0;
+	ete_remap_serial++;
+	ete_gl1.LoadWorld(name);
+}
+
+static void ETE_RemapShader(const char *oldShader, const char *newShader, const char *offsetTime)
+{
+	int i;
+
+	if (oldShader && newShader)
+	{
+		for (i = 0; i < ete_num_remaps; i++)
+		{
+			if (!Q_stricmp(ete_remaps[i].old_name, oldShader))
+			{
+				break;
+			}
+		}
+		if (i < ETE_MAX_REMAPS)
+		{
+			Q_strncpyz(ete_remaps[i].old_name, oldShader, sizeof(ete_remaps[i].old_name));
+			Q_strncpyz(ete_remaps[i].new_name, newShader, sizeof(ete_remaps[i].new_name));
+			Q_strncpyz(ete_remaps[i].offset_time, offsetTime ? offsetTime : "", sizeof(ete_remaps[i].offset_time));
+			if (i == ete_num_remaps)
+			{
+				ete_num_remaps++;
+			}
+			ete_remap_serial++;
+		}
+	}
+	ete_gl1.RemapShader(oldShader, newShader, offsetTime);
+}
+
+static int ETE_LerpTag(orientation_t *tag, const refEntity_t *refent, const char *tagName, int startIndex)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+	int         ret = ete_gl1.LerpTag(tag, refent, tagName, startIndex);
+
+	if (ret >= 0 && tag && refent && tagName && f->num_tags < ETE_MAX_TAGS)
+	{
+		ete_tag_query_t *q = &f->tags[f->num_tags++];
+		int             i;
+
+		/* where the client game puts a part on this tag (CG_PositionEntityOnTag) */
+		q->parent_model = refent->hModel;
+		VectorCopy(refent->origin, q->parent_origin);
+		VectorCopy(refent->origin, q->at);
+		for (i = 0; i < 3; i++)
+		{
+			VectorMA(q->at, tag->origin[i], refent->axis[i], q->at);
+		}
+		Q_strncpyz(q->name, tagName, sizeof(q->name));
+	}
+	return ret;
+}
+
+/* ---- the export (etl_sys.c's table) ---- */
+
+const ete_scene_t *ETE_Scene(void)
+{
+	return ete_published >= 0 ? &ete_frames[ete_published].scene : NULL;
+}
+
+int ETE_AssetCount(int kind)
+{
+	return ETE_R_AssetCount(kind);
+}
+
+const char *ETE_AssetName(int kind, int handle)
+{
+	return ETE_R_AssetName(kind, handle);
+}
+
+int ETE_ModelType(int handle)
+{
+	return ETE_R_ModelType(handle);
+}
 
 refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 {
@@ -39,5 +644,21 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	}
 	ete_gl1 = *gl1;
 	ete_re  = ete_gl1;
+
+	ete_re.BeginFrame           = ETE_BeginFrame;
+	ete_re.EndFrame             = ETE_EndFrame;
+	ete_re.ClearScene           = ETE_ClearScene;
+	ete_re.AddRefEntityToScene  = ETE_AddRefEntityToScene;
+	ete_re.AddPolyToScene       = ETE_AddPolyToScene;
+	ete_re.AddPolysToScene      = ETE_AddPolysToScene;
+	ete_re.AddPolyBufferToScene = ETE_AddPolyBufferToScene;
+	ete_re.AddLightToScene      = ETE_AddLightToScene;
+	ete_re.AddCoronaToScene     = ETE_AddCoronaToScene;
+	ete_re.SetFog               = ETE_SetFog;
+	ete_re.SetGlobalFog         = ETE_SetGlobalFog;
+	ete_re.RenderScene          = ETE_RenderScene;
+	ete_re.LoadWorld            = ETE_LoadWorld;
+	ete_re.RemapShader          = ETE_RemapShader;
+	ete_re.LerpTag              = ETE_LerpTag;
 	return &ete_re;
 }

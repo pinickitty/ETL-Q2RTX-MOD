@@ -26,7 +26,8 @@ reordered or retyped.
 extern "C" {
 #endif
 
-#define ETE_API_VERSION     1
+// version 1 (3a): start, run, stop. version 2 (4a, 2026-12-11): the scene
+#define ETE_API_VERSION     2
 
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
@@ -44,6 +45,8 @@ typedef struct ete_import_s {
 #define ETE_QUIT        1           // the engine quit (the "quit" command)
 #define ETE_FATAL       (-1)        // a fatal error: error() says it; the engine is dead
 
+struct ete_scene_s;                 // version 2, below
+
 typedef struct ete_export_s {
     int         api_version;        // ETE_API_VERSION
 
@@ -58,7 +61,234 @@ typedef struct ete_export_s {
     const char  *(*error)(void);
     // writes the config and shuts the engine down; it cannot be started again
     void        (*shutdown)(void);
+
+    // version 2:
+    // the last frame's scene (ete_scene_t below), or NULL before the first
+    // one. It and everything it points to stay as they are until the next
+    // frame() or shutdown(); scene->serial says whether frame() made a new one
+    const struct ete_scene_s *(*scene)(void);
+    // registered assets: how many of a kind (ETE_ASSET_*) there are, and one's
+    // name by handle (1 .. count-1; 0 is the renderer's default), or NULL.
+    // Names stay valid until the next frame()
+    int         (*asset_count)(int kind);
+    const char  *(*asset_name)(int kind, int handle);
+    // a model handle's kind: ETE_MODEL_*
+    int         (*model_type)(int handle);
 } ete_export_t;
+
+/* ---- version 2: the scene ----
+
+One scene per engine frame that drew: everything the client game handed the
+renderer between the frame's start and end, as plain data. ET's client game
+draws one or more views a frame - the main view, a sky portal view before it,
+3D models on the HUD and in menus (no world) - and every entity, poly, light
+and corona belongs to the view drawn after it was added (first_* / num_* in
+the view). Positions are ET world units, axis rows are forward, left, up. */
+
+// asset kinds (asset_count, asset_name)
+#define ETE_ASSET_MODEL     0
+#define ETE_ASSET_SHADER    1
+#define ETE_ASSET_SKIN      2
+
+// model kinds (model_type, ete_entity_t.model_type)
+#define ETE_MODEL_BAD       0       // no model, or a handle the renderer does not know
+#define ETE_MODEL_BRUSH     1       // the world's "*n" inline models: doors, script movers, the tank
+#define ETE_MODEL_MD3       2
+#define ETE_MODEL_MDS       3
+#define ETE_MODEL_MDC       4       // compressed MD3
+#define ETE_MODEL_MDM       5       // skeletal mesh: players; bones in ete_scene_t.bones
+#define ETE_MODEL_MDX       6       // skeletal animation (frame_model etc.)
+
+// entity kinds (ete_entity_t.type)
+#define ETE_ENT_MODEL       0
+#define ETE_ENT_POLY        1
+#define ETE_ENT_SPRITE      2       // radius, rotation, custom_shader
+#define ETE_ENT_SPLASH      3
+#define ETE_ENT_BEAM        4       // origin to old_origin
+#define ETE_ENT_RAIL_CORE   5
+#define ETE_ENT_RAIL_CORE_TAPER 6
+#define ETE_ENT_RAIL_RINGS  7
+#define ETE_ENT_LIGHTNING   8
+#define ETE_ENT_PORTAL      9       // a portal or mirror surface's camera: origin, old_origin, axis
+
+// render flags the host needs (ete_entity_t.renderfx carries all of ET's)
+#define ETE_RF_MINLIGHT     0x0001
+#define ETE_RF_THIRD_PERSON 0x0002  // not drawn in the player's own view (their body)
+#define ETE_RF_FIRST_PERSON 0x0004  // drawn in the player's own view only (view weapon)
+#define ETE_RF_DEPTHHACK    0x0008  // the view weapon: drawn over the world
+#define ETE_RF_NOSHADOW     0x0010
+#define ETE_RF_LIGHTING_ORIGIN 0x0020
+
+// view flags (ete_view_t.rdflags)
+#define ETE_RDF_NOWORLDMODEL 0x0001 // a HUD or menu model view: no world
+#define ETE_RDF_SKYBOXPORTAL 0x0008 // the sky portal's view
+#define ETE_RDF_UNDERWATER  0x0010
+#define ETE_RDF_SNOOPERVIEW 0x0040  // night vision
+
+typedef struct ete_fog_s {
+    int         mode;               // 0 none, else GL_LINEAR / GL_EXP as ET sets it
+    int         start_time, finish_time;    // ms, a fog fading in
+    float       color[4];
+    float       start, end;
+    int         end_is_far_plane;
+    float       density;
+    int         registered;         // this fog is set
+    int         draw_sky;
+    int         clear_screen;
+} ete_fog_t;
+
+typedef struct ete_view_s {
+    int         x, y, width, height;    // on the 640x480-scaled screen the client set up
+    float       fov_x, fov_y;           // degrees
+    float       origin[3];
+    float       axis[3][3];
+    int         time;                   // ms, for shader animation
+    int         rdflags;                // ETE_RDF_*
+    unsigned char area_mask[32];        // a 1 bit hides that BSP area
+    ete_fog_t   fog;
+    int         first_entity, num_entities;
+    int         first_poly, num_polys;
+    int         first_light, num_lights;
+    int         first_corona, num_coronas;
+} ete_view_t;
+
+typedef struct ete_entity_s {
+    int         type;                   // ETE_ENT_*
+    int         renderfx;               // ETE_RF_* and ET's other RF_ bits
+    int         model;                  // model handle, 0 none
+    int         model_type;             // ETE_MODEL_*
+    const char  *model_name;            // "" for none; "*n" for the world's inline models
+
+    float       origin[3];
+    float       axis[3][3];
+    int         scaled;                 // the axis rows are not unit length (a scale)
+    float       old_origin[3];          // a beam's end
+    float       lighting_origin[3];     // with ETE_RF_LIGHTING_ORIGIN
+    float       shadow_plane;
+
+    int         frame, old_frame;       // MD3/MDC frames; an MDM's leg animation frames
+    float       backlerp;               // 0 = frame, 1 = old_frame
+
+    // skeletal (MDM): the animations (MDX handles) and frames of legs and torso
+    int         frame_model, old_frame_model;
+    int         torso_frame, old_torso_frame;
+    int         torso_frame_model, old_torso_frame_model;
+    float       torso_backlerp;
+    float       torso_axis[3][3];
+    // the skeleton the renderer built from those: ete_scene_t.bones, in the
+    // model's own space (before origin and axis), one per MDX bone
+    int         first_bone, num_bones;
+
+    int         skin_num;               // a model's built-in skin
+    int         custom_skin;            // skin handle, 0 none
+    const char  *skin_name;
+    int         custom_shader;          // shader handle over the whole model, 0 none
+    const char  *shader_name;
+    unsigned char shader_rgba[4];
+    float       shader_texcoord[2];
+    float       shader_time;            // seconds, taken off the view's time
+
+    float       radius, rotation;       // sprites
+    float       fire_rise_dir[3];
+    int         fade_start_time, fade_end_time;
+    float       hilight_intensity;
+    int         reflags;                // ET's REFLAG_ bits
+    int         entity_num;             // as the client game set it (ET's leaves it 0)
+
+    // the part another model holds by a tag (head, weapon, helmet, flag on its
+    // pole): matched from the client game's tag queries; parent is an index
+    // into ete_scene_t.entities, or -1 if the parent was not in the scene
+    int         tag_parent;
+    int         tag_parent_model;       // 0 when this entity was not put on a tag
+    const char  *tag_name;              // "" when none
+} ete_entity_t;
+
+typedef struct ete_bone_s {
+    float       axis[3][3];
+    float       origin[3];
+} ete_bone_t;
+
+typedef struct ete_poly_vert_s {
+    float       xyz[3];
+    float       st[2];
+    unsigned char rgba[4];
+} ete_poly_vert_t;
+
+typedef struct ete_poly_s {
+    int         shader;
+    const char  *shader_name;
+    int         first_vert, num_verts;      // into ete_scene_t.poly_verts
+    // 0: the verts are one convex polygon (a fan). Otherwise triangles, three
+    // indexes each, into this poly's own verts (ete_scene_t.poly_indexes)
+    int         first_index, num_indexes;
+} ete_poly_t;
+
+typedef struct ete_light_s {
+    float       origin[3];
+    float       radius, intensity;
+    float       color[3];
+    int         shader;
+    int         flags;
+} ete_light_t;
+
+typedef struct ete_corona_s {
+    float       origin[3];
+    float       color[3];
+    float       scale;
+    int         id;
+    int         visible;
+} ete_corona_t;
+
+// a fog call this frame, in order
+#define ETE_FOG_SET         0       // SetFog: var = ET's fog slot (FOG_SKY, FOG_MAP, ...), arg1/arg2 its ints
+#define ETE_FOG_GLOBAL      1       // SetGlobalFog: var = restore, arg1 = duration ms, value = depth for opaque
+typedef struct ete_fog_call_s {
+    int         kind;
+    int         var, arg1, arg2;
+    float       color[3];
+    float       value;              // density, or the depth for opaque
+} ete_fog_call_t;
+
+// a shader the map script or the game replaced: draw new_name wherever
+// old_name is. All of the level's that are still in force
+typedef struct ete_remap_s {
+    char        old_name[64];
+    char        new_name[64];
+    char        offset_time[16];
+} ete_remap_t;
+
+typedef struct ete_scene_s {
+    int         serial;                 // +1 for every new scene
+    int         world_serial;           // +1 when a world is loaded
+    const char  *world;                 // "maps/oasis.bsp", "" before one
+    float       sun_color[3];           // from the sky shader
+    float       sun_dir[3];
+    int         remap_serial;           // +1 whenever remaps changes
+
+    int         num_views;
+    const ete_view_t *views;
+    int         num_entities;
+    const ete_entity_t *entities;
+    int         num_bones;
+    const ete_bone_t *bones;
+    int         num_polys;
+    const ete_poly_t *polys;
+    int         num_poly_verts;
+    const ete_poly_vert_t *poly_verts;
+    int         num_poly_indexes;
+    const int   *poly_indexes;
+    int         num_lights;
+    const ete_light_t *lights;
+    int         num_coronas;
+    const ete_corona_t *coronas;
+    int         num_fog_calls;
+    const ete_fog_call_t *fog_calls;
+    int         num_remaps;
+    const ete_remap_t *remaps;
+
+    // what did not fit this frame
+    int         dropped_entities, dropped_polys, dropped_bones;
+} ete_scene_t;
 
 // etlengine.dll's one export; NULL if the api_version is not this one. The
 // engine keeps the import pointer: it must live as long as the engine does.

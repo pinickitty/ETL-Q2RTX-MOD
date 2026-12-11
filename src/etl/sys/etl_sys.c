@@ -225,6 +225,12 @@ static void ETE_Shutdown(void)
 	Com_Quit_f();
 }
 
+/* version 2: the scene, sys/etl_capture.c */
+const struct ete_scene_s *ETE_Scene(void);
+int ETE_AssetCount(int kind);
+const char *ETE_AssetName(int kind, int handle);
+int ETE_ModelType(int handle);
+
 static const ete_export_t ete_export =
 {
 	ETE_API_VERSION,
@@ -233,6 +239,10 @@ static const ete_export_t ete_export =
 	ETE_Command,
 	ETE_Error,
 	ETE_Shutdown,
+	ETE_Scene,
+	ETE_AssetCount,
+	ETE_AssetName,
+	ETE_ModelType,
 };
 
 __declspec(dllexport) const ete_export_t *ETE_GetAPI(const ete_import_t *import)

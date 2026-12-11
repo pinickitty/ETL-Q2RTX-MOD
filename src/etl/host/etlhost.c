@@ -7,7 +7,7 @@ the engine says, so a map's scripts, entities and game code can be checked
 without the game or any window. The shape of src/doom3/host/d3host.c.
 
     etlhost [-base <dir>] [-home <dir>] [-seconds <n>] [-sound] [-net]
-            [-cmd <at> <text>]... [+cmd args]...
+            [-scene <file> [-scene-every <n>]] [-cmd <at> <text>]... [+cmd args]...
     etlhost -seconds 20 +set fs_game legacy_eg +devmap oasis
 
 With bots (3c): Omni-Bot is a server-side fake client, so it needs no network.
@@ -29,6 +29,12 @@ runs from a copy in the home path, never from an ET: Legacy install:
          loopback; no socket is opened, so nothing meets a real game - the
          user's own etl.exe holds UDP 27960, 3b's first run met it)
 -cmd     a console line at <at> seconds after init: -cmd 5 "status"
+-scene   (4a) write the scene export (etlengine.h v2) to <file>, one text
+         record per new scene: views, every entity with its model, skin and
+         shader names, origin, angles, frames, flags, tag and skeleton, polys
+         by shader, lights, coronas, fog calls, remaps. At the end a census of
+         the models seen goes to the file and stdout
+-scene-every  write every n-th scene only (default 1); the census counts all
 
 The rest goes to the engine's command line as it is. At the end the host
 sends "serverinfo" and runs one more frame, so the log shows what map and
@@ -49,6 +55,7 @@ and a crash is printed and ends the process.
 #include <ctype.h>
 #include <signal.h>
 #include <dbghelp.h>
+#include <math.h>
 
 #include "etl/etlengine.h"
 
@@ -256,6 +263,268 @@ static int is_users_et_folder(const char *path)
            strstr(lower, "\\appdata\\");
 }
 
+
+/* ---- the scene dump (4a) ---- */
+
+static FILE *scene_file;
+static int scene_every = 1;
+static int scene_last_serial, scene_count, scene_world_serial = -1, scene_remap_serial = -1;
+static int scene_assets_listed[3];
+static const char *model_type_name(int t);
+
+/* the assets registered since the last record: every name, once */
+static void scene_assets(const ete_export_t *ete, FILE *o)
+{
+    static const char *kinds[3] = { "model", "shader", "skin" };
+    int k, h, n;
+    for (k = 0; k < 3; k++) {
+        n = ete->asset_count(k);
+        if (n < scene_assets_listed[k])     /* the renderer started over (vid_restart, new level) */
+            scene_assets_listed[k] = 0;
+        for (h = scene_assets_listed[k] ? scene_assets_listed[k] : 1; h < n; h++) {
+            const char *name = ete->asset_name(k, h);
+            if (k == ETE_ASSET_MODEL)
+                fprintf(o, " asset %s %d %s \"%s\"\n", kinds[k], h, model_type_name(ete->model_type(h)), name ? name : "");
+            else
+                fprintf(o, " asset %s %d \"%s\"\n", kinds[k], h, name ? name : "");
+        }
+        scene_assets_listed[k] = n;
+    }
+}
+
+static const char *ent_type_name(int t)
+{
+    static const char *names[] = { "model", "poly", "sprite", "splash", "beam", "rail_core",
+                                   "rail_core_taper", "rail_rings", "lightning", "portal" };
+    return (t >= 0 && t < (int)(sizeof(names) / sizeof(names[0]))) ? names[t] : "?";
+}
+
+static const char *model_type_name(int t)
+{
+    static const char *names[] = { "none", "brush", "md3", "mds", "mdc", "mdm", "mdx" };
+    return (t >= 0 && t < (int)(sizeof(names) / sizeof(names[0]))) ? names[t] : "?";
+}
+
+/* pitch, yaw, roll in degrees from axis rows forward, left, up; the scale
+   from the forward row's length */
+static float axis_angles(const float axis[3][3], float angles[3])
+{
+    const double r2d = 57.29577951308232;
+    double len = sqrt(axis[0][0] * axis[0][0] + axis[0][1] * axis[0][1] + axis[0][2] * axis[0][2]);
+    double f[3], l2, u2;
+    if (len < 1e-6)
+        len = 1;
+    f[0] = axis[0][0] / len; f[1] = axis[0][1] / len; f[2] = axis[0][2] / len;
+    l2 = axis[1][2] / len;
+    u2 = axis[2][2] / len;
+    angles[0] = (float)(atan2(-f[2], sqrt(f[0] * f[0] + f[1] * f[1])) * r2d);
+    angles[1] = (float)(atan2(f[1], f[0]) * r2d);
+    angles[2] = (float)(atan2(l2, u2) * r2d);
+    return (float)len;
+}
+
+static const char *view_kind(const ete_view_t *v)
+{
+    if (v->rdflags & ETE_RDF_NOWORLDMODEL)
+        return "noworld";
+    if (v->rdflags & ETE_RDF_SKYBOXPORTAL)
+        return "sky";
+    return "world";
+}
+
+/* census: every model (or sprite/poly shader) seen, per view kind */
+#define CENSUS_MAX 4096
+static struct census_s {
+    char    key[160];
+    int     type, model_type;
+    int     scenes;         /* scenes it was in */
+    int     max;            /* most at once */
+    int     cur, cur_serial;
+    float   first_origin[3];
+} census[CENSUS_MAX];
+static int census_count, census_scenes;
+
+static void census_add(const char *kind, const ete_entity_t *e, int serial)
+{
+    char key[160];
+    unsigned h = 2166136261u;
+    int i, n;
+    const char *name = e->model_name && e->model_name[0] ? e->model_name :
+                       (e->shader_name && e->shader_name[0] ? e->shader_name : "-");
+    snprintf(key, sizeof(key), "%s %s %s %s", kind, ent_type_name(e->type), model_type_name(e->model_type), name);
+    for (n = 0; key[n]; n++)
+        h = (h ^ (unsigned char)key[n]) * 16777619u;
+    for (n = 0; n < CENSUS_MAX; n++) {
+        struct census_s *c;
+        i = (int)((h + (unsigned)n) % CENSUS_MAX);
+        c = &census[i];
+        if (!c->key[0]) {
+            strcpy(c->key, key);
+            c->type = e->type;
+            c->model_type = e->model_type;
+            memcpy(c->first_origin, e->origin, sizeof(c->first_origin));
+            census_count++;
+        } else if (strcmp(c->key, key))
+            continue;
+        if (c->cur_serial != serial) {
+            c->cur_serial = serial;
+            c->cur = 0;
+            c->scenes++;
+        }
+        if (++c->cur > c->max)
+            c->max = c->cur;
+        return;
+    }
+}
+
+static int census_cmp(const void *a, const void *b)
+{
+    return strcmp(((const struct census_s *)a)->key, ((const struct census_s *)b)->key);
+}
+
+static void census_print(FILE *out)
+{
+    int i, j, mt, by_type[16][2];
+    fprintf(out, "census: %d scenes, %d distinct (view kind, entity kind, model kind, name)\n", census_scenes, census_count);
+    fprintf(out, "census: %-8s %-8s %-6s %-60s %7s %4s  first seen at\n", "view", "entity", "model", "name", "scenes", "max");
+    memset(by_type, 0, sizeof(by_type));
+    for (i = 0; i < CENSUS_MAX; i++) {
+        const struct census_s *c = &census[i];
+        if (!c->key[0])
+            continue;
+        mt = (c->model_type >= 0 && c->model_type < 16) ? c->model_type : 0;
+        by_type[mt][0]++;
+        by_type[mt][1] += c->max;
+    }
+    qsort(census, CENSUS_MAX, sizeof(census[0]), census_cmp);
+    for (i = 0; i < CENSUS_MAX; i++) {
+        const struct census_s *c = &census[i];
+        char view[16], ent[24], model[8], name[160];
+        if (!c->key[0])
+            continue;
+        if (sscanf(c->key, "%15s %23s %7s %159[^\n]", view, ent, model, name) != 4)
+            continue;
+        fprintf(out, "census: %-8s %-8s %-6s %-60s %7d %4d  %.0f %.0f %.0f\n", view, ent, model, name,
+                c->scenes, c->max, c->first_origin[0], c->first_origin[1], c->first_origin[2]);
+    }
+    for (j = 0; j < 7; j++)
+        if (by_type[j][0])
+            fprintf(out, "census: model kind %-6s %4d distinct, sum of their most-at-once %d\n",
+                    model_type_name(j), by_type[j][0], by_type[j][1]);
+}
+
+static void scene_dump(const ete_export_t *ete, const ete_scene_t *s, double t)
+{
+    FILE *o = scene_file;
+    int i, j, write = (scene_count++ % scene_every) == 0;
+
+    census_scenes++;
+    for (i = 0; i < s->num_views; i++) {
+        const ete_view_t *v = &s->views[i];
+        for (j = 0; j < v->num_entities; j++)
+            census_add(view_kind(v), &s->entities[v->first_entity + j], s->serial);
+    }
+    if (!write)
+        return;
+
+    fprintf(o, "scene %d t %.3f world \"%s\" views %d ents %d bones %d polys %d verts %d idx %d lights %d coronas %d fog %d remaps %d dropped %d/%d/%d\n",
+            s->serial, t, s->world, s->num_views, s->num_entities, s->num_bones, s->num_polys, s->num_poly_verts,
+            s->num_poly_indexes, s->num_lights, s->num_coronas, s->num_fog_calls, s->num_remaps,
+            s->dropped_entities, s->dropped_polys, s->dropped_bones);
+    if (s->world_serial != scene_world_serial) {
+        scene_world_serial = s->world_serial;
+        fprintf(o, " sun color %.3f %.3f %.3f dir %.3f %.3f %.3f\n", s->sun_color[0], s->sun_color[1], s->sun_color[2],
+                s->sun_dir[0], s->sun_dir[1], s->sun_dir[2]);
+        fprintf(o, " assets models %d shaders %d skins %d\n", ete->asset_count(ETE_ASSET_MODEL),
+                ete->asset_count(ETE_ASSET_SHADER), ete->asset_count(ETE_ASSET_SKIN));
+    }
+    scene_assets(ete, o);
+    if (s->remap_serial != scene_remap_serial) {
+        scene_remap_serial = s->remap_serial;
+        for (i = 0; i < s->num_remaps; i++)
+            fprintf(o, " remap \"%s\" -> \"%s\" at \"%s\"\n", s->remaps[i].old_name, s->remaps[i].new_name, s->remaps[i].offset_time);
+    }
+    for (i = 0; i < s->num_fog_calls; i++) {
+        const ete_fog_call_t *f = &s->fog_calls[i];
+        fprintf(o, " fogcall %s var %d %d %d color %.2f %.2f %.2f value %g\n", f->kind == ETE_FOG_SET ? "set" : "global",
+                f->var, f->arg1, f->arg2, f->color[0], f->color[1], f->color[2], f->value);
+    }
+    for (i = 0; i < s->num_views; i++) {
+        const ete_view_t *v = &s->views[i];
+        float ang[3];
+        axis_angles(v->axis, ang);
+        fprintf(o, " view %d %s flags 0x%x rect %d %d %d %d fov %.1f %.1f org %.1f %.1f %.1f ang %.1f %.1f %.1f time %d fog %d %.0f..%.0f ents %d polys %d lights %d coronas %d\n",
+                i, view_kind(v), v->rdflags, v->x, v->y, v->width, v->height, v->fov_x, v->fov_y,
+                v->origin[0], v->origin[1], v->origin[2], ang[0], ang[1], ang[2], v->time,
+                v->fog.mode, v->fog.start, v->fog.end, v->num_entities, v->num_polys, v->num_lights, v->num_coronas);
+        for (j = 0; j < v->num_entities; j++) {
+            int n = v->first_entity + j;
+            const ete_entity_t *e = &s->entities[n];
+            float sc = axis_angles(e->axis, ang);
+            fprintf(o, "  ent %d %s %s \"%s\" org %.1f %.1f %.1f ang %.1f %.1f %.1f",
+                    n, ent_type_name(e->type), model_type_name(e->model_type), e->model_name,
+                    e->origin[0], e->origin[1], e->origin[2], ang[0], ang[1], ang[2]);
+            if (e->scaled)
+                fprintf(o, " scale %.3f", sc);
+            if (e->renderfx)
+                fprintf(o, " rf 0x%x", e->renderfx);
+            if (e->type == ETE_ENT_MODEL && e->model_type != ETE_MODEL_MDM && (e->frame || e->old_frame))
+                fprintf(o, " frame %d/%d %.2f", e->frame, e->old_frame, e->backlerp);
+            if (e->skin_num)
+                fprintf(o, " skinnum %d", e->skin_num);
+            if (e->skin_name[0])
+                fprintf(o, " skin \"%s\"", e->skin_name);
+            if (e->shader_name[0])
+                fprintf(o, " shader \"%s\"", e->shader_name);
+            if (e->shader_rgba[0] || e->shader_rgba[1] || e->shader_rgba[2] || e->shader_rgba[3])
+                fprintf(o, " rgba %d,%d,%d,%d", e->shader_rgba[0], e->shader_rgba[1], e->shader_rgba[2], e->shader_rgba[3]);
+            if (e->type == ETE_ENT_SPRITE)
+                fprintf(o, " radius %.1f rot %.0f", e->radius, e->rotation);
+            if (e->tag_name[0])
+                fprintf(o, " tag \"%s\" on %d", e->tag_name, e->tag_parent);
+            if (e->model_type == ETE_MODEL_MDM) {
+                fprintf(o, " legs %d/%d %.2f \"%s\" torso %d/%d %.2f \"%s\" bones %d", e->frame, e->old_frame, e->backlerp,
+                        ete->asset_name(ETE_ASSET_MODEL, e->frame_model), e->torso_frame, e->old_torso_frame,
+                        e->torso_backlerp, ete->asset_name(ETE_ASSET_MODEL, e->torso_frame_model), e->num_bones);
+                if (e->num_bones > 0) {
+                    const ete_bone_t *b0 = &s->bones[e->first_bone];
+                    const ete_bone_t *bl = &s->bones[e->first_bone + e->num_bones - 1];
+                    fprintf(o, " bone0 %.1f %.1f %.1f bone%d %.1f %.1f %.1f", b0->origin[0], b0->origin[1], b0->origin[2],
+                            e->num_bones - 1, bl->origin[0], bl->origin[1], bl->origin[2]);
+                }
+            }
+            fputs("\n", o);
+        }
+        /* polys by shader */
+        for (j = 0; j < v->num_polys; j++) {
+            const ete_poly_t *p = &s->polys[v->first_poly + j];
+            int k, count = 0, verts = 0, seen = 0;
+            for (k = 0; k < j && !seen; k++)
+                seen = s->polys[v->first_poly + k].shader == p->shader;
+            if (seen)
+                continue;
+            for (k = j; k < v->num_polys; k++)
+                if (s->polys[v->first_poly + k].shader == p->shader) {
+                    count++;
+                    verts += s->polys[v->first_poly + k].num_verts;
+                }
+            fprintf(o, "  polys \"%s\" %d (%d verts)%s at %.1f %.1f %.1f\n", p->shader_name, count, verts,
+                    p->num_indexes ? " buffer" : "", s->poly_verts[p->first_vert].xyz[0],
+                    s->poly_verts[p->first_vert].xyz[1], s->poly_verts[p->first_vert].xyz[2]);
+        }
+        for (j = 0; j < v->num_lights; j++) {
+            const ete_light_t *l = &s->lights[v->first_light + j];
+            fprintf(o, "  light org %.1f %.1f %.1f radius %.0f intensity %.2f color %.2f %.2f %.2f flags 0x%x\n",
+                    l->origin[0], l->origin[1], l->origin[2], l->radius, l->intensity, l->color[0], l->color[1], l->color[2], l->flags);
+        }
+        for (j = 0; j < v->num_coronas; j++) {
+            const ete_corona_t *c = &s->coronas[v->first_corona + j];
+            fprintf(o, "  corona org %.1f %.1f %.1f color %.2f %.2f %.2f scale %.2f id %d %s\n", c->origin[0], c->origin[1],
+                    c->origin[2], c->color[0], c->color[1], c->color[2], c->scale, c->id, c->visible ? "visible" : "hidden");
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     char here[MAX_PATH], dll_path[MAX_PATH], base_default[MAX_PATH], home_default[MAX_PATH];
@@ -269,6 +538,7 @@ int main(int argc, char **argv)
     ete_get_api_t get_api;
     static ete_import_t import;
     const ete_export_t *ete;
+    const char *scene_path = NULL;
 
     no_dialogs();
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -296,6 +566,13 @@ int main(int argc, char **argv)
             sound = 1;
         else if (!strcmp(argv[i], "-net"))
             net = 1;
+        else if (!strcmp(argv[i], "-scene") && i + 1 < argc)
+            scene_path = argv[++i];
+        else if (!strcmp(argv[i], "-scene-every") && i + 1 < argc) {
+            scene_every = atoi(argv[++i]);
+            if (scene_every < 1)
+                scene_every = 1;
+        }
         else if (!strcmp(argv[i], "-cmd") && i + 2 < argc) {
             if (num_cmds < MAX_CMDS) {
                 cmds[num_cmds].at = atof(argv[i + 1]);
@@ -353,6 +630,15 @@ int main(int argc, char **argv)
     fputs("\n", stdout);
     fflush(stdout);
 
+    if (scene_path) {
+        scene_file = fopen(scene_path, "w");
+        if (!scene_file) {
+            fprintf(stdout, "etlhost: cannot write %s\n", scene_path);
+            return 2;
+        }
+        setvbuf(scene_file, NULL, _IOFBF, 1 << 20);
+    }
+
     state = ete->init(engine_argc, engine_argv);
     init_s = now_seconds();
     fprintf(stdout, "etlhost: init done in %.1f s, state %d\n", init_s, state);
@@ -364,6 +650,13 @@ int main(int argc, char **argv)
             break;
         run_cmds(ete, t);
         state = ete->frame();
+        if (scene_file && state == ETE_RUNNING) {
+            const ete_scene_t *sc = ete->scene();
+            if (sc && sc->serial != scene_last_serial) {
+                scene_last_serial = sc->serial;
+                scene_dump(ete, sc, t);
+            }
+        }
         took = now_seconds() - before;
         if (took > slowest)
             slowest = took;
@@ -374,6 +667,13 @@ int main(int argc, char **argv)
         /* what the server ran, for the log */
         ete->command("serverinfo");
         state = ete->frame();
+    }
+
+    if (scene_file) {
+        census_print(scene_file);
+        census_print(stdout);
+        fclose(scene_file);
+        scene_file = NULL;
     }
 
     if (state == ETE_FATAL) {
