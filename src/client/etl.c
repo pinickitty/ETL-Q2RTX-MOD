@@ -129,6 +129,7 @@ static struct {
         float       alpha_const;
         bool        rain;       // gfx/misc/raindrop: a drop's triangle kept a pixel wide (etl_add_poly)
         bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
+        bool        filter;     // with DECAL_DARKEN: blendfunc filter, a multiply (R_QUAD_FILTER)
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -885,24 +886,30 @@ stage is. Animated stages, tcMods and multi-stage looks are not followed.
 */
 
 /* A stage's blend as an effect is drawn (DECAL_*). q3shader's classes, and
-   two of ET's that it leaves as "other": GL_ONE GL_ONE_MINUS_SRC_COLOR (a
-   soft add: the flamethrower's fire, 336 stages in ET's scripts) adds, and
-   GL_ZERO GL_ONE_MINUS_SRC_ALPHA / _SRC_COLOR (what is behind darkened: black
-   smoke) is a black blend - *black set. */
-static int etl_stage_blend(const q3stage_t *stage, bool *black)
+   three of ET's that it leaves as "other":
+   - GL_ONE GL_ONE_MINUS_SRC_COLOR, a soft add (the flamethrower's fire, 336
+     stages in ET's scripts): added;
+   - GL_ZERO GL_ONE_MINUS_SRC_COLOR, what is behind darkened by the picture's
+     brightness (burn and bullet marks): DECAL_DARKEN, which is exactly that;
+   - GL_ZERO GL_ONE_MINUS_SRC_ALPHA, darkened by its alpha (black smoke): a
+     black blend, *black set.
+   blendfunc filter (GL_DST_COLOR GL_ZERO) multiplies: DECAL_DARKEN with
+   *filter set (R_QUAD_FILTER; R_2D_MULTIPLY in 2D). */
+static int etl_stage_blend(const q3stage_t *stage, bool *black, bool *filter)
 {
-    *black = false;
+    *black = *filter = false;
     switch (stage->blend) {
     case Q3BLEND_ADD:       return DECAL_ADD;
-    case Q3BLEND_FILTER:    return DECAL_DARKEN;
+    case Q3BLEND_FILTER:    *filter = true; return DECAL_DARKEN;
     case Q3BLEND_BLEND:     return DECAL_BLEND;
     default:                break;
     }
     if ((stage->src_blend == Q3BF_ONE || stage->src_blend == Q3BF_SRC_ALPHA) &&
         stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
         return DECAL_ADD;
-    if (stage->src_blend == Q3BF_ZERO &&
-        (stage->dst_blend == Q3BF_ONE_MINUS_SRC_ALPHA || stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR))
+    if (stage->src_blend == Q3BF_ZERO && stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
+        return DECAL_DARKEN;
+    if (stage->src_blend == Q3BF_ZERO && stage->dst_blend == Q3BF_ONE_MINUS_SRC_ALPHA)
         *black = true;
     return DECAL_BLEND;
 }
@@ -924,7 +931,7 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].blend = DECAL_BLEND;
     etl.fx[index].rgbgen = Q3RGB_DEFAULT;
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
-    etl.fx[index].rain = false;
+    etl.fx[index].rain = etl.fx[index].filter = false;
     etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
@@ -947,8 +954,9 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].rain = !Q_stricmp(name, "gfx/misc/raindrop");
         etl.fx[index].rgb_entity = stage->rgbgen_entity;
         etl.fx[index].alpha_entity = stage->alphagen_entity;
-        bool black;
-        etl.fx[index].blend = etl_stage_blend(stage, &black);
+        bool black, filter;
+        etl.fx[index].blend = etl_stage_blend(stage, &black, &filter);
+        etl.fx[index].filter = filter;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
             VectorClear(etl.fx[index].rgb_const);
@@ -1016,6 +1024,8 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
     // alpha, not a light - an added one (fire, a tracer) is
     if (q->blend == DECAL_BLEND)
         q->flags = R_QUAD_COLOR;
+    else if (q->blend == DECAL_DARKEN && etl.fx[fx].filter)
+        q->flags = R_QUAD_FILTER;
     return q;
 }
 
@@ -1156,10 +1166,13 @@ static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
     trace_t best;
     best.fraction = 2;
     for (int i = 0; i < 6; i++) {
-        vec3_t end;
+        // from a little behind the point: an explosion's lies on the floor
+        // it hit, and a trace from there starts in it
+        vec3_t start, end;
         trace_t tr;
+        VectorMA(d->points[0], -4, dirs[i], start);
         VectorMA(d->points[0], radius, dirs[i], end);
-        CM_BoxTrace(&tr, d->points[0], end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+        CM_BoxTrace(&tr, start, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
         if (!tr.startsolid && tr.fraction < 1 && tr.fraction < best.fraction)
             best = tr;
     }
@@ -1195,8 +1208,11 @@ static void etl_take_decals(const ete_scene_t *scene)
         }
         dec.fx = fx;
         if (etl_show->integer > 2)
-            Com_Printf("ET: decal %s, %d points, fx %d image %d, life %d fade %d\n", d->shader_name, d->num_points,
-                       fx, etl.fx[fx].image, d->life_time, d->fade_time);
+            Com_Printf("ET: decal %s, %d points, fx %d image %d, life %d fade %d, at %.0f %.0f %.0f r %.0f -> %.0f %.0f %.0f / %.0f %.0f %.0f, rgba %.2f %.2f %.2f %.2f\n",
+                       d->shader_name, d->num_points, fx, etl.fx[fx].image, d->life_time, d->fade_time,
+                       d->points[0][0], d->points[0][1], d->points[0][2], d->projection[3],
+                       dec.corner[0][0], dec.corner[0][1], dec.corner[0][2], dec.corner[2][0], dec.corner[2][1], dec.corner[2][2],
+                       d->color[0], d->color[1], d->color[2], d->color[3]);
         for (int k = 0; k < 4; k++)
             dec.rgba[k] = (byte)min(max((int)(d->color[k] * 255), 0), 255);
         if (d->life_time > 0) {
@@ -1429,12 +1445,14 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
         if (st < 0)
             return 0;
         const q3stage_t *stage = &sh->stages[st];
-        bool black;
-        const int blend = etl_stage_blend(stage, &black);
+        bool black, filter;
+        const int blend = etl_stage_blend(stage, &black, &filter);
         if (blend == DECAL_ADD)
             *flags = etl.pics[index].flags = R_2D_ADDITIVE;
-        else if (blend == DECAL_DARKEN)     // blendfunc filter: the binoculars' and scopes' masks
+        else if (blend == DECAL_DARKEN && filter)   // blendfunc filter: the binoculars' and scopes' masks
             *flags = etl.pics[index].flags = R_2D_MULTIPLY;
+        else if (blend == DECAL_DARKEN)             // darkened by its brightness: 2D has no such blend,
+            black = true;                           // black over by its alpha as before
         const bool rgb_vertex = stage->rgbgen == Q3RGB_LIGHTING;
         etl.pics[index].vertex = (rgb_vertex ? 1 : 0) |
             ((stage->alphagen == Q3ALPHAGEN_VERTEX || (stage->alphagen == Q3ALPHAGEN_DEFAULT && rgb_vertex)) ? 2 : 0);
