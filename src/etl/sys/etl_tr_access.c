@@ -147,3 +147,17 @@ int ETE_R_MDMBones(const refEntity_t *refent, float (*out)[12], int max)
 	}
 	return n;
 }
+
+/* version 5: the frame's counts as GL1 itself kept them (tr_scene.c), read
+   before its EndFrame starts the next frame */
+extern int r_numentities, r_numpolys, r_numpolybuffers, r_numdlights, r_numcoronas, r_numDecalProjectors;
+
+void ETE_R_SceneCounts(int out[6])
+{
+	out[0] = r_numentities;
+	out[1] = r_numpolys;
+	out[2] = r_numpolybuffers;
+	out[3] = r_numdlights;
+	out[4] = r_numcoronas;
+	out[5] = r_numDecalProjectors;
+}

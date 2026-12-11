@@ -413,12 +413,63 @@ static void census_print(FILE *out)
                     model_type_name(j), by_type[j][0], by_type[j][1]);
 }
 
+/* the export against the stock renderer's own counts (version 5), every scene */
+static struct {
+    int     scenes, mismatched;
+    long    ents, ref_ents, polys, ref_polys, lights, ref_lights, coronas, ref_coronas, decals, ref_decals;
+    long    dropped;
+    int     first_bad_serial;
+} check;
+
+static void check_add(const ete_scene_t *s)
+{
+    /* every poly buffer becomes polys of the export: compare calls with calls */
+    int polys_calls = 0, lights = 0, coronas = 0, i, bad;
+
+    for (i = 0; i < s->num_polys; i++)
+        if (!s->polys[i].num_indexes)
+            polys_calls++;
+    /* as GL1 takes them: a light with a radius and an intensity, a corona
+       that is visible (the export keeps every call, with its flag) */
+    for (i = 0; i < s->num_lights; i++)
+        if (s->lights[i].radius > 0 && s->lights[i].intensity > 0)
+            lights++;
+    for (i = 0; i < s->num_coronas; i++)
+        if (s->coronas[i].visible)
+            coronas++;
+    check.scenes++;
+    check.ents += s->num_entities;          check.ref_ents += s->ref.entities;
+    check.polys += polys_calls;             check.ref_polys += s->ref.polys;
+    check.lights += lights;                 check.ref_lights += s->ref.lights;
+    check.coronas += coronas;               check.ref_coronas += s->ref.coronas;
+    check.decals += s->num_decals;          check.ref_decals += s->ref.decals;
+    check.dropped += s->dropped_entities + s->dropped_polys + s->dropped_bones;
+    /* GL1 adds decals of its own (blob shadows under some models,
+       tr_decals.c), so it may have more, never fewer */
+    bad = s->num_entities != s->ref.entities || polys_calls != s->ref.polys || lights != s->ref.lights ||
+          coronas != s->ref.coronas || s->num_decals > s->ref.decals;
+    if (bad && !check.mismatched++)
+        check.first_bad_serial = s->serial;
+}
+
+static void check_print(FILE *out)
+{
+    fprintf(out, "check: %d scenes against the stock renderer's counts: %d differ%s\n", check.scenes, check.mismatched,
+            check.mismatched ? "" : " (all match)");
+    if (check.mismatched)
+        fprintf(out, "check: first different scene %d\n", check.first_bad_serial);
+    fprintf(out, "check: entities %ld / stock %ld, polys %ld / %ld, lights %ld / %ld, visible coronas %ld / %ld, decals %ld / %ld (stock adds its blob shadows), dropped %ld\n",
+            check.ents, check.ref_ents, check.polys, check.ref_polys, check.lights, check.ref_lights, check.coronas,
+            check.ref_coronas, check.decals, check.ref_decals, check.dropped);
+}
+
 static void scene_dump(const ete_export_t *ete, const ete_scene_t *s, double t)
 {
     FILE *o = scene_file;
     int i, j, write = (scene_count++ % scene_every) == 0;
 
     census_scenes++;
+    check_add(s);
     for (i = 0; i < s->num_views; i++) {
         const ete_view_t *v = &s->views[i];
         for (j = 0; j < v->num_entities; j++)
@@ -672,6 +723,8 @@ int main(int argc, char **argv)
     if (scene_file) {
         census_print(scene_file);
         census_print(stdout);
+        check_print(scene_file);
+        check_print(stdout);
         fclose(scene_file);
         scene_file = NULL;
     }

@@ -45,6 +45,7 @@ int ETE_R_AssetCount(int kind);
 const char *ETE_R_AssetName(int kind, int handle);
 void ETE_R_Sun(float color[3], float dir[3]);
 int ETE_R_MDMBones(const refEntity_t *refent, float (*out)[12], int max);
+void ETE_R_SceneCounts(int out[6]);
 
 static refexport_t ete_gl1;     /* GL1's table, as it gave it */
 static refexport_t ete_re;      /* what the client calls */
@@ -195,6 +196,17 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->dropped_bones    = f->dropped_bones;
 	s->num_decals       = f->num_decals;
 	s->decals           = f->decals;
+	{
+		int ref[6];
+
+		ETE_R_SceneCounts(ref);
+		s->ref.entities     = ref[0];
+		s->ref.polys        = ref[1];
+		s->ref.poly_buffers = ref[2];
+		s->ref.lights       = ref[3];
+		s->ref.coronas      = ref[4];
+		s->ref.decals       = ref[5];
+	}
 
 	ete_published = ete_building;
 	ete_building ^= 1;

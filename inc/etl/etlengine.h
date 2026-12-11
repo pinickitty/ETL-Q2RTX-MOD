@@ -28,8 +28,9 @@ extern "C" {
 
 // version 1 (3a): start, run, stop. version 2 (4a, 2026-12-11): the scene.
 // version 3 (4b, 2026-12-11): keys and the mouse.
-// version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals)
-#define ETE_API_VERSION     4
+// version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals).
+// version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
+#define ETE_API_VERSION     5
 
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
@@ -353,6 +354,14 @@ typedef struct ete_scene_s {
     // version 4
     int         num_decals;
     const ete_decal_t *decals;
+
+    // version 5: what ET: Legacy's own GL1 renderer, which still gets every
+    // call, counted in this frame - the stock client's figures, to check the
+    // export against (a frame's entities over all views, polys from poly
+    // calls and from poly buffers, dynamic lights, coronas, decal projectors)
+    struct {
+        int     entities, polys, poly_buffers, lights, coronas, decals;
+    } ref;
 } ete_scene_t;
 
 // etlengine.dll's one export; NULL if the api_version is not this one. The
