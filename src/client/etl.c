@@ -219,7 +219,7 @@ static void etl_take_remaps(const ete_scene_t *scene)
     const char *from[256], *to[256];
     int n = 0;
 
-    if (scene->remap_serial == etl.remap_serial)
+    if (!scene || scene->remap_serial == etl.remap_serial)
         return;
     etl.remap_serial = scene->remap_serial;
     for (int i = 0; i < scene->num_remaps && n < (int)q_countof(from); i++, n++) {

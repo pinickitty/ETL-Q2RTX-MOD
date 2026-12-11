@@ -28,6 +28,7 @@
  *   RemapShader           the level's shader remaps
  *   LerpTag               a query; remembered, so an entity put where a tag
  *                         query put it is known to hang on that tag
+ *   Shutdown              the published scene is withdrawn (the hunk goes)
  * Two scenes: the one being built and the one published, swapped at EndFrame.
  *   SetColor, DrawStretchPic, DrawRotatedPic, DrawStretchPicGradient,
  *   Add2dPolys            the 2D calls (version 6), in order
@@ -792,6 +793,18 @@ static int ETE_LerpTag(orientation_t *tag, const refEntity_t *refent, const char
 	return ret;
 }
 
+/* The renderer shuts down (CL_ShutdownAll: a disconnect, a map change, a
+ * vid_restart) and the hunk is cleared after it: the names and models the
+ * published scene points at go with it. No scene is published until the next
+ * EndFrame, so the host never reads one that points at freed memory. */
+static void ETE_Shutdown(qboolean destroyWindow)
+{
+	ete_published = -1;
+	ETE_ResetFrame(&ete_frames[0]);
+	ETE_ResetFrame(&ete_frames[1]);
+	ete_gl1.Shutdown(destroyWindow);
+}
+
 /* ---- the export (etl_sys.c's table) ---- */
 
 const ete_scene_t *ETE_Scene(void)
@@ -825,6 +838,7 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	ete_gl1 = *gl1;
 	ete_re  = ete_gl1;
 
+	ete_re.Shutdown             = ETE_Shutdown;
 	ete_re.BeginFrame           = ETE_BeginFrame;
 	ete_re.EndFrame             = ETE_EndFrame;
 	ete_re.ClearScene           = ETE_ClearScene;
