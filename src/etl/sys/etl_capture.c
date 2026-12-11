@@ -62,6 +62,7 @@ static refexport_t ete_re;      /* what the client calls */
 #define ETE_MAX_FOG_CALLS   64
 #define ETE_MAX_TAGS        2048
 #define ETE_MAX_REMAPS      256
+#define ETE_MAX_DECALS      256
 
 typedef struct
 {
@@ -84,6 +85,8 @@ typedef struct
 	ete_fog_call_t  fog_calls[ETE_MAX_FOG_CALLS];
 	ete_tag_query_t tags[ETE_MAX_TAGS];
 	short           entity_tag[ETE_MAX_ENTITIES];   /* the tag query an entity matched, -1 none */
+	ete_decal_t     decals[ETE_MAX_DECALS];
+	int             num_decals;
 	int             num_views, num_entities, num_bones, num_polys, num_verts, num_indexes;
 	int             num_lights, num_coronas, num_fog_calls, num_tags;
 	/* what the next view starts at (GL1's r_firstScene*) */
@@ -121,6 +124,7 @@ static void ETE_ResetFrame(ete_frame_t *f)
 {
 	f->num_views        = f->num_entities = f->num_bones = f->num_polys = f->num_verts = f->num_indexes = 0;
 	f->num_lights       = f->num_coronas = f->num_fog_calls = f->num_tags = 0;
+	f->num_decals       = 0;
 	f->first_entity     = f->first_poly = f->first_light = f->first_corona = 0;
 	f->dropped_entities = f->dropped_polys = f->dropped_bones = 0;
 }
@@ -189,6 +193,8 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->dropped_entities = f->dropped_entities;
 	s->dropped_polys    = f->dropped_polys;
 	s->dropped_bones    = f->dropped_bones;
+	s->num_decals       = f->num_decals;
+	s->decals           = f->decals;
 
 	ete_published = ete_building;
 	ete_building ^= 1;
@@ -471,6 +477,40 @@ static void ETE_AddCoronaToScene(const vec3_t org, float r, float g, float b, fl
 	ete_gl1.AddCoronaToScene(org, r, g, b, scale, id, visible);
 }
 
+/* a projected decal (version 4): kept as asked, GL1 projects it too */
+static void ETE_ProjectDecal(qhandle_t hShader, int numPoints, vec3_t *points, vec4_t projection, vec4_t color,
+                             int lifeTime, int fadeTime)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if ((numPoints == 1 || numPoints == 4) && points && projection && f->num_decals < ETE_MAX_DECALS)
+	{
+		ete_decal_t *d = &f->decals[f->num_decals++];
+		int         i;
+
+		d->shader      = hShader;
+		d->shader_name = ETE_Name(ETE_ASSET_SHADER, hShader);
+		d->num_points  = numPoints;
+		Com_Memset(d->points, 0, sizeof(d->points));
+		for (i = 0; i < numPoints; i++)
+		{
+			VectorCopy(points[i], d->points[i]);
+		}
+		Vector4Copy(projection, d->projection);
+		if (color)
+		{
+			Vector4Copy(color, d->color);
+		}
+		else
+		{
+			Vector4Set(d->color, 1.0f, 1.0f, 1.0f, 1.0f);
+		}
+		d->life_time = lifeTime;
+		d->fade_time = fadeTime;
+	}
+	ete_gl1.ProjectDecal(hShader, numPoints, points, projection, color, lifeTime, fadeTime);
+}
+
 static void ETE_FogCall(int kind, int var, int arg1, int arg2, float r, float g, float b, float value)
 {
 	ete_frame_t *f = &ete_frames[ete_building];
@@ -660,5 +700,6 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	ete_re.LoadWorld            = ETE_LoadWorld;
 	ete_re.RemapShader          = ETE_RemapShader;
 	ete_re.LerpTag              = ETE_LerpTag;
+	ete_re.ProjectDecal         = ETE_ProjectDecal;
 	return &ete_re;
 }

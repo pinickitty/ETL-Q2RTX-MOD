@@ -27,8 +27,9 @@ extern "C" {
 #endif
 
 // version 1 (3a): start, run, stop. version 2 (4a, 2026-12-11): the scene.
-// version 3 (4b, 2026-12-11): keys and the mouse
-#define ETE_API_VERSION     3
+// version 3 (4b, 2026-12-11): keys and the mouse.
+// version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals)
+#define ETE_API_VERSION     4
 
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
@@ -301,6 +302,22 @@ typedef struct ete_remap_s {
     char        offset_time[16];
 } ete_remap_t;
 
+// version 4: a decal the client game projected this frame (its
+// trap_R_ProjectDecal): bullet holes (4 points, a square on the surface hit:
+// texture (0,0), (0,1), (1,1), (1,0) at points 0..3), scorches and blood (1
+// point: a box of radius projection[3] round it, on every surface inside).
+// projection[0..2] is the way it is cast, [3] how deep. ET keeps it for
+// life_time ms, the last fade_time of them fading; 0: this frame only.
+typedef struct ete_decal_s {
+    int         shader;
+    const char  *shader_name;
+    int         num_points;             // 1 or 4 (others are not kept)
+    float       points[4][3];
+    float       projection[4];
+    float       color[4];
+    int         life_time, fade_time;
+} ete_decal_t;
+
 typedef struct ete_scene_s {
     int         serial;                 // +1 for every new scene
     int         world_serial;           // +1 when a world is loaded
@@ -332,6 +349,10 @@ typedef struct ete_scene_s {
 
     // what did not fit this frame
     int         dropped_entities, dropped_polys, dropped_bones;
+
+    // version 4
+    int         num_decals;
+    const ete_decal_t *decals;
 } ete_scene_t;
 
 // etlengine.dll's one export; NULL if the api_version is not this one. The

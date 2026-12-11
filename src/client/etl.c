@@ -83,6 +83,7 @@ typedef enum {
 #define ETL_SKINNED_CACHE   1024
 #define ETL_FX_SHADERS      1024    // shaders its effects drew with
 #define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
+#define ETL_MAX_DECALS      1024    // marks kept (the oldest go first)
 
 static struct {
     etl_state_t         state;
@@ -123,6 +124,8 @@ static struct {
     int                 num_quads;
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
+    int                 decal_serial;   // the scene whose decals were taken
+    int                 decal_next, num_decals_kept;
 
     // keys passed down and not yet let go (released when input goes elsewhere)
     byte                held[256];
@@ -138,6 +141,15 @@ static struct {
 static float etl_joints[ETL_MAX_JOINTS][12];
 // this frame's sprites and polys (refdef_t quads)
 static r_quad_t etl_quads[ETL_MAX_QUADS];
+
+// its marks (projected decals), kept as long as ET keeps them
+typedef struct {
+    int         fx;             // etl.fx
+    float       corner[4][3];   // r_quad_t's order
+    byte        rgba[4];
+    unsigned    fade_start, end;    // cls.realtime; end 0: this frame only
+} etl_decal_t;
+static etl_decal_t etl_decals[ETL_MAX_DECALS];
 static int etl_num_joints;
 
 static ete_import_t etl_import;
@@ -170,6 +182,7 @@ static void etl_clear_models(void)
     memset(etl.models, 0, sizeof(etl.models));
     etl.numskinned = 0;
     etl.numfx = 0;
+    etl.num_decals_kept = etl.decal_next = 0;
 }
 
 static void etl_stop(const char *why)
@@ -811,8 +824,8 @@ static int etl_fx_shader(const char *name)
     Q_concat(path, sizeof(path), "/", found);
     etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
     if (etl_show->integer > 1)
-        Com_Printf("ET: effect shader %s -> %s, blend %d%s\n", name, found, etl.fx[index].blend,
-                   etl.fx[index].image ? "" : " (not loaded)");
+        Com_Printf("ET: effect shader %s -> %s, blend %d, image %d (fx %d)\n", name, found, etl.fx[index].blend,
+                   etl.fx[index].image, index);
     return etl.fx[index].image ? index : -1;
 }
 
@@ -937,6 +950,110 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
     }
 }
 
+/* ET's decals. A bullet hole is a square on the surface it hit: drawn as it
+   is. A scorch or blood (one point) is ET's box round the point, projected on
+   every surface inside: here a square of its size on the nearest surface
+   the box reaches (straight down first, as ET casts them). Raised a little off
+   the surface. */
+static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
+{
+    if (d->num_points == 4) {
+        static const int order[4] = { 1, 0, 3, 2 };     // ET's st (0,0) (0,1) (1,1) (1,0) at 0..3
+        vec3_t back;
+        VectorScale(d->projection, -0.25f, back);
+        for (int k = 0; k < 4; k++)
+            VectorAdd(d->points[order[k]], back, out->corner[k]);
+        return true;
+    }
+    if (!cl.bsp)
+        return false;
+
+    const float radius = d->projection[3];
+    if (radius <= 0)
+        return false;
+    static const vec3_t dirs[6] = { { 0, 0, -1 }, { 0, 0, 1 }, { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 } };
+    trace_t best;
+    best.fraction = 2;
+    for (int i = 0; i < 6; i++) {
+        vec3_t end;
+        trace_t tr;
+        VectorMA(d->points[0], radius, dirs[i], end);
+        CM_BoxTrace(&tr, d->points[0], end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+        if (!tr.startsolid && tr.fraction < 1 && tr.fraction < best.fraction)
+            best = tr;
+    }
+    if (best.fraction > 1)
+        return false;
+
+    vec3_t normal, right, up, at;
+    VectorCopy(best.plane.normal, normal);
+    MakeNormalVectors(normal, right, up);
+    VectorMA(best.endpos, 0.25f, normal, at);
+    for (int i = 0; i < 3; i++) {
+        out->corner[0][i] = at[i] - right[i] * radius - up[i] * radius;
+        out->corner[1][i] = at[i] - right[i] * radius + up[i] * radius;
+        out->corner[2][i] = at[i] + right[i] * radius + up[i] * radius;
+        out->corner[3][i] = at[i] + right[i] * radius - up[i] * radius;
+    }
+    return true;
+}
+
+static void etl_take_decals(const ete_scene_t *scene)
+{
+    if (scene->serial == etl.decal_serial)
+        return;
+    etl.decal_serial = scene->serial;
+
+    for (int i = 0; i < scene->num_decals; i++) {
+        const ete_decal_t *d = &scene->decals[i];
+        const int fx = etl_fx_shader(d->shader_name);
+        etl_decal_t dec;
+        if (fx < 0 || !etl_decal_place(d, &dec)) {
+            etl.fx_dropped++;
+            continue;
+        }
+        dec.fx = fx;
+        if (etl_show->integer > 2)
+            Com_Printf("ET: decal %s, %d points, fx %d image %d, life %d fade %d\n", d->shader_name, d->num_points,
+                       fx, etl.fx[fx].image, d->life_time, d->fade_time);
+        for (int k = 0; k < 4; k++)
+            dec.rgba[k] = (byte)min(max((int)(d->color[k] * 255), 0), 255);
+        if (d->life_time > 0) {
+            dec.end = cls.realtime + d->life_time;
+            dec.fade_start = dec.end - min(max(d->fade_time, 0), d->life_time);
+        } else {
+            dec.end = dec.fade_start = 0;     // this scene only
+        }
+        etl_decals[etl.decal_next] = dec;
+        etl.decal_next = (etl.decal_next + 1) % ETL_MAX_DECALS;
+        etl.num_decals_kept = min(etl.num_decals_kept + 1, ETL_MAX_DECALS);
+    }
+}
+
+static void etl_add_decals(void)
+{
+    for (int i = 0; i < etl.num_decals_kept; i++) {
+        etl_decal_t *d = &etl_decals[(etl.decal_next - 1 - i + ETL_MAX_DECALS) % ETL_MAX_DECALS];
+        if (d->fx < 0)
+            continue;
+        const int fx = d->fx;
+        float fade = 1;
+        if (!d->end) {
+            d->fx = -1;         // drawn once
+        } else if (cls.realtime >= d->end) {
+            d->fx = -1;
+            continue;
+        } else if (cls.realtime > d->fade_start) {
+            fade = (float)(d->end - cls.realtime) / (float)max(d->end - d->fade_start, 1u);
+        }
+        r_quad_t *q = etl_new_quad(fx, d->rgba);
+        if (!q)
+            return;
+        memcpy(q->corner, d->corner, sizeof(q->corner));
+        q->alpha *= fade;
+    }
+}
+
 void CL_ETL_RenderView(void)
 {
     if (!CL_ETL_Active())
@@ -998,10 +1115,13 @@ void CL_ETL_RenderView(void)
             else
                 etl_add_entity(scene, e, view->first_entity + i);
         }
-        if (etl_effects->integer)
+        if (etl_effects->integer) {
             for (int i = 0; i < view->num_polys; i++)
                 if (view->first_poly + i < scene->num_polys)
                     etl_add_poly(scene, &scene->polys[view->first_poly + i]);
+            etl_take_decals(scene);
+            etl_add_decals();
+        }
         etl.quads_total += etl.num_quads;
         etl.frames++;
     }
