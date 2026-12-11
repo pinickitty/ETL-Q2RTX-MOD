@@ -808,6 +808,8 @@ void V_RenderView(void)
         cl.refdef.d3_lights = NULL;
         VectorClear(cl.refdef.d3_lens_glow);    // and its flashlight's lens (d3_flashlight_emissive)
         CL_D3_RenderView();
+        // ET's game (etl.c): the same, for an ET map
+        CL_ETL_RenderView();
 
         // a levelshot (levelshot.c): the map's intermission camera, Quake III's fov
         CL_LevelshotView(cl.refdef.vieworg, cl.refdef.viewangles, cl.refdef.width,
@@ -848,6 +850,7 @@ void V_RenderView(void)
         cl.refdef.lightstyles = r_lightstyles;
 
         cl.refdef.rdflags = cl.frame.ps.rdflags;
+        CL_ETL_FixRefdef();
 
         // sort entities for better cache locality
         qsort(cl.refdef.entities, cl.refdef.num_entities, sizeof(cl.refdef.entities[0]), entitycmpfnc);

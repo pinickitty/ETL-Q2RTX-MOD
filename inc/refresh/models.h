@@ -435,6 +435,17 @@ byte *MOD_Q1ModelSkin(const char *path, int skin, int frame, int *width, int *he
 byte *MOD_Q1SpriteFrame(const char *path, int frame, int *width, int *height);
 const byte *MOD_Q1ItemMiptex(const char *name, int *width, int *height);
 
+// Enemy Territory's .mdc (model_mdc.c): rewritten in memory as an MD3, (*data)
+// replaced by a Z_Malloc'd buffer and the file freed. False: not one it reads
+bool MOD_IsMDC(const byte *data, size_t len);
+bool MOD_ConvertMDC(byte **data, int *len);
+// Enemy Territory's .mdm (model_mdm.c): rewritten as a .md5mesh's text, its
+// bind pose fitted; (source) the file, (name) the name it is registered as
+bool MOD_IsMDM(const byte *data, size_t len);
+bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name);
+// the .skin a model registered through R_ETSkinnedModel draws with, or NULL
+const char *MOD_ETSkinFile(const char *model_name);
+
 // GL and software: skin a skeletal model (model->iqmData) on the CPU for one
 // entity. Writes num_vertexes positions and normals, model space, from
 // (pose_matrices) as R_ComputeIQMTransforms fills them. (normals) may be NULL.

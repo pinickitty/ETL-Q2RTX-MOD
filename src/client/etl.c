@@ -1,0 +1,646 @@
+/*
+Copyright (C) 2026
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+*/
+
+/*
+===============================================================================
+
+ENEMY TERRITORY'S OWN GAME ON ITS MAPS (ET Step 4b, 2026-12-11)
+
+An Enemy Territory map ("map et/oasis") is the world Quake II's renderer
+path traces; with etl_game 1 ET: Legacy's own engine plays it as well, in
+etlengine.dll (inc/etl/etlengine.h: ET: Legacy 2.86.2's engine, headless,
+behind a plain-C API), with ET's game - eG (legacy_eg) and its bots by
+default. Each frame:
+
+- CL_ETL_Frame runs one engine frame (its server, its client game);
+- CL_ETL_RenderView draws ET's view in place of ours: its camera, and every
+  model its client game handed its renderer - movers and doors (the world's
+  "*n" models where ET has them now), the guns and crates (MD3, and MDC
+  through refresh/model_mdc.c), the players (MDM through
+  refresh/model_mdm.c, posed by the bones ET's renderer built:
+  entity_t.joints), with the .skin ET chose (R_ETSkinnedModel) - instead of
+  the stand-ins our own server puts there (server/init.c
+  et_entity_string).
+
+The engine is loaded from <basedir>/etl_engine_dir/etlengine.dll and reads
+the game from <basedir>/etmain, legacy and legacy_eg - the same folders
+q2rtx reads ET's maps from - with its own config and logs in
+<basedir>/etl_engine_dir/etlhome. Its network is off (net_enabled 0): a
+devmap is a local game. Nothing of the user's own ET: Legacy install is
+read or written.
+
+What is not drawn yet, and counted (etl_show 1): sprites, polys (marks,
+smoke), beams, a model drawn whole with one shader (custom_shader: ET's
+highlight and invisibility passes). Nor is there input yet: ET's camera is
+moved by its own commands (etl, etl_script: setviewpos, follow).
+
+etl_script runs ET console commands at times after its map started, for
+headless checks: "<seconds> <command>|<seconds> <command>..."; a command that
+starts with '!' is ours instead (a screenshot of the frame then).
+
+===============================================================================
+*/
+
+#include "client.h"
+#include "common/bsp.h"
+#include "system/system.h"
+#include "etl/etlengine.h"
+
+extern int      r_numentities;                          // view.c
+
+static cvar_t *etl_game;            // 1: ET's own game plays ET maps
+static cvar_t *etl_engine_dir;      // the DLL's folder under the base dir
+static cvar_t *etl_fs_game;         // ET's mod
+static cvar_t *etl_bots;            // bots to fill the game with (Omni-Bot), 0 none
+static cvar_t *etl_devmap;          // 1: devmap (cheats: setviewpos, noclip), 0: map
+static cvar_t *etl_script;          // timed commands, see above
+static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
+static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
+static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
+
+typedef enum {
+    ETL_OFF,        // never started
+    ETL_RUNNING,
+    ETL_DEAD        // failed or stopped: not started again this run
+} etl_state_t;
+
+#define ETL_MODEL_CACHE     4096    // ET model handles
+#define ETL_MAX_JOINTS      32768   // a frame's bones, all bodies
+#define ETL_SKINNED_CACHE   1024
+
+static struct {
+    etl_state_t         state;
+    bool                active;     // running on the map we have
+    void                *library;
+    const ete_export_t  *api;
+    char                map[MAX_QPATH];
+    unsigned            start_ms;   // cls.realtime at its map's start
+    int                 script_next;    // etl_script items done
+    int                 world_serial;
+
+    // ET model handle -> ours, per world (0 not tried, -1 none)
+    int                 models[ETL_MODEL_CACHE];
+    struct {
+        int model, skin;
+        int handle;
+    }                   skinned[ETL_SKINNED_CACHE];
+    int                 numskinned;
+
+    // the last view of the world it drew: kept for frames that draw none
+    bool                have_view;
+    vec3_t              view_origin, view_angles;
+    float               view_fov_y;
+    int                 view_rdflags;
+    int                 screen_w, screen_h;     // ET's screen: ours, when it started
+    unsigned            limbo_since, limbo_closed;  // cls.realtime: only its limbo camera drawn since; closed at
+
+    // etl_show
+    unsigned            show_time;
+    int                 drawn, skipped_type[ETE_MODEL_MDX + 1], skipped_kind[ETE_ENT_PORTAL + 1];
+    int                 skipped_shader, skipped_load, skipped_other, frames;
+} etl;
+
+// this frame's bodies' bones as entity_t.joints wants them: 3x4 row-major
+static float etl_joints[ETL_MAX_JOINTS][12];
+static int etl_num_joints;
+
+static ete_import_t etl_import;
+static char etl_base_path[MAX_OSPATH], etl_home_path[MAX_OSPATH];
+
+bool CL_ETL_Active(void)
+{
+    return etl.active && etl.state == ETL_RUNNING;
+}
+
+static void etl_print(const char *text)
+{
+    char    buf[MAXPRINTMSG];
+    size_t  o = 0;
+
+    // ET's colour codes: ^ and any one character
+    for (const char *s = text; *s && o < sizeof(buf) - 1; s++) {
+        if (s[0] == '^' && s[1]) {
+            s++;
+            continue;
+        }
+        buf[o++] = *s;
+    }
+    buf[o] = 0;
+    Com_Printf("ET: %s", buf);
+}
+
+static void etl_clear_models(void)
+{
+    memset(etl.models, 0, sizeof(etl.models));
+    etl.numskinned = 0;
+}
+
+static void etl_stop(const char *why)
+{
+    if (etl.state != ETL_RUNNING)
+        return;
+    Com_Printf("ET: stopping the engine (%s)\n", why);
+    etl.api->shutdown();
+    // the DLL stays loaded: an engine that has shut down cannot start again
+    // (etlengine.h), and it is not loaded twice
+    etl.state = ETL_DEAD;
+    etl.active = false;
+}
+
+static bool etl_start(const char *map)
+{
+    char    path[MAX_OSPATH], omni[MAX_OSPATH];
+    void    *entry;
+
+    if (etl.state == ETL_DEAD)
+        return false;
+
+    if (Q_snprintf(path, sizeof(path), "%s/%s/etlengine" LIBSUFFIX, sys_basedir->string,
+                   etl_engine_dir->string) >= sizeof(path))
+        return false;
+    entry = Sys_LoadLibrary(path, ETE_GET_API_NAME, &etl.library);
+    if (!entry) {
+        Com_EPrintf("ET: cannot load %s\n", path);
+        etl.state = ETL_DEAD;
+        return false;
+    }
+
+    Q_strlcpy(etl_base_path, sys_basedir->string, sizeof(etl_base_path));
+    Q_snprintf(etl_home_path, sizeof(etl_home_path), "%s/%s/etlhome", sys_basedir->string, etl_engine_dir->string);
+    Q_snprintf(omni, sizeof(omni), "%s/omni-bot", etl_home_path);
+
+    memset(&etl_import, 0, sizeof(etl_import));
+    etl_import.api_version = ETE_API_VERSION;
+    etl_import.base_path = etl_base_path;
+    etl_import.home_path = etl_home_path;
+    etl_import.print = etl_print;
+
+    etl.api = ((ete_get_api_t)entry)(&etl_import);
+    if (!etl.api) {
+        Com_EPrintf("ET: %s is not API version %d\n", path, ETE_API_VERSION);
+        Sys_FreeLibrary(etl.library);
+        etl.library = NULL;
+        etl.state = ETL_DEAD;
+        return false;
+    }
+
+    // its screen as ours, so its views have our shape
+    char sw[16], sh[16];
+    etl.screen_w = max(r_config.width, 320);
+    etl.screen_h = max(r_config.height, 240);
+    Q_snprintf(sw, sizeof(sw), "%d", etl.screen_w);
+    Q_snprintf(sh, sizeof(sh), "%d", etl.screen_h);
+
+    const bool bots = etl_bots->integer > 0;
+    const char *argv[40];
+    int argc = 0;
+#define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
+    ARG3("+set", "fs_game", etl_fs_game->string);
+    ARG3("+set", "s_initsound", "0");
+    ARG3("+set", "net_enabled", "0");
+    ARG3("+set", "r_customwidth", sw);
+    ARG3("+set", "r_customheight", sh);
+    ARG3("+set", "omnibot_enable", bots ? "1" : "0");
+    if (bots)
+        ARG3("+set", "omnibot_path", omni);
+#undef ARG3
+    argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
+    argv[argc++] = map;
+
+    Com_Printf("ET: starting the engine (%s), map %s\n", etl_fs_game->string, map);
+    int result = etl.api->init(argc, argv);
+    if (result != ETE_RUNNING) {
+        Com_EPrintf("ET: the engine did not start: %s\n", etl.api->error());
+        etl.state = ETL_DEAD;
+        return false;
+    }
+
+    etl.state = ETL_RUNNING;
+    return true;
+}
+
+// its map's first moments: the bots, the limbo menu closed (a local client
+// starts in it, the camera on the limbo panel)
+static void etl_map_started(void)
+{
+    char cmd[64];
+
+    etl.start_ms = cls.realtime;
+    etl.script_next = 0;
+    etl.have_view = false;
+    if (etl_bots->integer > 0) {
+        Q_snprintf(cmd, sizeof(cmd), "bot maxbots %d", etl_bots->integer);
+        etl.api->command(cmd);
+    }
+}
+
+void CL_ETL_MapLoaded(void)
+{
+    const char *name;
+
+    etl_clear_models();
+    etl.active = false;
+
+    if (!cl.bsp || !cl.bsp->et || Q_strncasecmp(cl.mapname, "et/", 3)) {
+        if (etl.state == ETL_RUNNING)
+            etl.api->command("disconnect");
+        return;
+    }
+    if (!etl_game->integer)
+        return;
+
+    name = cl.mapname + 3;
+    if (etl.state == ETL_OFF) {
+        if (!etl_start(name))
+            return;
+    } else if (etl.state == ETL_RUNNING) {
+        if (Q_stricmp(name, etl.map)) {
+            char cmd[MAX_QPATH + 16];
+            Q_snprintf(cmd, sizeof(cmd), "%s %s", etl_devmap->integer ? "devmap" : "map", name);
+            etl.api->command(cmd);
+        }
+    } else {
+        return;
+    }
+
+    Q_strlcpy(etl.map, name, sizeof(etl.map));
+    etl.active = true;
+    etl_map_started();
+}
+
+void CL_ETL_Disconnect(void)
+{
+    if (etl.state == ETL_RUNNING && etl.active)
+        etl.api->command("disconnect");
+    etl.active = false;
+    etl.map[0] = 0;
+    etl_clear_models();
+}
+
+void CL_ETL_Shutdown(void)
+{
+    etl_stop("Quake II is quitting");
+}
+
+// etl_script: the commands now due
+static void etl_run_script(void)
+{
+    const char *s = etl_script->string;
+    const float t = (cls.realtime - etl.start_ms) * 0.001f;
+    int n = 0;
+
+    while (*s) {
+        char item[MAX_STRING_CHARS];
+        const char *bar = strchr(s, '|');
+        size_t len = bar ? (size_t)(bar - s) : strlen(s);
+
+        if (len >= sizeof(item))
+            len = sizeof(item) - 1;
+        memcpy(item, s, len);
+        item[len] = 0;
+        s += bar ? len + 1 : len;
+
+        char *cmd;
+        const float at = strtof(item, &cmd);
+        while (*cmd == ' ')
+            cmd++;
+        if (n++ < etl.script_next)
+            continue;
+        if (t < at)
+            break;
+        etl.script_next = n;
+        if (!*cmd)
+            continue;
+        Com_Printf("ET: at %.1f s: %s\n", t, cmd);
+        if (cmd[0] == '!') {
+            Cbuf_AddText(&cmd_buffer, cmd + 1);
+            Cbuf_AddText(&cmd_buffer, "\n");
+        } else {
+            etl.api->command(cmd);
+        }
+    }
+}
+
+void CL_ETL_Frame(void)
+{
+    if (!CL_ETL_Active())
+        return;
+
+    etl_run_script();
+
+    int result = etl.api->frame();
+    if (result != ETE_RUNNING) {
+        if (result == ETE_FATAL)
+            Com_EPrintf("ET: the engine stopped: %s\n", etl.api->error());
+        else
+            Com_Printf("ET: the engine quit\n");
+        etl.state = ETL_DEAD;
+        etl.active = false;
+    }
+}
+
+// a console command to ET's console: "etl <text>"
+static void CL_ETL_f(void)
+{
+    if (etl.state != ETL_RUNNING) {
+        Com_Printf("ET's engine is not running\n");
+        return;
+    }
+    etl.api->command(Cmd_RawArgs());
+}
+
+/*
+===============================================================================
+
+ITS SCENE AS OURS
+
+===============================================================================
+*/
+
+static void etl_axis_to_angles(const float axis[3][3], vec3_t angles)
+{
+    vec3_t f, l, u;
+
+    VectorNormalize2(axis[0], f);
+    VectorNormalize2(axis[1], l);
+    VectorNormalize2(axis[2], u);
+    angles[YAW] = RAD2DEG(atan2f(f[1], f[0]));
+    float s = -f[2];
+    clamp(s, -1.f, 1.f);
+    angles[PITCH] = RAD2DEG(asinf(s));
+    angles[ROLL] = RAD2DEG(atan2f(l[2], u[2]));
+}
+
+// ET's model (and skin) as one of ours; 0 for none
+static qhandle_t etl_model(const ete_entity_t *e)
+{
+    const char *name = e->model_name ? e->model_name : "";
+    int *slot = NULL;
+
+    if (!name[0] || e->model <= 0)
+        return 0;
+
+    if (e->custom_skin > 0 && e->skin_name && e->skin_name[0] && e->model_type != ETE_MODEL_BRUSH) {
+        for (int i = 0; i < etl.numskinned; i++)
+            if (etl.skinned[i].model == e->model && etl.skinned[i].skin == e->custom_skin)
+                return etl.skinned[i].handle;
+        char alias[MAX_QPATH];
+        qhandle_t h = 0;
+        // a body's bind pose is fitted from this pose of the game's (model_mdm.c)
+        if (e->model_type == ETE_MODEL_MDM && e->num_bones > 0 && etl_num_joints >= e->num_bones)
+            R_ETSetMDMPose(name, (const float (*)[12])etl_joints[etl_num_joints - e->num_bones], e->num_bones);
+        if (R_ETSkinnedModel(name, e->skin_name, alias, sizeof(alias)))
+            h = R_RegisterModel(alias);
+        if (etl.numskinned < ETL_SKINNED_CACHE) {
+            etl.skinned[etl.numskinned].model = e->model;
+            etl.skinned[etl.numskinned].skin = e->custom_skin;
+            etl.skinned[etl.numskinned].handle = h;
+            etl.numskinned++;
+        }
+        if (etl_show->integer > 1)
+            Com_Printf("ET: model %s skin %s -> %s\n", name, e->skin_name, h ? "drawn" : "not drawn");
+        return h;
+    }
+
+    if (e->model < ETL_MODEL_CACHE) {
+        slot = &etl.models[e->model];
+        if (*slot)
+            return *slot > 0 ? *slot : 0;
+    }
+    if (e->model_type == ETE_MODEL_MDM && e->num_bones > 0 && etl_num_joints >= e->num_bones)
+        R_ETSetMDMPose(name, (const float (*)[12])etl_joints[etl_num_joints - e->num_bones], e->num_bones);
+    qhandle_t h = R_RegisterModel(name);
+    if (slot)
+        *slot = h ? h : -1;
+    if (etl_show->integer > 1)
+        Com_Printf("ET: model %s -> %s\n", name, h ? "drawn" : "not drawn");
+    return h;
+}
+
+static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)
+{
+    entity_t ent;
+
+    if (e->type != ETE_ENT_MODEL) {
+        if (e->type >= 0 && e->type <= ETE_ENT_PORTAL)
+            etl.skipped_kind[e->type]++;
+        else
+            etl.skipped_other++;
+        return;
+    }
+    if (e->custom_shader > 0) {
+        etl.skipped_shader++;
+        return;
+    }
+    // a body: its bones as the game posed them, model space
+    const float *joints = NULL;
+    switch (e->model_type) {
+    case ETE_MODEL_BRUSH:
+    case ETE_MODEL_MD3:
+    case ETE_MODEL_MDC:
+        break;
+    case ETE_MODEL_MDM:
+        if (e->num_bones < 1 || e->first_bone < 0 || e->first_bone + e->num_bones > scene->num_bones ||
+            etl_num_joints + e->num_bones > ETL_MAX_JOINTS) {
+            etl.skipped_type[ETE_MODEL_MDM]++;
+            return;
+        }
+        for (int b = 0; b < e->num_bones; b++) {
+            const ete_bone_t *bone = &scene->bones[e->first_bone + b];
+            float *m = etl_joints[etl_num_joints + b];
+            for (int i = 0; i < 3; i++) {
+                m[i * 4 + 0] = bone->axis[i][0];
+                m[i * 4 + 1] = bone->axis[i][1];
+                m[i * 4 + 2] = bone->axis[i][2];
+                m[i * 4 + 3] = bone->origin[i];
+            }
+        }
+        etl_num_joints += e->num_bones;
+        joints = etl_joints[etl_num_joints - e->num_bones];
+        break;
+    default:
+        if (e->model_type >= 0 && e->model_type <= ETE_MODEL_MDX)
+            etl.skipped_type[e->model_type]++;
+        return;
+    }
+
+    memset(&ent, 0, sizeof(ent));
+    ent.model = etl_model(e);
+    if (!ent.model) {
+        etl.skipped_load++;
+        return;
+    }
+
+    VectorCopy(e->origin, ent.origin);
+    VectorCopy(e->origin, ent.oldorigin);
+    etl_axis_to_angles(e->axis, ent.angles);
+    ent.scale = e->scaled ? VectorLength(e->axis[0]) : 1.0f;
+    ent.frame = e->frame;
+    ent.oldframe = e->old_frame;
+    ent.backlerp = e->backlerp;
+    ent.alpha = 1.0f;
+    ent.id = index + 1;
+    if (joints) {
+        ent.joints = joints;
+        ent.num_joints = e->num_bones;
+        ent.frame = ent.oldframe = 0;
+        ent.backlerp = 0;
+    }
+
+    if (e->renderfx & ETE_RF_THIRD_PERSON)
+        ent.flags |= RF_VIEWERMODEL;
+    if (e->renderfx & ETE_RF_FIRST_PERSON)
+        ent.flags |= RF_WEAPONMODEL;
+    if (e->renderfx & ETE_RF_DEPTHHACK)
+        ent.flags |= RF_DEPTHHACK;
+    if (e->renderfx & ETE_RF_MINLIGHT)
+        ent.flags |= RF_MINLIGHT;
+    if (e->renderfx & ETE_RF_NOSHADOW)
+        ent.flags |= RF_NOSHADOW;
+
+    V_AddEntity(&ent);
+    etl.drawn++;
+}
+
+// a view of the whole screen, not the limbo menu's camera on an objective
+static bool etl_full_view(const ete_view_t *v)
+{
+    return v->width * 2 >= etl.screen_w && v->height * 2 >= etl.screen_h;
+}
+
+// the main view: the biggest of the world (the limbo menu's camera on an
+// objective is a small one, drawn after it), not the sky portal's
+static const ete_view_t *etl_main_view(const ete_scene_t *scene)
+{
+    const ete_view_t *best = NULL;
+
+    for (int i = 0; i < scene->num_views; i++) {
+        const ete_view_t *v = &scene->views[i];
+        if (v->rdflags & (ETE_RDF_NOWORLDMODEL | ETE_RDF_SKYBOXPORTAL))
+            continue;
+        if (!best || v->width * v->height >= best->width * best->height)
+            best = v;
+    }
+    return best;
+}
+
+void CL_ETL_RenderView(void)
+{
+    if (!CL_ETL_Active())
+        return;
+
+    const ete_scene_t *scene = etl.api->scene();
+    const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
+
+    if (scene && scene->world_serial != etl.world_serial) {
+        etl.world_serial = scene->world_serial;
+        etl_clear_models();
+    }
+
+    // a local client can start in the limbo menu, which draws only its small
+    // camera: closed (it is opened again by toggling) once it has been all
+    // there is for a second, and not more than every 3 seconds
+    if (view && !etl_full_view(view) && etl_close_limbo->integer) {
+        if (!etl.limbo_since)
+            etl.limbo_since = cls.realtime;
+        if (cls.realtime - etl.limbo_since > 1000 && cls.realtime - etl.limbo_closed > 3000) {
+            Com_Printf("ET: closing the limbo menu\n");
+            etl.api->command("openlimbomenu");
+            etl.limbo_closed = cls.realtime;
+        }
+    } else {
+        etl.limbo_since = 0;
+    }
+
+    if (view) {
+        etl.have_view = true;
+        VectorCopy(view->origin, etl.view_origin);
+        etl_axis_to_angles(view->axis, etl.view_angles);
+        etl.view_fov_y = view->fov_y;
+        etl.view_rdflags = view->rdflags;
+    }
+    if (!etl.have_view)
+        return;
+
+    VectorCopy(etl.view_origin, cl.refdef.vieworg);
+    VectorCopy(etl.view_angles, cl.refdef.viewangles);
+    AngleVectors(cl.refdef.viewangles, cl.v_forward, cl.v_right, cl.v_up);
+    if (etl.view_fov_y > 1 && etl.view_fov_y < 179) {
+        cl.refdef.fov_y = etl.view_fov_y;
+        cl.refdef.fov_x = V_CalcFov(cl.refdef.fov_y, cl.refdef.height, cl.refdef.width);
+    }
+
+    if (!etl_entities->integer)
+        return;
+
+    // ET's models in place of ours (our particles and lights stay)
+    r_numentities = 0;
+    etl_num_joints = 0;
+    if (view) {
+        for (int i = 0; i < view->num_entities; i++)
+            etl_add_entity(scene, &scene->entities[view->first_entity + i], view->first_entity + i);
+        etl.frames++;
+    }
+
+    if (etl_show->integer && cls.realtime - etl.show_time >= 1000) {
+        etl.show_time = cls.realtime;
+        if (etl_show->integer > 2 && scene) {
+            for (int i = 0; i < scene->num_views; i++) {
+                const ete_view_t *v = &scene->views[i];
+                Com_Printf("ET: view %d%s: %dx%d at %d %d, origin %.0f %.0f %.0f, rdflags %#x, fov %.1f %.1f, %d entities\n",
+                           i, v == view ? " (ours)" : "", v->width, v->height, v->x, v->y, v->origin[0], v->origin[1],
+                           v->origin[2], v->rdflags, v->fov_x, v->fov_y, v->num_entities);
+            }
+        }
+        const float f = etl.frames ? 1.0f / etl.frames : 0.f;
+        Com_Printf("ET: %d frames; a frame: %.1f drawn, not: mdm %.1f mds %.1f shader %.1f unloaded %.1f "
+                   "sprite %.1f beam %.1f rail %.1f lightning %.1f splash %.1f portal %.1f other %.1f\n",
+                   etl.frames, etl.drawn * f, etl.skipped_type[ETE_MODEL_MDM] * f, etl.skipped_type[ETE_MODEL_MDS] * f,
+                   etl.skipped_shader * f, etl.skipped_load * f, etl.skipped_kind[ETE_ENT_SPRITE] * f,
+                   etl.skipped_kind[ETE_ENT_BEAM] * f,
+                   (etl.skipped_kind[ETE_ENT_RAIL_CORE] + etl.skipped_kind[ETE_ENT_RAIL_CORE_TAPER] +
+                    etl.skipped_kind[ETE_ENT_RAIL_RINGS]) * f, etl.skipped_kind[ETE_ENT_LIGHTNING] * f,
+                   etl.skipped_kind[ETE_ENT_SPLASH] * f, etl.skipped_kind[ETE_ENT_PORTAL] * f,
+                   (etl.skipped_other + etl.skipped_kind[ETE_ENT_POLY]) * f);
+        etl.frames = etl.drawn = etl.skipped_shader = etl.skipped_load = etl.skipped_other = 0;
+        memset(etl.skipped_type, 0, sizeof(etl.skipped_type));
+        memset(etl.skipped_kind, 0, sizeof(etl.skipped_kind));
+    }
+}
+
+// V_RenderView, after the refdef is filled: ET's camera sees every area
+// (ours follows Quake II's player, elsewhere) and is under water as ET says
+void CL_ETL_FixRefdef(void)
+{
+    if (!CL_ETL_Active() || !etl.have_view)
+        return;
+    cl.refdef.areabits = NULL;
+    cl.refdef.rdflags = (cl.refdef.rdflags & ~RDF_UNDERWATER) |
+                        ((etl.view_rdflags & ETE_RDF_UNDERWATER) ? RDF_UNDERWATER : 0);
+    Vector4Clear(cl.refdef.blend);
+}
+
+void CL_ETL_Init(void)
+{
+    etl_game = Cvar_Get("etl_game", "0", 0);
+    etl_engine_dir = Cvar_Get("etl_engine_dir", "etlengine", CVAR_NOSET);
+    etl_fs_game = Cvar_Get("etl_fs_game", "legacy_eg", 0);
+    etl_bots = Cvar_Get("etl_bots", "6", 0);
+    etl_devmap = Cvar_Get("etl_devmap", "1", 0);
+    etl_script = Cvar_Get("etl_script", "", 0);
+    etl_show = Cvar_Get("etl_show", "0", 0);
+    etl_entities = Cvar_Get("etl_entities", "1", 0);
+    etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
+    Cmd_AddCommand("etl", CL_ETL_f);
+}

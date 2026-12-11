@@ -187,6 +187,7 @@ SET(SRC_CLIENT
 	client/effects.c
 	client/blood_film.c
 	client/doom3.c
+	client/etl.c
 	client/entities.c
 	client/footsteps.c
 	client/gtv.c
@@ -308,6 +309,8 @@ SET(SRC_REFRESH
 	refresh/model_iqm.c
 	refresh/model_md5.c
 	refresh/model_q1.c
+	refresh/model_mdc.c
+	refresh/model_mdm.c
 	refresh/stb/stb.c
 )
 

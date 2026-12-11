@@ -852,6 +852,7 @@ void CL_Disconnect(error_type_t type)
     }
 
     CL_D3_Disconnect(type == ERR_RECONNECT);    // Doom 3's game leaves its map too
+    CL_ETL_Disconnect();                        // and ET's (etl.c)
 
     SCR_EndLoadingPlaque(); // get rid of loading plaque
 
@@ -3986,6 +3987,8 @@ unsigned CL_Frame(unsigned msec, int waterLevel)
 
         // Doom 3's game (doom3.c) runs its frame: the scene drawn below
         CL_D3_Frame();
+        // and ET's (etl.c)
+        CL_ETL_Frame();
 
         SCR_UpdateScreen();
 
@@ -4219,6 +4222,7 @@ void CL_Init(void)
 
     CL_InitLocal();
     CL_D3_Init();
+    CL_ETL_Init();
     IN_Init();
 
 #if USE_ZLIB
@@ -4275,6 +4279,7 @@ void CL_Shutdown(void)
 
     // Doom 3's engine (doom3.c): it writes its config and stops for good
     CL_D3_Shutdown();
+    CL_ETL_Shutdown();
 
 #if USE_ZLIB
     inflateEnd(&cls.z);

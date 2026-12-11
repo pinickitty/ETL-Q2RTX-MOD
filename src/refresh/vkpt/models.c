@@ -1101,26 +1101,33 @@ static bool md3_sibling_skin(const char *model_name, const char *surface, char *
 	char *text = NULL;
 	bool found = false;
 
-	if (COM_StripExtension(path, model_name, sizeof(path)) >= sizeof(path) - 5)
+	// a model ET's own game asked for with a skin (client/etl.c): that skin
+	const char *et_skin = MOD_ETSkinFile(model_name);
+	if (et_skin)
+		Q_strlcpy(path, et_skin, sizeof(path));
+	else if (COM_StripExtension(path, model_name, sizeof(path)) >= sizeof(path) - 5)
 		return false;
-	Q_strlcat(path, ".skin", sizeof(path));
+	else
+		Q_strlcat(path, ".skin", sizeof(path));
 	if (FS_LoadFile(path, (void **)&text) <= 0 || !text)
 		return false;
 
+	// lines of "surface,shader": a player's skins put the shader in quotes
+	// after tabs, and comment lines out with //
 	const size_t want = strlen(surface);
 	for (const char *line = text; line && *line && !found; ) {
 		const char *eol = strchr(line, 10);
-		const char *comma = strchr(line, ',');
 
 		while (*line == ' ' || *line == 9)
 			line++;
+		const char *comma = strchr(line, ',');
 		if (comma && (!eol || comma < eol) && (size_t)(comma - line) == want && !Q_strncasecmp(line, surface, want)) {
 			const char *v = comma + 1;
 			size_t n = 0;
 
-			while (*v == ' ' || *v == 9)
+			while (*v == ' ' || *v == 9 || *v == '"')
 				v++;
-			while (v[n] && v[n] != 10 && v[n] != 13 && v[n] != ' ' && v[n] != 9)
+			while (v[n] && v[n] != 10 && v[n] != 13 && v[n] != ' ' && v[n] != 9 && v[n] != '"')
 				n++;
 			if (n > 0 && n < out_size) {
 				memcpy(out, v, n);
@@ -2030,6 +2037,20 @@ int MOD_LoadMD5_RTX(model_t *model, const void *rawdata, size_t length, const ch
 			else if (d3 && d3->unsmoothed_tangents && !iqm_mesh->tessellated &&
 					 Cvar_Get("d3_unsmoothed_tangents", "1", 0)->integer)    // 0: the smooth frames, as before (vid_restart)
 				md5_d3_unsmoothed_frames(model, mesh, mod_name);
+		}
+		else if (!Q_strncasecmp(iqm_mesh->material, "et:", 3))
+		{
+			/* An Enemy Territory body (model_mdm.c): the mesh names its
+			   texture, from the game's .skin, as ET does - often with no
+			   extension. */
+			char name[MAX_QPATH];
+			Q_strlcpy(name, iqm_mesh->material + 3, sizeof(name));
+			FS_NormalizePath(name);
+			if (!*COM_FileExtension(name))
+				Q_strlcat(name, ".tga", sizeof(name));
+			memset(mesh->materials, 0, sizeof(mesh->materials));
+			mesh->materials[0] = MAT_Find(name, IT_SKIN, IF_NONE);
+			mesh->numskins = 1;
 		}
 		else if (!Q_strncasecmp(iqm_mesh->material, "doom3/", 6) || !Q_strncasecmp(iqm_mesh->material, "d3xp/", 5))
 		{

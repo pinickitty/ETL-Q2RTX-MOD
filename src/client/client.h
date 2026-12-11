@@ -1659,6 +1659,18 @@ bool CL_LevelshotView(vec3_t origin, vec3_t angles, float width, float height,
                       float *fov_x, float *fov_y);
 
 //
+// etl.c - Enemy Territory's own game (etlengine.dll) on ET maps
+//
+void CL_ETL_Init(void);
+void CL_ETL_Shutdown(void);
+void CL_ETL_MapLoaded(void);        // CL_PrepRefresh: start it / give it the map
+void CL_ETL_Disconnect(void);
+void CL_ETL_Frame(void);            // before the screen is drawn
+void CL_ETL_RenderView(void);       // V_RenderView: its camera and entities
+void CL_ETL_FixRefdef(void);        // ...and after the refdef is filled
+bool CL_ETL_Active(void);
+
+//
 // doom3.c - Doom 3's own game (the Doom 3 DLLs) on Doom 3 maps
 //
 void CL_D3_Init(void);

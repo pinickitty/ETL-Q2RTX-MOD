@@ -755,6 +755,8 @@ void CL_PrepRefresh(void)
 
     // a Doom 3 map: Doom 3's own game plays it (doom3.c)
     CL_D3_MapLoaded();
+    // an ET map: ET's own game plays it too (etl.c, etl_game 1)
+    CL_ETL_MapLoaded();
     Com_LoadMark("doom 3 game");
 
     // clear any lines of console text

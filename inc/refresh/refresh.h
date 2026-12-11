@@ -806,6 +806,13 @@ extern void        (*R_Shutdown)(bool total);
 // slash will not use the "pics/" prefix or the ".pcx" postfix)
 extern void    (*R_BeginRegistration)(const char *map);
 qhandle_t R_RegisterModel(const char *name);
+// Enemy Territory's game (client/etl.c): the name to register (model) under so
+// it draws with the surfaces' shaders an ET .skin file (skin) gives. False if
+// there is no room or a name is too long
+bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t size);
+// ...and an .mdm's bones as ET's game posed them (count 3x4 row-major
+// matrices, model space): where its bind pose is fitted from when it loads
+void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count);
 // for a model only R_DrawModel2D draws (models.c): kept out of the path tracer's
 // decision to compile the Quake III code in
 qhandle_t R_RegisterModel2D(const char *name);

@@ -418,10 +418,64 @@ skinnum onto the merged list.
    model keeps the skin's name, which is where the MD3 loader looks for its
    surfaces' textures (vkpt models.c md3_sibling_skin). False if the name is
    not a skin or no entity of the map has it. */
+/* ET'S OWN GAME'S SKINNED MODELS (client/etl.c, 2026-12-11). ET: Legacy's
+   client game draws a model with a .skin of its choosing - a player's head,
+   the command post, a flag - that no map entity names. R_ETSkinnedModel gives
+   each model + skin pair a short name of its own, "etskin/<n>.md3", to
+   register: the mesh is read from the model and the MD3 loader takes its
+   surfaces' shaders from the skin (vkpt models.c md3_sibling_skin, through
+   MOD_ETSkinFile). Kept for the whole run; a few hundred at most. */
+#define ET_SKINNED_MAX  1024
+static struct {
+    char model[MAX_QPATH];
+    char skin[MAX_QPATH];
+} et_skinned[ET_SKINNED_MAX];
+static int et_num_skinned;
+
+static int et_skinned_index(const char *name)
+{
+    if (Q_strncasecmp(name, "etskin/", 7))
+        return -1;
+    const int n = atoi(name + 7);
+    return n >= 0 && n < et_num_skinned ? n : -1;
+}
+
+bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t size)
+{
+    int i;
+
+    if (!model || !*model || !skin || !*skin || strlen(model) >= MAX_QPATH || strlen(skin) >= MAX_QPATH)
+        return false;
+    for (i = 0; i < et_num_skinned; i++)
+        if (!Q_stricmp(et_skinned[i].model, model) && !Q_stricmp(et_skinned[i].skin, skin))
+            break;
+    if (i == et_num_skinned) {
+        if (i == ET_SKINNED_MAX)
+            return false;
+        Q_strlcpy(et_skinned[i].model, model, sizeof(et_skinned[i].model));
+        Q_strlcpy(et_skinned[i].skin, skin, sizeof(et_skinned[i].skin));
+        et_num_skinned++;
+    }
+    return Q_snprintf(out, size, "etskin/%d.md3", i) < size;
+}
+
+const char *MOD_ETSkinFile(const char *model_name)
+{
+    const int i = et_skinned_index(model_name);
+    return i < 0 ? NULL : et_skinned[i].skin;
+}
+
 static bool MOD_SkinModel(const char *name, char *source, size_t size)
 {
     const size_t len = strlen(name);
     const char *text = cl.bsp ? cl.bsp->entitystring : NULL;
+    const int skinned = et_skinned_index(name);
+
+    if (skinned >= 0) {
+        Q_strlcpy(source, et_skinned[skinned].model, size);
+        FS_NormalizePath(source);
+        return true;
+    }
 
     if (len < 6 || Q_stricmp(name + len - 5, ".skin") || !text)
         return false;
@@ -750,6 +804,16 @@ qhandle_t R_RegisterModel(const char *name)
 	if (!rawdata)
 	{
 		filelen = FS_LoadFile(source, (void **)&rawdata);
+		// Enemy Territory asks for an .md3 and takes the .mdc of that name
+		// when there is no .md3 (model_mdc.c)
+		if (!rawdata && srclen > 4 && !Q_stricmp(source + srclen - 4, ".md3")) {
+			char mdc[MAX_QPATH];
+			Q_strlcpy(mdc, source, sizeof(mdc));
+			mdc[srclen - 1] = 'c';
+			int mdclen = FS_LoadFile(mdc, (void **)&rawdata);
+			if (rawdata)
+				filelen = mdclen;
+		}
 		if (!rawdata) {
 			if (filelen == Q_ERR(ENOENT)) {
 				/* A MODEL THAT IS NOT ON THE SEARCH PATH IS THE MOST INVISIBLE
@@ -804,6 +868,25 @@ qhandle_t R_RegisterModel(const char *name)
 
     // check ident
     ident = LittleLong(*(uint32_t *)rawdata);
+#if USE_MD3
+    // Enemy Territory's compressed MD3, rewritten as the MD3 it was made from
+    if (MOD_IsMDC(rawdata, filelen)) {
+        if (!MOD_ConvertMDC(&rawdata, &filelen)) {
+            ret = Q_ERR_INVALID_FORMAT;
+            goto fail2;
+        }
+        ident = MD3_IDENT;
+    }
+#endif
+    // Enemy Territory's skeletal mesh, rewritten as a .md5mesh (model_mdm.c);
+    // its bones come from ET's game each frame (client/etl.c)
+    if (MOD_IsMDM(rawdata, filelen) && MOD_LoadMD5) {
+        if (!MOD_ConvertMDM(&rawdata, &filelen, source, normalized)) {
+            ret = Q_ERR_INVALID_FORMAT;
+            goto fail2;
+        }
+        ident = MD5_IDENT;
+    }
     switch (ident) {
     case MD2_IDENT:
         load = MOD_LoadMD2;
