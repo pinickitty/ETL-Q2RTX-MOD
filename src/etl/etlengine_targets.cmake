@@ -37,16 +37,18 @@ if(NOT ete_removed EQUAL 3)
 endif()
 
 # the client's own sources (client, server, botlib, sdl, sys_main, con_log...)
-# less sys_main.c (above) and sdl/sdl_glimp.c, the SDL window and its GL
-# context: sys/etl_nullgl.c stands in for it. sdl_input.c and sdl_snd.c stay
-# (SDL's dummy video driver and s_initsound 0 headless, STEP3-PLAN.md).
+# less sys_main.c (above), sdl/sdl_glimp.c (the SDL window and its GL
+# context: sys/etl_nullgl.c stands in for it) and sdl/sdl_input.c (keys and
+# mouse from SDL's events on that window: sys/etl_input.c, the host's input,
+# stands in for it; 3b - the bundled SDL has no dummy video driver anyway).
+# sdl_snd.c stays (ET's sound; s_initsound 0 when headless).
 set(ete_client ${CLIENT_SRC})
 list(LENGTH ete_client ete_before)
-list(REMOVE_ITEM ete_client "${ETE_SRC}/sys/sys_main.c" "${ETE_SRC}/sdl/sdl_glimp.c")
+list(REMOVE_ITEM ete_client "${ETE_SRC}/sys/sys_main.c" "${ETE_SRC}/sdl/sdl_glimp.c" "${ETE_SRC}/sdl/sdl_input.c")
 list(LENGTH ete_client ete_after)
 math(EXPR ete_removed "${ete_before} - ${ete_after}")
-if(NOT ete_removed EQUAL 2)
-	message(FATAL_ERROR "etlengine: src/sys/sys_main.c or src/sdl/sdl_glimp.c is not in CLIENT_SRC under that name")
+if(NOT ete_removed EQUAL 3)
+	message(FATAL_ERROR "etlengine: src/sys/sys_main.c, src/sdl/sdl_glimp.c or sdl_input.c is not in CLIENT_SRC under that name")
 endif()
 
 # ETE SYS_MAIN: sys_main.c, copied with three changes, each at an anchor that
@@ -101,6 +103,7 @@ add_library(etlengine SHARED
 	"${ete_sys_main_out}"
 	"${ETE_DIR}/sys/etl_sys.c"
 	"${ETE_DIR}/sys/etl_nullgl.c"
+	"${ETE_DIR}/sys/etl_input.c"
 	"${ETE_DIR}/sys/etl_capture.c"
 	"${ETE_INC}/etl/etlengine.h"
 )
@@ -118,18 +121,28 @@ target_link_libraries(etlengine
 # etl.exe stays a target of ET: Legacy's project but is not built with ALL
 set_target_properties(etl PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
 
+# the headless test host (3b): plain C, ours, only the etlengine.h interface
+add_executable(etlhost "${ETE_DIR}/host/etlhost.c")
+set_target_properties(etlhost PROPERTIES FOLDER "Q2RTX")
+target_include_directories(etlhost PRIVATE "${ETE_INC}")
+target_link_libraries(etlhost dbghelp)    # the crash stack, named from the PDBs
+add_dependencies(etlhost etlengine)
+
 # Q2RTX will load the engine from <basedir>/etlengine, as Doom 3's from
-# <basedir>/d3engine: the DLL and its PDB are copied there whenever built
+# <basedir>/d3engine: the DLL, the host and their PDBs are copied there
+# whenever built
 get_filename_component(ETE_RUNTIME_DIR "${ETE_DIR}/../../etlengine" ABSOLUTE)
-add_custom_command(TARGET etlengine POST_BUILD
-	COMMAND ${CMAKE_COMMAND} -E make_directory "${ETE_RUNTIME_DIR}"
-	COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:etlengine>" "${ETE_RUNTIME_DIR}"
-	COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PDB_FILE:etlengine>" "${ETE_RUNTIME_DIR}"
-	VERBATIM)
+foreach(ete_target etlengine etlhost)
+	add_custom_command(TARGET ${ete_target} POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${ETE_RUNTIME_DIR}"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${ete_target}>" "${ETE_RUNTIME_DIR}"
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PDB_FILE:${ete_target}>" "${ETE_RUNTIME_DIR}"
+		VERBATIM)
+endforeach()
 
 # the source list, for the record (configure output)
 set(ete_sources_all ${COMMON_SRC} ${ete_client} ${ete_platform} ${PLATFORM_CLIENT_SRC} "${ete_sys_main_out}"
-	"${ETE_DIR}/sys/etl_sys.c" "${ETE_DIR}/sys/etl_nullgl.c" "${ETE_DIR}/sys/etl_capture.c")
+	"${ETE_DIR}/sys/etl_sys.c" "${ETE_DIR}/sys/etl_nullgl.c" "${ETE_DIR}/sys/etl_input.c" "${ETE_DIR}/sys/etl_capture.c")
 list(FILTER ete_sources_all INCLUDE REGEX "\\.(c|cpp|rc)$")
 list(LENGTH ete_sources_all ete_source_count)
 message(STATUS "etlengine: ${ete_source_count} sources, GL1 renderer static (renderer1), etl.exe not in ALL")

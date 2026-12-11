@@ -67,3 +67,6 @@ baseq2/**/*.txt
 # Game data is never committed (see ETL-ASSETS.md for where to get it)
 *.pk3
 *.PK3
+
+# etlhost's own ET home (configs, etl.db, extracted game DLLs): src/etl/host/etlhost.c -home
+etlengine/etlhome/

@@ -12,7 +12,9 @@
  * longjmps to exit_game, which this file sets around every call into the
  * engine.
  *
- * STATE: 3a stub - the API's shape and the exits. Not yet built or run.
+ * A guest never puts anything on the screen: no console window, and
+ * com_ignorecrash 1, so a start after a crash does not ask "ET:L crashed last
+ * time..." in a message box (common.c Com_CheckProfile -> Sys_Dialog).
  */
 
 #include <setjmp.h>
@@ -147,6 +149,9 @@ static int ETE_Init(int argc, const char **argv)
 	ETE_AppendArg(line, (int)sizeof(line), "+set");
 	ETE_AppendArg(line, (int)sizeof(line), "fs_homepath");
 	ETE_AppendArg(line, (int)sizeof(line), host->home_path);
+	ETE_AppendArg(line, (int)sizeof(line), "+set");
+	ETE_AppendArg(line, (int)sizeof(line), "com_ignorecrash");
+	ETE_AppendArg(line, (int)sizeof(line), "1");
 	for (i = 0; i < argc; i++)
 	{
 		if (argv[i])
