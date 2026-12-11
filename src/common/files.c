@@ -247,7 +247,8 @@ static searchpath_t *fs_searchpaths;
 static searchpath_t *fs_base_searchpaths;
 
 /*
-WOLFENSTEIN: ENEMY TERRITORY DATA (<basedir>/etmain/*.pk3, add_et_paths).
+WOLFENSTEIN: ENEMY TERRITORY DATA (<basedir>/etmain/*.pk3 and, above it,
+<basedir>/legacy/*.pk3, ET: Legacy's own; add_et_paths).
 
 Enemy Territory is Quake III's engine and its paks use Quake III's names for
 other files: scripts/common.shader, textures/common/..., models/mapobjects/...
@@ -4547,19 +4548,17 @@ static void rename_et_maps(pack_t *pack)
     pack_calc_hashes(pack);
 }
 
-// <basedir>/etmain: every pk3 in it, in Enemy Territory's order (a later name
+// <basedir>/<sub>: every pk3 in it, in Enemy Territory's order (a later name
 // wins), then the folder itself for loose files. Above everything added so
-// far - searched only for an Enemy Territory map (FS_SEARCH_ET).
-static void add_et_paths(void)
+// far - searched only for an Enemy Territory map (FS_SEARCH_ET). Returns how
+// many pk3 files went on the path.
+static int add_et_dir(const char *sub)
 {
     char dir[MAX_OSPATH];
     int count = 0;
 
-    if (Q_concat(dir, sizeof(dir), sys_basedir->string, "/etmain") >= sizeof(dir) || !Sys_IsDir(dir)) {
-        Cvar_SetByVar(fs_et, "0", FROM_CODE);
-        fs_et_mode = false;
-        return;
-    }
+    if (Q_concat(dir, sizeof(dir), sys_basedir->string, "/", sub) >= sizeof(dir) || !Sys_IsDir(dir))
+        return 0;
 #if USE_ZLIB
     {
         const unsigned mode = FS_PATH_BASE | FS_PATH_GAME | FS_SEARCH_ET;
@@ -4595,6 +4594,19 @@ static void add_et_paths(void)
 #endif
     if (count)
         Com_Printf("Enemy Territory data: %d pk3 file(s) in %s\n", count, dir);
+    return count;
+}
+
+// <basedir>/etmain, then <basedir>/legacy above it: ET: Legacy's own pk3
+// (legacy_v<version>.pk3: its shaders, models, skins and fixes to pak0's
+// scripts), which the stock game runs with as its mod folder ("legacy") over
+// etmain. Without etmain there is no Enemy Territory, and legacy is not added.
+static void add_et_paths(void)
+{
+    int count = add_et_dir("etmain");
+
+    if (count)
+        add_et_dir("legacy");
     Cvar_SetByVar(fs_et, count ? va("%d", count) : "0", FROM_CODE);
     if (!count)
         fs_et_mode = false;

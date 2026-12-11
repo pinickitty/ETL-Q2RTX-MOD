@@ -13,6 +13,17 @@ These are Wolfenstein: Enemy Territory's own data packs, which ET: Legacy instal
 Install ET: Legacy (2.86.2 is what this project targets) and copy `pak0.pk3`, `pak1.pk3` and `pak2.pk3`
 from its `etmain` folder.
 
+## ET: Legacy's own pack: `legacy_v2.86.2.pk3`, in `legacy/`
+
+ET: Legacy runs every game with its own pack over `etmain`: its shaders, models, skins and fixed copies
+of some of pak0's shader scripts. The stock game reads it from its `legacy` folder, and so does this
+build: put it in a `legacy/` folder next to the executable (beside `etmain/`). It is searched above
+`etmain`, as in ET: Legacy, and only while an Enemy Territory map is loaded.
+
+Copy `legacy_v2.86.2.pk3` from the `legacy` folder of the ET: Legacy 2.86.2 install. Or build it from
+ET: Legacy's source at tag `v2.86.2`: it is that tree's `etmain` folder zipped (plus the game's DLLs,
+which this build does not use).
+
 ## HD textures: `z_et_4x_AI_UpScale.pk3`
 
 Wolfenstein: ET 4x AI Upscale: the game's own textures, model skins and sprites upscaled four times
