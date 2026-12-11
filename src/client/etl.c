@@ -71,6 +71,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
+static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
 typedef enum {
     ETL_OFF,        // never started
@@ -124,6 +125,7 @@ static struct {
     int                 num_quads;
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
+    int                 lights_total;   // etl_show: lights added
     int                 decal_serial;   // the scene whose decals were taken
     int                 decal_next, num_decals_kept;
 
@@ -1122,6 +1124,18 @@ void CL_ETL_RenderView(void)
             etl_take_decals(scene);
             etl_add_decals();
         }
+        // its dynamic lights as ours, as GL1 takes them (a radius and an
+        // intensity): a sphere light as bright as its radius says, as Doom 3's
+        // muzzle flashes are (doom3.c d3_muzzle_light)
+        for (int i = 0; etl_dlights->value > 0 && i < view->num_lights; i++) {
+            if (view->first_light + i >= scene->num_lights)
+                break;
+            const ete_light_t *l = &scene->lights[view->first_light + i];
+            if (l->radius <= 0 || l->intensity <= 0)
+                continue;
+            V_AddLight(l->origin, l->radius * l->intensity * etl_dlights->value, l->color[0], l->color[1], l->color[2]);
+            etl.lights_total++;
+        }
         etl.quads_total += etl.num_quads;
         etl.frames++;
     }
@@ -1148,9 +1162,9 @@ void CL_ETL_RenderView(void)
             }
         }
         const float f = etl.frames ? 1.0f / etl.frames : 0.f;
-        Com_Printf("ET: a frame: %.1f effect quads, %.1f effects not drawn\n", etl.quads_total * f,
-                   etl.fx_dropped * f);
-        etl.quads_total = etl.fx_dropped = 0;
+        Com_Printf("ET: a frame: %.1f effect quads, %.1f effects not drawn, %.1f lights\n", etl.quads_total * f,
+                   etl.fx_dropped * f, etl.lights_total * f);
+        etl.quads_total = etl.fx_dropped = etl.lights_total = 0;
         Com_Printf("ET: %d frames; a frame: %.1f drawn, not: mdm %.1f mds %.1f shader %.1f unloaded %.1f "
                    "sprite %.1f beam %.1f rail %.1f lightning %.1f splash %.1f portal %.1f other %.1f\n",
                    etl.frames, etl.drawn * f, etl.skipped_type[ETE_MODEL_MDM] * f, etl.skipped_type[ETE_MODEL_MDS] * f,
@@ -1195,6 +1209,7 @@ void CL_ETL_Init(void)
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
+    etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
