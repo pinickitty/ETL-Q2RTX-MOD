@@ -71,6 +71,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
+static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
@@ -113,6 +114,7 @@ static struct {
     bool                have_view;
     vec3_t              view_origin, view_angles;
     float               view_fov_y;
+    unsigned            rain_shown;
     int                 view_rdflags;
     int                 screen_w, screen_h;     // ET's screen: ours, when it started
     unsigned            limbo_since, limbo_closed;  // cls.realtime: only its limbo camera drawn since; closed at
@@ -125,6 +127,8 @@ static struct {
         int         rgbgen, alphagen;   // Q3RGB_*, Q3ALPHAGEN_* of its stage
         vec3_t      rgb_const;
         float       alpha_const;
+        bool        rain;       // gfx/misc/raindrop: a drop's triangle kept a pixel wide (etl_add_poly)
+        bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -920,6 +924,8 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].blend = DECAL_BLEND;
     etl.fx[index].rgbgen = Q3RGB_DEFAULT;
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
+    etl.fx[index].rain = false;
+    etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
     const q3shader_t *sh = Q3Shader_Find(name);
@@ -938,6 +944,9 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].alphagen = stage->alphagen;
         VectorCopy(stage->rgb_const, etl.fx[index].rgb_const);
         etl.fx[index].alpha_const = stage->alpha_const;
+        etl.fx[index].rain = !Q_stricmp(name, "gfx/misc/raindrop");
+        etl.fx[index].rgb_entity = stage->rgbgen_entity;
+        etl.fx[index].alpha_entity = stage->alphagen_entity;
         bool black;
         etl.fx[index].blend = etl_stage_blend(stage, &black);
         if (black) {
@@ -975,27 +984,32 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
     q->image = etl.fx[fx].image;
     q->blend = etl.fx[fx].blend;
 
-    // its colour as its stage makes it: the entity's or vertex's (rgbGen
-    // vertex, and entity, which the script reader keeps as the default),
-    // white, or the stage's own; the same for alpha
+    /* its colour as ET's renderer gives it (tr_shader.c, tr_shade.c): the
+       entity's or vertex's for rgbGen vertex / entity, the stage's own for
+       const, else white - an unstated rgbGen is identity, and ignores the
+       vertex colour (the raindrops' is left as junk). Alpha: vertex / entity
+       the vertex's, const its own; unstated, the vertex's only under rgbGen
+       vertex, else 1 */
+    const bool rgb_vertex = etl.fx[fx].rgbgen == Q3RGB_LIGHTING || etl.fx[fx].rgbgen == Q3RGB_ONE_MINUS_LIGHTING ||
+                            (etl.fx[fx].rgbgen == Q3RGB_DEFAULT && etl.fx[fx].rgb_entity);
     byte c[4] = { rgba[0], rgba[1], rgba[2], rgba[3] };
-    switch (etl.fx[fx].rgbgen) {
-    case Q3RGB_IDENTITY:
-    case Q3RGB_WAVE:
-        c[0] = c[1] = c[2] = 255;
-        break;
-    case Q3RGB_CONST:
+    if (etl.fx[fx].rgbgen == Q3RGB_CONST) {
         for (int i = 0; i < 3; i++)
             c[i] = (byte)min(max((int)(etl.fx[fx].rgb_const[i] * 255), 0), 255);
-        break;
-    default:
-        break;
+    } else if (!rgb_vertex) {
+        c[0] = c[1] = c[2] = 255;
     }
     float alpha = rgba[3] / 255.0f;
-    if (etl.fx[fx].alphagen == Q3ALPHAGEN_CONST)
-        alpha = etl.fx[fx].alpha_const;
-    else if (etl.fx[fx].alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
-        alpha = 1 - alpha;
+    switch (etl.fx[fx].alphagen) {
+    case Q3ALPHAGEN_CONST:              alpha = etl.fx[fx].alpha_const; break;
+    case Q3ALPHAGEN_ONE_MINUS_VERTEX:   alpha = 1 - alpha; break;
+    case Q3ALPHAGEN_VERTEX:             break;
+    case Q3ALPHAGEN_DEFAULT:
+        if (!etl.fx[fx].alpha_entity && !rgb_vertex)
+            alpha = 1;
+        break;
+    default:                            alpha = 1; break;
+    }
     q->rgba = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) | 255;
     q->alpha = alpha;
     // a blended one (smoke, dust) is a colour over what is behind it at its
@@ -1040,6 +1054,36 @@ static void etl_quad_corner(r_quad_t *q, int k, const ete_poly_vert_t *v)
     q->st[k][1] = v->st[1];
 }
 
+/* A raindrop (cg_atmospheric.c: its tip, then its base's two ends, 2-4
+   units apart): far thinner than a pixel past a few metres. A rasteriser
+   still lights a faint line of pixels; the path tracer's sprites are hit by
+   rays, which miss it. Its base is kept at least about a pixel wide at its
+   distance, so the rain shows as streaks (never more than a stock client's
+   nearest drops). */
+static void etl_widen_drop(r_quad_t *q)
+{
+    vec3_t mid, half;
+    VectorAdd(q->corner[1], q->corner[2], mid);
+    VectorScale(mid, 0.5f, mid);
+    VectorSubtract(q->corner[2], mid, half);
+    const float len = VectorLength(half);
+    const float dist = Distance(mid, etl.view_origin);
+    const float fov = etl.view_fov_y > 1 && etl.view_fov_y < 179 ? etl.view_fov_y : 75.0f;
+    const float pixel = 2.0f * dist * tanf(DEG2RAD(fov) * 0.5f) / max(r_config.height, 1);
+    const float want = 0.5f * etl_rain_width->value * pixel;    // half a base
+    if (len <= 0.0f || len >= want)
+        return;
+    VectorScale(half, want / len, half);
+    VectorSubtract(mid, half, q->corner[1]);
+    VectorAdd(mid, half, q->corner[2]);
+    VectorCopy(q->corner[2], q->corner[3]);
+    if (etl_show->integer > 2 && cls.realtime - etl.rain_shown >= 1000) {
+        etl.rain_shown = cls.realtime;
+        Com_Printf("ET: a raindrop %.0f away, base %.2f -> %.2f units, rgba %08x alpha %.2f\n", dist, 2 * len, 2 * want,
+                   q->rgba, q->alpha);
+    }
+}
+
 // a poly: a convex fan, or triangles, in quads of their own texture coordinates
 static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
 {
@@ -1068,6 +1112,8 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
             etl_quad_corner(q, 1, &v[ix[t + 1]]);
             etl_quad_corner(q, 2, &v[ix[t + 2]]);
             etl_quad_corner(q, 3, &v[ix[t + 2]]);
+            if (etl.fx[fx].rain)
+                etl_widen_drop(q);
         }
         return;
     }
@@ -1681,6 +1727,7 @@ void CL_ETL_Init(void)
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
+    etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);

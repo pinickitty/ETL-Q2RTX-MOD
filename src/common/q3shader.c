@@ -744,8 +744,9 @@ static void parse_rgbgen(q3stage_t *stage, const char **text)
         stage->rgbgen = Q3RGB_LIGHTING;
     } else if (!Q_stricmp(tok, "oneMinusVertex")) {
         stage->rgbgen = Q3RGB_ONE_MINUS_LIGHTING;
+    } else if (!Q_stricmp(tok, "entity") || !Q_stricmp(tok, "oneMinusEntity")) {
+        stage->rgbgen_entity = true;    // still the default: white on a map surface
     }
-    // entity / oneMinusEntity: white on a map surface, the default
 }
 
 static void parse_alphagen(q3stage_t *stage, const char **text)
@@ -764,8 +765,10 @@ static void parse_alphagen(q3stage_t *stage, const char **text)
         stage->alphagen = Q3ALPHAGEN_VERTEX;
     } else if (!Q_stricmp(tok, "oneMinusVertex")) {
         stage->alphagen = Q3ALPHAGEN_ONE_MINUS_VERTEX;
+    } else if (!Q_stricmp(tok, "entity") || !Q_stricmp(tok, "oneMinusEntity")) {
+        stage->alphagen_entity = true;  // still the default: the texture's alpha on a map surface
     }
-    // portal (alpha by distance), entity: left as the texture's alpha
+    // portal (alpha by distance): left as the texture's alpha
 }
 
 static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)

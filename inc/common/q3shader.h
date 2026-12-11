@@ -160,6 +160,9 @@ typedef struct {
     vec3_t      rgb_const;
     q3wave_t    rgb_wave;
     int         alphagen;           // Q3ALPHAGEN_*
+    bool        rgbgen_entity;      // rgbGen entity / oneMinusEntity (kept as Q3RGB_DEFAULT): the entity's
+                                    // colour, where unstated is white (tr_shader.c) - effects tell them apart
+    bool        alphagen_entity;    // alphaGen entity / oneMinusEntity, likewise
     float       alpha_const;
     q3wave_t    alpha_wave;
     int         tcgen;              // Q3TCGEN_*
