@@ -13684,6 +13684,7 @@ void R_RegisterFunctionsRTX()
 	R_DrawPic = R_DrawPic_RTX;
 	R_DrawStretchPic = R_DrawStretchPic_RTX;
 	R_DrawRotatedPic = R_DrawRotatedPic_RTX;
+	R_DrawTriangle2D = R_DrawTriangle2D_RTX;
 	R_DrawStretchSubPic = R_DrawStretchSubPic_RTX;
 	R_DrawModel2D = R_DrawModel2D_RTX;
 	R_ModelBounds = R_ModelBounds_RTX;

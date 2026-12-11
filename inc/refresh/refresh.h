@@ -859,6 +859,10 @@ extern void    (*R_DrawPic)(int x, int y, qhandle_t pic);
 extern void    (*R_DrawStretchPic)(int x, int y, int w, int h, qhandle_t pic);
 // a pic w x h centred on (cx, cy), turned clockwise by angle radians
 extern void    (*R_DrawRotatedPic)(float cx, float cy, float w, float h, float angle, qhandle_t pic);
+// a textured triangle: corners xy (the 2D layer's units, as a pic's), their
+// texture coordinates st and colours (packed as R_SetColor's); alpha blended,
+// not clipped. NULL on renderers without it (only vkpt has it)
+extern void    (*R_DrawTriangle2D)(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic);
 // part of a pic - texture coordinates s1,t1 to s2,t2 (0..1 across the whole
 // image) - stretched over x, y, w, h; floats, so a 640x480 layout scaled to
 // the screen keeps its sub-pixel places. Quake III's menu fonts are drawn

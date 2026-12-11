@@ -1637,6 +1637,29 @@ static void enqueue_triangle(const model2d_tri_t *tri)
 	sp->tex_handle = tri->tex_handle;
 }
 
+/* A TEXTURED TRIANGLE IN THE 2D LAYER (R_DrawTriangle2D; Enemy Territory's 2D,
+   client/etl.c: its 2D polys, its turned pictures with part of their texture,
+   its compass map cut round): corners in the 2D layer's units, as a pic's,
+   their texture coordinates and colours (packed as R_SetColor's). Alpha
+   blended, not clipped. */
+void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic)
+{
+	model2d_tri_t tri;
+
+	if (!pic || draw.alpha_scale == 0.f)
+		return;
+	for (int k = 0; k < 3; k++) {
+		tri.x[k] = xy[k][0];
+		tri.y[k] = xy[k][1];
+		tri.s[k] = st[k][0];
+		tri.t[k] = st[k][1];
+		tri.color[k] = color[k];
+	}
+	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE;
+	tri.depth = 0;
+	enqueue_triangle(&tri);
+}
+
 // a mesh's skin for the entity, as main.c's get_mesh_skin_material picks it
 static const pbr_material_t *model2d_material(const entity_t *ent, const model_t *model, const maliasmesh_t *mesh)
 {

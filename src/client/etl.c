@@ -1357,6 +1357,71 @@ static qhandle_t etl_pic(int shader, const char *name)
     return etl.pics[index].pic;
 }
 
+static uint32_t etl_pack_color(const float c[4])
+{
+    color_t color;
+    for (int i = 0; i < 4; i++)
+        color.u8[i] = (uint8_t)(max(0.0f, min(1.0f, c[i])) * 255.0f + 0.5f);
+    return color.u32;
+}
+
+/* THE COMPASS MAP CUT ROUND. ET draws levelshots/automap_mask into the
+   screen's alpha, then the map with a blend that keeps it only where the
+   mask is. The 2D layer here has no destination alpha: the mask's box is
+   kept instead (its inscribed circle), and the next picture is drawn as a
+   fan of triangles over that circle, each corner's texture coordinates
+   found from where it falls on the picture's quad. */
+static struct {
+    bool    on;
+    float   cx, cy, r;
+} etl_mask;
+
+// a quad (corners 0..3 round its edge, a parallelogram) with its texture
+// coordinates as two triangles, or cut to etl_mask's circle
+static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color, qhandle_t pic)
+{
+    const uint32_t c[3] = { color, color, color };
+
+    if (!etl_mask.on) {
+        const float xy0[3][2] = { { p[0][0], p[0][1] }, { p[1][0], p[1][1] }, { p[2][0], p[2][1] } };
+        const float st0[3][2] = { { st[0][0], st[0][1] }, { st[1][0], st[1][1] }, { st[2][0], st[2][1] } };
+        const float xy1[3][2] = { { p[0][0], p[0][1] }, { p[2][0], p[2][1] }, { p[3][0], p[3][1] } };
+        const float st1[3][2] = { { st[0][0], st[0][1] }, { st[2][0], st[2][1] }, { st[3][0], st[3][1] } };
+        R_DrawTriangle2D(xy0, st0, c, pic);
+        R_DrawTriangle2D(xy1, st1, c, pic);
+        return;
+    }
+
+    // p = p0 + u (p1 - p0) + v (p3 - p0)
+    const float e1x = p[1][0] - p[0][0], e1y = p[1][1] - p[0][1];
+    const float e2x = p[3][0] - p[0][0], e2y = p[3][1] - p[0][1];
+    const float det = e1x * e2y - e1y * e2x;
+    if (fabsf(det) < 1e-6f)
+        return;
+#define ETL_MASK_SIDES  48
+    float xy[ETL_MASK_SIDES + 1][2], uv[ETL_MASK_SIDES + 1][2];
+    for (int i = 0; i <= ETL_MASK_SIDES; i++) {
+        float x = etl_mask.cx, y = etl_mask.cy;
+        if (i < ETL_MASK_SIDES) {
+            const float a = i * (2.0f * M_PI / ETL_MASK_SIDES);
+            x += etl_mask.r * cosf(a);
+            y += etl_mask.r * sinf(a);
+        }
+        const float dx = x - p[0][0], dy = y - p[0][1];
+        const float u = (dx * e2y - dy * e2x) / det, v = (e1x * dy - e1y * dx) / det;
+        xy[i][0] = x;
+        xy[i][1] = y;
+        uv[i][0] = st[0][0] + u * (st[1][0] - st[0][0]) + v * (st[3][0] - st[0][0]);
+        uv[i][1] = st[0][1] + u * (st[1][1] - st[0][1]) + v * (st[3][1] - st[0][1]);
+    }
+    for (int i = 0; i < ETL_MASK_SIDES; i++) {
+        const int j = (i + 1) % ETL_MASK_SIDES;
+        const float txy[3][2] = { { xy[ETL_MASK_SIDES][0], xy[ETL_MASK_SIDES][1] }, { xy[i][0], xy[i][1] }, { xy[j][0], xy[j][1] } };
+        const float tst[3][2] = { { uv[ETL_MASK_SIDES][0], uv[ETL_MASK_SIDES][1] }, { uv[i][0], uv[i][1] }, { uv[j][0], uv[j][1] } };
+        R_DrawTriangle2D(txy, tst, c, pic);
+    }
+}
+
 static void etl_set_color(const float c[4])
 {
     color_t color;
@@ -1379,13 +1444,74 @@ bool CL_ETL_Draw2D(void)
 
     R_SetScale(1.0f);
     R_SetAlphaScale(1.0f);
+    etl_mask.on = false;
     for (int i = 0; i < scene->num_draw2d; i++) {
         const ete_draw2d_t *d = &scene->draw2d[i];
         const qhandle_t pic = etl_pic(d->shader, d->shader_name);
+        const bool mask = etl_mask.on;
 
         etl.draw2d_total++;
-        if (!pic || d->kind == ETE_2D_POLYS) {
+        etl_mask.on = false;
+        // the compass map's round mask: kept for the next picture
+        if (d->kind == ETE_2D_PIC && R_DrawTriangle2D && d->shader_name &&
+            !Q_stricmp(d->shader_name, "levelshots/automap_mask")) {
+            etl_mask.on = true;
+            etl_mask.cx = (d->x + d->w * 0.5f) * sx;
+            etl_mask.cy = (d->y + d->h * 0.5f) * sy;
+            etl_mask.r = min(d->w * sx, d->h * sy) * 0.5f;
+            continue;
+        }
+        if (!pic) {
             etl.draw2d_skipped++;
+            continue;
+        }
+        if (d->kind == ETE_2D_POLYS) {
+            // a fan, each corner its own colour
+            if (!R_DrawTriangle2D || pic < 0 || d->num_verts < 3 ||
+                d->first_vert + d->num_verts > scene->num_draw2d_verts) {
+                etl.draw2d_skipped++;
+                continue;
+            }
+            const ete_poly_vert_t *v = &scene->draw2d_verts[d->first_vert];
+            for (int k = 1; k + 1 < d->num_verts; k++) {
+                const int idx[3] = { 0, k, k + 1 };
+                float xy[3][2], st[3][2];
+                uint32_t c[3];
+                for (int n = 0; n < 3; n++) {
+                    color_t cc;
+                    xy[n][0] = v[idx[n]].xyz[0] * sx;
+                    xy[n][1] = v[idx[n]].xyz[1] * sy;
+                    st[n][0] = v[idx[n]].st[0];
+                    st[n][1] = v[idx[n]].st[1];
+                    memcpy(cc.u8, v[idx[n]].rgba, 4);
+                    c[n] = cc.u32;
+                }
+                R_DrawTriangle2D(xy, st, c, pic);
+            }
+            continue;
+        }
+        if (R_DrawTriangle2D && pic > 0 && (d->kind == ETE_2D_ROTATED || mask)) {
+            // as ET's renderer lays it out (tr_backend.c RB_RotatedPic): a
+            // square round the box's centre, its corners the box's
+            // half-diagonal out at angle + 0, 1/4, 1/2, 3/4 of a turn
+            float p[4][2];
+            const float st[4][2] = { { d->s1, d->t1 }, { d->s2, d->t1 }, { d->s2, d->t2 }, { d->s1, d->t2 } };
+            if (d->kind == ETE_2D_ROTATED) {
+                const float hw = d->w * 0.5f, hh = d->h * 0.5f, r = sqrtf(hw * hw + hh * hh);
+                for (int k = 0; k < 4; k++) {
+                    const float a = (d->angle + k * 0.25f) * 2.0f * M_PI;
+                    p[k][0] = (d->x + hw + cosf(a) * r) * sx;
+                    p[k][1] = (d->y + hh + sinf(a) * r) * sy;
+                }
+            } else {
+                p[0][0] = p[3][0] = d->x * sx;
+                p[1][0] = p[2][0] = (d->x + d->w) * sx;
+                p[0][1] = p[1][1] = d->y * sy;
+                p[2][1] = p[3][1] = (d->y + d->h) * sy;
+            }
+            etl_mask.on = mask;
+            etl_quad2d(p, st, etl_pack_color(d->color), pic);
+            etl_mask.on = false;
             continue;
         }
         etl_set_color(d->color);
