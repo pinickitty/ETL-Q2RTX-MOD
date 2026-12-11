@@ -94,7 +94,7 @@ static int ETE_Stopped(int code)
 	return ete_state;
 }
 
-static void ETE_AppendArg(char *line, size_t size, const char *arg)
+static void ETE_AppendArg(char *line, int size, const char *arg)   /* int: Q_strcat's */
 {
 	const qboolean quote = (qboolean)(strchr(arg, ' ') != NULL);
 
@@ -141,17 +141,17 @@ static int ETE_Init(int argc, const char **argv)
 
 	/* the host's folders first, so the command line can still change them */
 	line[0] = '\0';
-	ETE_AppendArg(line, sizeof(line), "+set");
-	ETE_AppendArg(line, sizeof(line), "fs_basepath");
-	ETE_AppendArg(line, sizeof(line), host->base_path);
-	ETE_AppendArg(line, sizeof(line), "+set");
-	ETE_AppendArg(line, sizeof(line), "fs_homepath");
-	ETE_AppendArg(line, sizeof(line), host->home_path);
+	ETE_AppendArg(line, (int)sizeof(line), "+set");
+	ETE_AppendArg(line, (int)sizeof(line), "fs_basepath");
+	ETE_AppendArg(line, (int)sizeof(line), host->base_path);
+	ETE_AppendArg(line, (int)sizeof(line), "+set");
+	ETE_AppendArg(line, (int)sizeof(line), "fs_homepath");
+	ETE_AppendArg(line, (int)sizeof(line), host->home_path);
 	for (i = 0; i < argc; i++)
 	{
 		if (argv[i])
 		{
-			ETE_AppendArg(line, sizeof(line), argv[i]);
+			ETE_AppendArg(line, (int)sizeof(line), argv[i]);
 		}
 	}
 
