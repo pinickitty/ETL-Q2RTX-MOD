@@ -55,6 +55,7 @@ starts with '!' is ours instead (a screenshot of the frame then).
 #include "client.h"
 #include "common/bsp.h"
 #include "system/system.h"
+#include "common/q3shader.h"
 #include "etl/etlengine.h"
 
 extern int      r_numentities;                          // view.c
@@ -69,6 +70,7 @@ static cvar_t *etl_show;            // 1: a line a second of what was drawn and 
 static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
+static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 
 typedef enum {
     ETL_OFF,        // never started
@@ -79,6 +81,8 @@ typedef enum {
 #define ETL_MODEL_CACHE     4096    // ET model handles
 #define ETL_MAX_JOINTS      32768   // a frame's bones, all bodies
 #define ETL_SKINNED_CACHE   1024
+#define ETL_FX_SHADERS      1024    // shaders its effects drew with
+#define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
 
 static struct {
     etl_state_t         state;
@@ -106,6 +110,20 @@ static struct {
     int                 screen_w, screen_h;     // ET's screen: ours, when it started
     unsigned            limbo_since, limbo_closed;  // cls.realtime: only its limbo camera drawn since; closed at
 
+    // its effects' shaders: the picture and how it is blended (0 none)
+    struct {
+        char        name[MAX_QPATH];
+        qhandle_t   image;
+        int         blend;          // DECAL_*
+        int         rgbgen, alphagen;   // Q3RGB_*, Q3ALPHAGEN_* of its stage
+        vec3_t      rgb_const;
+        float       alpha_const;
+    }                   fx[ETL_FX_SHADERS];
+    int                 numfx;
+    int                 num_quads;
+    int                 fx_dropped;     // etl_show: pieces with no picture or no room
+    int                 quads_total;    // etl_show: quads drawn
+
     // keys passed down and not yet let go (released when input goes elsewhere)
     byte                held[256];
     bool                any_held;
@@ -118,6 +136,8 @@ static struct {
 
 // this frame's bodies' bones as entity_t.joints wants them: 3x4 row-major
 static float etl_joints[ETL_MAX_JOINTS][12];
+// this frame's sprites and polys (refdef_t quads)
+static r_quad_t etl_quads[ETL_MAX_QUADS];
 static int etl_num_joints;
 
 static ete_import_t etl_import;
@@ -149,6 +169,7 @@ static void etl_clear_models(void)
 {
     memset(etl.models, 0, sizeof(etl.models));
     etl.numskinned = 0;
+    etl.numfx = 0;
 }
 
 static void etl_stop(const char *why)
@@ -721,6 +742,201 @@ static const ete_view_t *etl_main_view(const ete_scene_t *scene)
     return best;
 }
 
+/*
+===============================================================================
+
+EFFECTS
+
+ET's sprites (smoke, flames, muzzle puffs) and polys (bullet marks, blood,
+scorches, its smoke trails) are drawn as the path tracers' textured quads
+(refdef_t quads), as Doom 3's particles are (doom3.c): one picture each, the
+stage of its shader that carries the colour (or the glow), blended as that
+stage is. Animated stages, tcMods and multi-stage looks are not followed.
+
+===============================================================================
+*/
+
+// a shader's picture and blend, looked up once a world
+static int etl_fx_shader(const char *name)
+{
+    if (!name || !*name)
+        return -1;
+    for (int i = 0; i < etl.numfx; i++)
+        if (!Q_stricmp(etl.fx[i].name, name))
+            return etl.fx[i].image ? i : -1;
+    if (etl.numfx >= ETL_FX_SHADERS)
+        return -1;
+
+    const int index = etl.numfx++;
+    Q_strlcpy(etl.fx[index].name, name, sizeof(etl.fx[index].name));
+    etl.fx[index].image = 0;
+    etl.fx[index].blend = DECAL_BLEND;
+    etl.fx[index].rgbgen = Q3RGB_DEFAULT;
+    etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
+
+    char map[MAX_QPATH], path[MAX_QPATH + 1];
+    const q3shader_t *sh = Q3Shader_Find(name);
+    if (sh) {
+        if (sh->no_draw || sh->fake_effect)
+            return -1;
+        int st = sh->diffuse_stage >= 0 ? sh->diffuse_stage : sh->emissive_stage;
+        for (int k = 0; st < 0 && k < sh->num_stages; k++)
+            if (!sh->stages[k].lightmap && !sh->stages[k].white && sh->stages[k].map[0])
+                st = k;
+        if (st < 0)
+            return -1;
+        const q3stage_t *stage = &sh->stages[st];
+        Q_strlcpy(map, stage->map, sizeof(map));
+        etl.fx[index].rgbgen = stage->rgbgen;
+        etl.fx[index].alphagen = stage->alphagen;
+        VectorCopy(stage->rgb_const, etl.fx[index].rgb_const);
+        etl.fx[index].alpha_const = stage->alpha_const;
+        switch (stage->blend) {
+        case Q3BLEND_ADD:       etl.fx[index].blend = DECAL_ADD; break;
+        case Q3BLEND_FILTER:    etl.fx[index].blend = DECAL_DARKEN; break;
+        default:                etl.fx[index].blend = DECAL_BLEND; break;
+        }
+    } else {
+        Q_strlcpy(map, name, sizeof(map));     // an implicit shader: its own picture
+    }
+
+    char found[MAX_QPATH];
+    if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
+        !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found))) {
+        if (etl_show->integer > 1)
+            Com_Printf("ET: effect shader %s: no picture %s\n", name, map);
+        return -1;
+    }
+    // the leading slash keeps R_RegisterImage from putting "pics/" in front
+    Q_concat(path, sizeof(path), "/", found);
+    etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
+    if (etl_show->integer > 1)
+        Com_Printf("ET: effect shader %s -> %s, blend %d%s\n", name, found, etl.fx[index].blend,
+                   etl.fx[index].image ? "" : " (not loaded)");
+    return etl.fx[index].image ? index : -1;
+}
+
+static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
+{
+    if (etl.num_quads >= ETL_MAX_QUADS) {
+        etl.fx_dropped++;
+        return NULL;
+    }
+    r_quad_t *q = &etl_quads[etl.num_quads++];
+    memset(q, 0, sizeof(*q));
+    q->image = etl.fx[fx].image;
+    q->blend = etl.fx[fx].blend;
+
+    // its colour as its stage makes it: the entity's or vertex's (rgbGen
+    // vertex, and entity, which the script reader keeps as the default),
+    // white, or the stage's own; the same for alpha
+    byte c[4] = { rgba[0], rgba[1], rgba[2], rgba[3] };
+    switch (etl.fx[fx].rgbgen) {
+    case Q3RGB_IDENTITY:
+    case Q3RGB_WAVE:
+        c[0] = c[1] = c[2] = 255;
+        break;
+    case Q3RGB_CONST:
+        for (int i = 0; i < 3; i++)
+            c[i] = (byte)min(max((int)(etl.fx[fx].rgb_const[i] * 255), 0), 255);
+        break;
+    default:
+        break;
+    }
+    float alpha = rgba[3] / 255.0f;
+    if (etl.fx[fx].alphagen == Q3ALPHAGEN_CONST)
+        alpha = etl.fx[fx].alpha_const;
+    else if (etl.fx[fx].alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+        alpha = 1 - alpha;
+    q->rgba = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) | 255;
+    q->alpha = alpha;
+    // a blended one (smoke, dust) is a colour over what is behind it at its
+    // alpha, not a light - an added one (fire, a tracer) is
+    if (q->blend == DECAL_BLEND)
+        q->flags = R_QUAD_COLOR;
+    return q;
+}
+
+// a sprite: a square facing the view, turned by its rotation
+static void etl_add_sprite(const ete_view_t *view, const ete_entity_t *e)
+{
+    const int fx = etl_fx_shader(e->shader_name);
+    if (fx < 0 || e->radius <= 0) {
+        etl.fx_dropped++;
+        return;
+    }
+    r_quad_t *q = etl_new_quad(fx, e->shader_rgba);
+    if (!q)
+        return;
+
+    // its half-width toward the view's left, and up, turned
+    const float a = DEG2RAD(e->rotation), c = cosf(a) * e->radius, sn = sinf(a) * e->radius;
+    vec3_t left, up;
+    for (int i = 0; i < 3; i++) {
+        left[i] = c * view->axis[1][i] - sn * view->axis[2][i];
+        up[i] = c * view->axis[2][i] + sn * view->axis[1][i];
+    }
+    // corners as r_quad_t has them: the image's (0, 1), (0, 0), (1, 0), (1, 1)
+    for (int i = 0; i < 3; i++) {
+        q->corner[0][i] = e->origin[i] + left[i] - up[i];
+        q->corner[1][i] = e->origin[i] + left[i] + up[i];
+        q->corner[2][i] = e->origin[i] - left[i] + up[i];
+        q->corner[3][i] = e->origin[i] - left[i] - up[i];
+    }
+}
+
+static void etl_quad_corner(r_quad_t *q, int k, const ete_poly_vert_t *v)
+{
+    VectorCopy(v->xyz, q->corner[k]);
+    q->st[k][0] = v->st[0];
+    q->st[k][1] = v->st[1];
+}
+
+// a poly: a convex fan, or triangles, in quads of their own texture coordinates
+static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
+{
+    if (p->num_verts < 3 || p->first_vert < 0 || p->first_vert + p->num_verts > scene->num_poly_verts)
+        return;
+    const int fx = etl_fx_shader(p->shader_name);
+    if (fx < 0) {
+        etl.fx_dropped++;
+        return;
+    }
+    const ete_poly_vert_t *v = &scene->poly_verts[p->first_vert];
+
+    if (p->num_indexes >= 3) {
+        if (p->first_index < 0 || p->first_index + p->num_indexes > scene->num_poly_indexes)
+            return;
+        const int *ix = &scene->poly_indexes[p->first_index];
+        for (int t = 0; t + 2 < p->num_indexes; t += 3) {
+            if (ix[t] < 0 || ix[t] >= p->num_verts || ix[t + 1] < 0 || ix[t + 1] >= p->num_verts ||
+                ix[t + 2] < 0 || ix[t + 2] >= p->num_verts)
+                continue;
+            r_quad_t *q = etl_new_quad(fx, v[ix[t]].rgba);
+            if (!q)
+                return;
+            q->flags |= R_QUAD_ST;
+            etl_quad_corner(q, 0, &v[ix[t]]);
+            etl_quad_corner(q, 1, &v[ix[t + 1]]);
+            etl_quad_corner(q, 2, &v[ix[t + 2]]);
+            etl_quad_corner(q, 3, &v[ix[t + 2]]);
+        }
+        return;
+    }
+    // a fan: (0, i, i+1, i+2) are a convex quad of the same plane; a last
+    // triangle repeats its corner
+    for (int i = 1; i + 1 < p->num_verts; i += 2) {
+        r_quad_t *q = etl_new_quad(fx, v[0].rgba);
+        if (!q)
+            return;
+        q->flags |= R_QUAD_ST;
+        etl_quad_corner(q, 0, &v[0]);
+        etl_quad_corner(q, 1, &v[i]);
+        etl_quad_corner(q, 2, &v[i + 1]);
+        etl_quad_corner(q, 3, &v[i + 2 < p->num_verts ? i + 2 : i + 1]);
+    }
+}
+
 void CL_ETL_RenderView(void)
 {
     if (!CL_ETL_Active())
@@ -773,9 +989,20 @@ void CL_ETL_RenderView(void)
     // ET's models in place of ours (our particles and lights stay)
     r_numentities = 0;
     etl_num_joints = 0;
+    etl.num_quads = 0;
     if (view) {
-        for (int i = 0; i < view->num_entities; i++)
-            etl_add_entity(scene, &scene->entities[view->first_entity + i], view->first_entity + i);
+        for (int i = 0; i < view->num_entities; i++) {
+            const ete_entity_t *e = &scene->entities[view->first_entity + i];
+            if (e->type == ETE_ENT_SPRITE && etl_effects->integer)
+                etl_add_sprite(view, e);
+            else
+                etl_add_entity(scene, e, view->first_entity + i);
+        }
+        if (etl_effects->integer)
+            for (int i = 0; i < view->num_polys; i++)
+                if (view->first_poly + i < scene->num_polys)
+                    etl_add_poly(scene, &scene->polys[view->first_poly + i]);
+        etl.quads_total += etl.num_quads;
         etl.frames++;
     }
 
@@ -789,7 +1016,21 @@ void CL_ETL_RenderView(void)
                            v->origin[2], v->rdflags, v->fov_x, v->fov_y, v->num_entities);
             }
         }
+        if (etl_show->integer > 2 && scene && view) {
+            for (int i = 0; i < view->num_entities; i++) {
+                const ete_entity_t *e = &scene->entities[view->first_entity + i];
+                if (e->type == ETE_ENT_SPRITE) {
+                    Com_Printf("ET: a sprite: %s at %.0f %.0f %.0f, radius %.0f, rgba %d %d %d %d\n", e->shader_name,
+                               e->origin[0], e->origin[1], e->origin[2], e->radius, e->shader_rgba[0],
+                               e->shader_rgba[1], e->shader_rgba[2], e->shader_rgba[3]);
+                    break;
+                }
+            }
+        }
         const float f = etl.frames ? 1.0f / etl.frames : 0.f;
+        Com_Printf("ET: a frame: %.1f effect quads, %.1f effects not drawn\n", etl.quads_total * f,
+                   etl.fx_dropped * f);
+        etl.quads_total = etl.fx_dropped = 0;
         Com_Printf("ET: %d frames; a frame: %.1f drawn, not: mdm %.1f mds %.1f shader %.1f unloaded %.1f "
                    "sprite %.1f beam %.1f rail %.1f lightning %.1f splash %.1f portal %.1f other %.1f\n",
                    etl.frames, etl.drawn * f, etl.skipped_type[ETE_MODEL_MDM] * f, etl.skipped_type[ETE_MODEL_MDS] * f,
@@ -815,6 +1056,10 @@ void CL_ETL_FixRefdef(void)
     cl.refdef.rdflags = (cl.refdef.rdflags & ~RDF_UNDERWATER) |
                         ((etl.view_rdflags & ETE_RDF_UNDERWATER) ? RDF_UNDERWATER : 0);
     Vector4Clear(cl.refdef.blend);
+    if (etl_entities->integer && etl.num_quads) {
+        cl.refdef.num_quads = etl.num_quads;
+        cl.refdef.quads = etl_quads;
+    }
 }
 
 void CL_ETL_Init(void)
@@ -829,6 +1074,7 @@ void CL_ETL_Init(void)
     etl_entities = Cvar_Get("etl_entities", "1", 0);
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
     etl_input = Cvar_Get("etl_input", "1", 0);
+    etl_effects = Cvar_Get("etl_effects", "1", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
