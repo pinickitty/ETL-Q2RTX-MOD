@@ -4600,13 +4600,20 @@ static int add_et_dir(const char *sub)
 // <basedir>/etmain, then <basedir>/legacy above it: ET: Legacy's own pk3
 // (legacy_v<version>.pk3: its shaders, models, skins and fixes to pak0's
 // scripts), which the stock game runs with as its mod folder ("legacy") over
-// etmain. Without etmain there is no Enemy Territory, and legacy is not added.
+// etmain. Then the mod ET runs (etl_fs_game, client/etl.c: legacy_eg) above
+// both, as ET mounts its fs_game: its own models and art - eG's M97 shotgun
+// was not drawn without it. Without etmain there is no Enemy Territory, and
+// neither is added.
 static void add_et_paths(void)
 {
     int count = add_et_dir("etmain");
 
-    if (count)
+    if (count) {
         add_et_dir("legacy");
+        const char *mod = Cvar_Get("etl_fs_game", "legacy_eg", 0)->string;
+        if (*mod && Q_stricmp(mod, "legacy") && Q_stricmp(mod, "etmain") && !strpbrk(mod, "/\\:.") )
+            add_et_dir(mod);
+    }
     Cvar_SetByVar(fs_et, count ? va("%d", count) : "0", FROM_CODE);
     if (!count)
         fs_et_mode = false;
