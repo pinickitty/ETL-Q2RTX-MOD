@@ -121,6 +121,9 @@ typedef struct cmdreg_s {
 void Cmd_RestoreMapCvars(void);
 const char *Cmd_GetMapCvarSaved(const char *name);
 void Cmd_ClearMapCvarOverride(const char *name);
+// fair play: hold the map cfg's cvars (client/etl.c etl_fair_play)
+void Cmd_HoldMapCvars(bool hold);
+bool Cmd_MapCvarHeld(const char *name);
 
 // The server's own mapcvar, for one GAME: Cmd_SetGameCvar just before SV_InitGame,
 // Cmd_RestoreGameCvars before the next one. The player setting it themselves keeps theirs.

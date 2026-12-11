@@ -397,7 +397,8 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
         // the map already chose still means "this is mine now", and without
         // this the override would survive and be restored out from under them
         // on the next map.
-        if (from == FROM_MENU || from == FROM_CONSOLE)
+        // (not while it is held for fair play: claimed, it would be free)
+        if ((from == FROM_MENU || from == FROM_CONSOLE) && !Cmd_MapCvarHeld(var->name))
             Cmd_ClearMapCvarOverride(var->name);
         set_back_cvar(var);
         return; // not changed
@@ -421,6 +422,12 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
                 Com_Printf("%s is cheat protected.\n", var->name);
                 return;
             }
+        }
+
+        // fair play online: the map cfg's value holds (cmd.c Cmd_HoldMapCvars)
+        if (Cmd_MapCvarHeld(var->name)) {
+            Com_Printf("%s is held at the map's value while playing online (etl_fair_play).\n", var->name);
+            return;
         }
 
         if ((var->flags & CVAR_NOSET) && com_initialized) {

@@ -65,6 +65,7 @@ static cvar_t *etl_engine_dir;      // the DLL's folder under the base dir
 static cvar_t *etl_fs_game;         // ET's mod
 static cvar_t *etl_bots;            // bots to fill the game with (Omni-Bot), 0 none
 static cvar_t *etl_devmap;          // 1: devmap (cheats: setviewpos, noclip), 0: map
+static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
 static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
 static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
@@ -390,6 +391,7 @@ void CL_ETL_Disconnect(void)
     etl.active = false;
     etl.map[0] = 0;
     etl_clear_models();
+    Cmd_HoldMapCvars(false);    // (FAIR PLAY, CL_ETL_Frame)
 }
 
 void CL_ETL_Shutdown(void)
@@ -467,6 +469,14 @@ static void etl_follow_world(void)
 
 void CL_ETL_Frame(void)
 {
+    /* FAIR PLAY (common/cmd.c Cmd_HoldMapCvars; Step 7): a game without cheats -
+       "map", and every online game - holds the render cvars maps/et.cfg sets,
+       as a server holds the game's own by sv_cvar. devmap is for testing.
+       ET's network is off today (net_enabled 0); when a remote server can be
+       joined, that must hold whatever etl_fair_play says. */
+    Cmd_HoldMapCvars(CL_ETL_Active() && (etl_fair_play->integer >= 2
+        || (etl_fair_play->integer == 1 && !etl_devmap->integer)));
+
     if (!CL_ETL_Active())
         return;
 
@@ -1833,6 +1843,7 @@ void CL_ETL_Init(void)
     etl_fs_game = Cvar_Get("etl_fs_game", "legacy_eg", 0);
     etl_bots = Cvar_Get("etl_bots", "6", 0);
     etl_devmap = Cvar_Get("etl_devmap", "1", 0);
+    etl_fair_play = Cvar_Get("etl_fair_play", "1", 0);
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);
     etl_entities = Cvar_Get("etl_entities", "1", 0);

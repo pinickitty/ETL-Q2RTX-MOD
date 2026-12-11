@@ -1961,6 +1961,39 @@ static int         num_game_cvars;
 
 /*
 =================
+Cmd_HoldMapCvars / Cmd_MapCvarHeld
+
+FAIR PLAY (2026-12-11, Enemy Territory Step 7): while the game is played
+online, the cvars the map's cfg set (maps/et.cfg: the fog, the exposure, the
+light floors, a model's own light) are held at those values - a set from the
+menu or the console is refused - so no one turns the map's fog off or lifts
+its dark rooms against other players. ET's own sv_cvar rules are kept inside
+its engine (cgame); these are the renderer's, which no ET server can see.
+client/etl.c says when (etl_fair_play).
+=================
+*/
+static bool map_cvars_held;
+
+void Cmd_HoldMapCvars(bool hold)
+{
+    map_cvars_held = hold;
+}
+
+bool Cmd_MapCvarHeld(const char *name)
+{
+    if (!map_cvars_held)
+        return false;
+    // (and the switch itself, until the game is left)
+    if (!Q_stricmp(name, "etl_fair_play"))
+        return true;
+    for (int i = 0; i < num_map_cvars; i++)
+        if (!Q_stricmp(map_cvars[i].name, name))
+            return true;
+    return false;
+}
+
+/*
+=================
 Cmd_GetMapCvarSaved
 
 The value the PLAYER had before the current map overrode it, or NULL if this
