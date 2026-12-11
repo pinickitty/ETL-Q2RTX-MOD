@@ -4154,6 +4154,31 @@ static void d3_burn_levels(const pbr_material_t* m, const entity_t* entity, floa
 		*edge = max(min(*edge, *cut - 0.05f), 0.f);
 }
 
+/* AN ENEMY TERRITORY MODEL'S OWN LIGHT (client etl.c etl_model_light): the
+   grid's light the game gives it, packed into the fields a Doom 3 burn uses
+   (constants.h Q3_MODEL_LIGHT_FLAG), for asvgf_atrous.comp */
+static uint32_t q3_unorm16(float v)
+{
+	return (uint32_t)(max(0.f, min(v, 1.f)) * 65535.f + 0.5f);
+}
+
+static uint32_t q3_snorm10(float v)
+{
+	return (uint32_t)((int)floorf(max(-1.f, min(v, 1.f)) * 511.f + 0.5f) & 0x3ff);
+}
+
+static void q3_model_light_instance(ModelInstance* instance, const entity_t* entity)
+{
+	const uint32_t way = q3_snorm10(entity->q3_light_way[0]) | (q3_snorm10(entity->q3_light_way[1]) << 10)
+		| (q3_snorm10(entity->q3_light_way[2]) << 20);
+	const uint32_t dir_gb = q3_unorm16(entity->q3_directed[1]) | (q3_unorm16(entity->q3_directed[2]) << 16);
+	instance->instance_pad0 = Q3_MODEL_LIGHT_FLAG;
+	instance->instance_pad1 = q3_unorm16(entity->q3_ambient[0]) | (q3_unorm16(entity->q3_ambient[1]) << 16);
+	instance->instance_pad2 = q3_unorm16(entity->q3_ambient[2]) | (q3_unorm16(entity->q3_directed[0]) << 16);
+	memcpy(&instance->melt_z0, &dir_gb, sizeof(dir_gb));
+	memcpy(&instance->melt_height, &way, sizeof(way));
+}
+
 static void d3_burn_instance(ModelInstance* instance, const entity_t* entity, uint32_t material_id)
 {
 	const pbr_material_t* m = d3_burn_material(entity, material_id);
@@ -4290,6 +4315,11 @@ static void fill_model_instance(ModelInstance* instance, const entity_t* entity,
 	d3_burn_instance(instance, entity, material_id);
 	// a Doom 3 material part of the way to its second look (A CROSS-FADE)
 	d3_fade_instance(instance, entity, material_id);
+	// an Enemy Territory model's own light (entity_t.q3_model_light;
+	// constants.h Q3_MODEL_LIGHT_FLAG) - only on an instance no burn has
+	// taken: those fields are Doom 3's there
+	if (entity->q3_model_light && instance->instance_pad0 == 0)
+		q3_model_light_instance(instance, entity);
 
 	// If this is a static wall light model, the renderer creates a custom set of light polys
 	// for this model. Mark the material with the light flag to avoid double contribution and noise

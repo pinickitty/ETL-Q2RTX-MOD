@@ -764,6 +764,101 @@ static qhandle_t etl_model(const ete_entity_t *e)
     return h;
 }
 
+/* A MODEL'S OWN LIGHT, AS THE GAME GIVES IT (2026-12-11; Step 7 parity).
+   Enemy Territory lights a model from the light grid, not from lightmaps
+   (renderer tr_light.c R_SetupEntityLightingGrid, R_SetupEntityLighting;
+   tr_shade_calc.c RB_CalcDiffuseColor): the eight points round its lighting
+   origin, those in walls left out, their ambient and directed light and the
+   way it comes; the ambient x r_ambientScale (0.5), and a player more than
+   384 units off lifted by 128 x hilightIntensity (cg_players.c), anything
+   else with RF_MINLIGHT by 32; then per vertex ambient + directed x how far
+   it faces the way, up to 255. The grid's bytes are the compiler's, shifted
+   up by r_mapOverBrightBits 2 - r_overBrightBits 0 (tr_bsp.c
+   R_ColorShiftLightingBytes, a colour kept when it would clip). Shares of
+   full light (255) here; the shader does the facing and the clip
+   (asvgf_atrous.comp AN ENEMY TERRITORY MODEL'S OWN LIGHT) and shows the
+   model at least that bright. Our traced light on a player came out under
+   the game's (goldrush's square: 20 against 29 near, 14 against 31 far,
+   where the hilight is whole). The dynamic lights the game adds are traced. */
+static void etl_grid_shift(const byte *in, float *out)
+{
+    int c[3] = { in[0] << 2, in[1] << 2, in[2] << 2 };
+    const int peak = max(c[0], max(c[1], c[2]));
+
+    for (int i = 0; i < 3; i++)
+        out[i] = (float)(peak > 255 ? c[i] * 255 / peak : c[i]);
+}
+
+static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
+{
+    const bsp_t *bsp = cl.bsp;
+
+    if (!bsp || !bsp->q3_lightgrid || e->model_type == ETE_MODEL_BRUSH)
+        return false;
+
+    const float *at = (e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin;
+    const int *b = bsp->q3_lightgrid_bounds;
+    int pos[3];
+    float frac[3];
+    for (int i = 0; i < 3; i++) {
+        const float v = (at[i] - bsp->q3_lightgrid_origin[i]) / bsp->q3_lightgrid_size[i];
+        pos[i] = (int)floorf(v);
+        frac[i] = v - pos[i];
+        pos[i] = max(0, min(pos[i], b[i] - 1));
+    }
+
+    vec3_t amb = { 0 }, dir = { 0 }, way = { 0 };
+    float total = 0.f;
+    for (int i = 0; i < 8; i++) {
+        float factor = 1.f;
+        int p[3];
+        for (int j = 0; j < 3; j++) {
+            if (i & (1 << j)) {
+                factor *= frac[j];
+                p[j] = pos[j] + 1;
+            } else {
+                factor *= 1.f - frac[j];
+                p[j] = pos[j];
+            }
+        }
+        // (the game steps past the grid's last point into the next row's bytes;
+        // here such a point is left out)
+        if (p[0] >= b[0] || p[1] >= b[1] || p[2] >= b[2])
+            continue;
+        const byte *g = bsp->q3_lightgrid + 8 * ((size_t)p[0] + (size_t)p[1] * b[0] + (size_t)p[2] * b[0] * b[1]);
+        if (!(g[0] + g[1] + g[2]))
+            continue;   // in a wall
+        float a[3], d[3];
+        etl_grid_shift(g, a);
+        etl_grid_shift(g + 3, d);
+        const float lat = g[7] * (2.0f * (float)M_PI / 256.0f), lng = g[6] * (2.0f * (float)M_PI / 256.0f);
+        const vec3_t n = { cosf(lat) * sinf(lng), sinf(lat) * sinf(lng), cosf(lng) };
+        total += factor;
+        VectorMA(amb, factor, a, amb);
+        VectorMA(dir, factor, d, dir);
+        VectorMA(way, factor, n, way);
+    }
+    if (total > 0.f && total < 0.99f) {
+        VectorScale(amb, 1.f / total, amb);
+        VectorScale(dir, 1.f / total, dir);
+    }
+    VectorScale(amb, 0.5f, amb);    // r_ambientScale
+    if (e->hilight_intensity != 0.f)
+        for (int i = 0; i < 3; i++)
+            amb[i] += 128.f * e->hilight_intensity;
+    else if (e->renderfx & ETE_RF_MINLIGHT)
+        for (int i = 0; i < 3; i++)
+            amb[i] += 32.f;
+    for (int i = 0; i < 3; i++) {
+        ent->q3_ambient[i] = min(amb[i], 255.f) / 255.f;
+        ent->q3_directed[i] = min(dir[i], 255.f) / 255.f;
+    }
+    if (VectorNormalize(way) <= 0.f)
+        VectorSet(way, 0.f, 0.f, 1.f);
+    VectorCopy(way, ent->q3_light_way);
+    return true;
+}
+
 static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)
 {
     entity_t ent;
@@ -842,6 +937,8 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
         ent.flags |= RF_DEPTHHACK;
     if (e->renderfx & ETE_RF_MINLIGHT)
         ent.flags |= RF_MINLIGHT;
+    // the light the game gives a model (A MODEL'S OWN LIGHT, above)
+    ent.q3_model_light = etl_model_light(e, &ent);
     if (e->renderfx & ETE_RF_NOSHADOW)
         ent.flags |= RF_NOSHADOW;
 

@@ -344,6 +344,15 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // surface it lies on (primary_rays.rgen skip_multiply_decals, pt_d3_decal_glow)
 #define MATERIAL_W13_DECAL_GLOW      0x00200000
 
+// ModelInstance.instance_pad0 (vkpt main.c q3_model_light_instance): this is an
+// Enemy Territory model with the game's own light for it (client etl.c
+// etl_model_light), shares of full light as unorm16 pairs - instance_pad1
+// ambient r g, instance_pad2 ambient b and directed r, melt_z0's bits directed
+// g b - and melt_height's bits the way it comes from, three snorm10. Bits 30-31
+// are Doom 3's burn, 0-15 its picture, which use those fields; the two are
+// never on one instance. Read in asvgf_atrous.comp.
+#define Q3_MODEL_LIGHT_FLAG          0x20000000u
+
 #define CHECKERBOARD_FLAG_PRIMARY    1
 #define CHECKERBOARD_FLAG_REFLECTION 2
 #define CHECKERBOARD_FLAG_REFRACTION 4

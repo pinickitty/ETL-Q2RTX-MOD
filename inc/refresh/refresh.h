@@ -228,6 +228,14 @@ typedef struct entity_s {
 	// d3_melt_height above it, wet blood at the edge in place of the fire
 	bool d3_melt;
 	float d3_melt_z0, d3_melt_height;
+
+	// Enemy Territory (client/etl.c A MODEL'S OWN LIGHT): the light the game's
+	// renderer gives this model from the light grid - ambient (with a far
+	// player's hilight) and directed, shares of full light, and the way the
+	// directed light comes from - the least light it shows (vkpt main.c
+	// fill_model_instance, asvgf_atrous.comp). false: none.
+	bool q3_model_light;
+	vec3_t q3_ambient, q3_directed, q3_light_way;
 } entity_t;
 
 typedef enum dlight_type_e
