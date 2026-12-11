@@ -53,6 +53,10 @@ enum {
 // are the quad's (0,1), (0,0) and (1,1), the texture skewed (uv_skew_*) and a colour
 // per corner (color, color1, color2); sampled with its own mip level, unclamped
 #define STRETCH_PIC_FLAG_TRIANGLE (1u << 26)
+// adds its light to what is behind it (Enemy Territory's GL_ONE / GL_SRC_ALPHA, GL_ONE 2D,
+// R_DrawTriangle2D's R_2D_ADDITIVE): the pipeline blends premultiplied colour, so
+// stretch_pic.frag writes its alpha as 0 and the colour times alpha adds
+#define STRETCH_PIC_FLAG_ADDITIVE (1u << 25)
 
 static drawStatic_t draw = {
 	.scale = 1.0f,
@@ -856,7 +860,9 @@ vkpt_draw_create_pipelines()
 			                 | VK_COLOR_COMPONENT_B_BIT
 			                 | VK_COLOR_COMPONENT_A_BIT,
 		.blendEnable         = VK_TRUE,
-		.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+		// premultiplied (stretch_pic.frag): the same as SRC_ALPHA for a plain pic,
+		// and lets an additive one (STRETCH_PIC_FLAG_ADDITIVE) leave what is behind it
+		.srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
 		.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
 		.colorBlendOp        = VK_BLEND_OP_ADD,
 		.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
@@ -1641,8 +1647,8 @@ static void enqueue_triangle(const model2d_tri_t *tri)
    client/etl.c: its 2D polys, its turned pictures with part of their texture,
    its compass map cut round): corners in the 2D layer's units, as a pic's,
    their texture coordinates and colours (packed as R_SetColor's). Alpha
-   blended, not clipped. */
-void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic)
+   blended (R_2D_ADDITIVE: added), not clipped. */
+void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags)
 {
 	model2d_tri_t tri;
 
@@ -1655,7 +1661,7 @@ void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint
 		tri.t[k] = st[k][1];
 		tri.color[k] = color[k];
 	}
-	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE;
+	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE | ((flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0);
 	tri.depth = 0;
 	enqueue_triangle(&tri);
 }

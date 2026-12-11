@@ -999,7 +999,7 @@ void R_RegisterFunctionsGL()
 	R_DrawPic = R_DrawPic_GL;
 	R_DrawStretchPic = R_DrawStretchPic_GL;
 	R_DrawRotatedPic = R_DrawRotatedPic_GL;
-	R_DrawTriangle2D = NULL;    // vkpt's only (Enemy Territory's 2D)
+	R_DrawTriangle2D = NULL;    // vkpt's and d3d12's only (Enemy Territory's 2D)
 	R_DrawStretchSubPic = R_DrawStretchSubPic_GL;
 	// none here: the 2D icons (and a switch from RTX must not keep its hooks)
 	R_DrawModel2D = NULL;

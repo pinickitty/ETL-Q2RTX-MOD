@@ -43,7 +43,7 @@ layout(location = 0) in vec4 color;
 layout(location = 1) in flat uint tex_id;
 layout(location = 2) in vec2 tex_coord;
 layout(location = 3) in flat vec4 tex_rect;
-layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle
+layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive
 layout(location = 5) in flat uint base_id;    // bit 4's base texture
 
 layout(location = 0) out vec4 outColor;
@@ -163,5 +163,7 @@ main()
 		c.rgb *= ui_hdr_nits / 80;
 		c.rgb = apply_saturation_scale(c.rgb, tm_hdr_saturation_scale * 0.01);
 	}
-	outColor = c;
+	// premultiplied (draw.c's blend: ONE, ONE_MINUS_SRC_ALPHA); an additive pic
+	// leaves what is behind it, its light added
+	outColor = vec4(c.rgb * c.a, ((pic_flags & 256u) != 0u) ? 0.0 : c.a);
 }

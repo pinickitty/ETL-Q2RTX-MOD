@@ -156,7 +156,7 @@ static bool create_pipeline(int hdr)
     // vkpt's: straight alpha over, colour and alpha alike
     D3D12_RENDER_TARGET_BLEND_DESC *bl = &pd.BlendState.RenderTarget[0];
     bl->BlendEnable = TRUE;
-    bl->SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    bl->SrcBlend = D3D12_BLEND_ONE;     // premultiplied, as vkpt's (stretch_pic.frag)
     bl->DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
     bl->BlendOp = D3D12_BLEND_OP_ADD;
     bl->SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;

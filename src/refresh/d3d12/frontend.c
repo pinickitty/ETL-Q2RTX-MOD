@@ -1772,7 +1772,7 @@ void d3d12_frontend_register_functions(void)
     R_DrawPic = R_DrawPic_RTX;
     R_DrawStretchPic = R_DrawStretchPic_RTX;
     R_DrawRotatedPic = R_DrawRotatedPic_RTX;
-    R_DrawTriangle2D = NULL;    // vkpt's only (Enemy Territory's 2D)
+    R_DrawTriangle2D = R_DrawTriangle2D_RTX;
     R_DrawStretchSubPic = R_DrawStretchSubPic_RTX;
     // vkpt's models and its 2D queue (draw.c)
     R_DrawModel2D = R_DrawModel2D_RTX;

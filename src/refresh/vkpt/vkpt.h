@@ -1860,7 +1860,7 @@ void R_LightPoint_RTX(const vec3_t origin, vec3_t light);
 void R_SetScale_RTX(float scale);
 void R_DrawStretchPic_RTX(int x, int y, int w, int h, qhandle_t pic);
 void R_DrawRotatedPic_RTX(float cx, float cy, float w, float h, float angle, qhandle_t pic);
-void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic);
+void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags);
 void R_DrawStretchSubPic_RTX(float x, float y, float w, float h,
 	float s1, float t1, float s2, float t2, qhandle_t pic);
 bool R_DrawModel2D_RTX(float x, float y, float w, float h,

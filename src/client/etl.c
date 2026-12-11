@@ -130,6 +130,9 @@ static struct {
     struct {
         char            name[MAX_QPATH];
         qhandle_t       pic;            // 0: none (drawn as nothing), -1: a white fill
+        int             flags;          // R_2D_ADDITIVE: its shader adds its light
+        int             vertex;         // 1: its colour is the SetColor's, 2: its alpha (else tint's)
+        float           tint[4];        // rgbGen / alphaGen const, else 1
     }                   pics[ETL_PICS];
     int                 numpics;
     qhandle_t           white_pic;      // a 1x1 white picture, for fills drawn as triangles
@@ -1299,24 +1302,51 @@ image, in its own order, in place of Quake II's HUD. Its screen is ours
 (r_customwidth/height follow r_config), so its pixels are ours, scaled if
 they differ. A shader's picture is the one its first drawn stage maps (most
 2D shaders have one stage); the white image and shader 0 are fills. Blends
-are all drawn as alpha blends; 2D polys (the command map's) are not drawn.
+other than an additive stage's are drawn as alpha blends.
 
 ===============================================================================
 */
 
-static qhandle_t etl_pic(int shader, const char *name)
+/* The colour a 2D draw takes, as tr_shader.c / tr_shade.c give it: a picture
+   with no script (LIGHTMAP_2D) and a stage with rgbGen / alphaGen vertex take
+   the SetColor's; rgbGen / alphaGen const their constant; any other stage
+   (rgbGen unstated: identity or identityLighting) draws its picture as it is,
+   alpha 1 - the SetColor does not reach it. A wave is taken as 1. */
+static void etl_pic_color(int index, const float in[4], float out[4])
 {
+    if (index < 0) {
+        memcpy(out, in, sizeof(float) * 4);
+        return;
+    }
+    const int vertex = etl.pics[index].vertex;
+    for (int k = 0; k < 4; k++)
+        out[k] = (vertex & (k < 3 ? 1 : 2)) ? in[k] : etl.pics[index].tint[k];
+}
+
+// *index: the cache entry, for etl_pic_color; -1 (the SetColor as it is) when none
+static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_out)
+{
+    *flags = 0;
+    *index_out = -1;
     if (shader <= 0 || !name || !*name || !Q_stricmp(name, "white") || !Q_stricmp(name, "*white"))
         return -1;
     for (int i = 0; i < etl.numpics; i++)
-        if (!Q_stricmp(etl.pics[i].name, name))
+        if (!Q_stricmp(etl.pics[i].name, name)) {
+            *flags = etl.pics[i].flags;
+            *index_out = i;
             return etl.pics[i].pic;
+        }
     if (etl.numpics >= ETL_PICS)
         return 0;
 
     const int index = etl.numpics++;
+    *index_out = index;
     Q_strlcpy(etl.pics[index].name, name, sizeof(etl.pics[index].name));
     etl.pics[index].pic = 0;
+    etl.pics[index].flags = 0;
+    etl.pics[index].vertex = 3;
+    for (int k = 0; k < 4; k++)
+        etl.pics[index].tint[k] = 1.0f;
 
     char map[MAX_QPATH], found[MAX_QPATH], path[MAX_QPATH + 1];
     const q3shader_t *sh = Q3Shader_Find(name);
@@ -1328,6 +1358,16 @@ static qhandle_t etl_pic(int shader, const char *name)
                 st = k;
         if (st < 0)
             return 0;
+        const q3stage_t *stage = &sh->stages[st];
+        if (stage->blend == Q3BLEND_ADD)
+            *flags = etl.pics[index].flags = R_2D_ADDITIVE;
+        const bool rgb_vertex = stage->rgbgen == Q3RGB_LIGHTING;
+        etl.pics[index].vertex = (rgb_vertex ? 1 : 0) |
+            ((stage->alphagen == Q3ALPHAGEN_VERTEX || (stage->alphagen == Q3ALPHAGEN_DEFAULT && rgb_vertex)) ? 2 : 0);
+        if (stage->rgbgen == Q3RGB_CONST)
+            VectorCopy(stage->rgb_const, etl.pics[index].tint);
+        if (stage->alphagen == Q3ALPHAGEN_CONST)
+            etl.pics[index].tint[3] = stage->alpha_const;
         if (sh->stages[st].white)
             return etl.pics[index].pic = -1;
         Q_strlcpy(map, sh->stages[st].map, sizeof(map));
@@ -1356,7 +1396,8 @@ static qhandle_t etl_pic(int shader, const char *name)
     Q_concat(path, sizeof(path), "/", found);
     etl.pics[index].pic = R_RegisterImage(path, IT_PIC, IF_SRGB, NULL);
     if (etl_show->integer > 1)
-        Com_Printf("ET: 2D shader %s -> %s, pic %d\n", name, found, etl.pics[index].pic);
+        Com_Printf("ET: 2D shader %s -> %s, pic %d%s\n", name, found, etl.pics[index].pic,
+                   etl.pics[index].flags & R_2D_ADDITIVE ? ", adds" : "");
     return etl.pics[index].pic;
 }
 
@@ -1381,7 +1422,7 @@ static struct {
 
 // a quad (corners 0..3 round its edge, a parallelogram) with its texture
 // coordinates as two triangles, or cut to etl_mask's circle
-static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color, qhandle_t pic)
+static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color, qhandle_t pic, int flags)
 {
     const uint32_t c[3] = { color, color, color };
 
@@ -1390,8 +1431,8 @@ static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color
         const float st0[3][2] = { { st[0][0], st[0][1] }, { st[1][0], st[1][1] }, { st[2][0], st[2][1] } };
         const float xy1[3][2] = { { p[0][0], p[0][1] }, { p[2][0], p[2][1] }, { p[3][0], p[3][1] } };
         const float st1[3][2] = { { st[0][0], st[0][1] }, { st[2][0], st[2][1] }, { st[3][0], st[3][1] } };
-        R_DrawTriangle2D(xy0, st0, c, pic);
-        R_DrawTriangle2D(xy1, st1, c, pic);
+        R_DrawTriangle2D(xy0, st0, c, pic, flags);
+        R_DrawTriangle2D(xy1, st1, c, pic, flags);
         return;
     }
 
@@ -1421,7 +1462,7 @@ static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color
         const int j = (i + 1) % ETL_MASK_SIDES;
         const float txy[3][2] = { { xy[ETL_MASK_SIDES][0], xy[ETL_MASK_SIDES][1] }, { xy[i][0], xy[i][1] }, { xy[j][0], xy[j][1] } };
         const float tst[3][2] = { { uv[ETL_MASK_SIDES][0], uv[ETL_MASK_SIDES][1] }, { uv[i][0], uv[i][1] }, { uv[j][0], uv[j][1] } };
-        R_DrawTriangle2D(txy, tst, c, pic);
+        R_DrawTriangle2D(txy, tst, c, pic, flags);
     }
 }
 
@@ -1450,7 +1491,11 @@ bool CL_ETL_Draw2D(void)
     etl_mask.on = false;
     for (int i = 0; i < scene->num_draw2d; i++) {
         const ete_draw2d_t *d = &scene->draw2d[i];
-        const qhandle_t pic = etl_pic(d->shader, d->shader_name);
+        int flags, index;
+        const qhandle_t pic = etl_pic(d->shader, d->shader_name, &flags, &index);
+        float col[4], col2[4];
+        etl_pic_color(index, d->color, col);
+        etl_pic_color(index, d->color2, col2);
         const bool mask = etl_mask.on;
 
         etl.draw2d_total++;
@@ -1489,7 +1534,7 @@ bool CL_ETL_Draw2D(void)
                     memcpy(cc.u8, v[idx[n]].rgba, 4);
                     c[n] = cc.u32;
                 }
-                R_DrawTriangle2D(xy, st, c, pic);
+                R_DrawTriangle2D(xy, st, c, pic, flags);
             }
             continue;
         }
@@ -1509,19 +1554,20 @@ bool CL_ETL_Draw2D(void)
             }
             if (g > 0) {
                 const float x0 = d->x * sx, y0 = d->y * sy, x1 = (d->x + d->w) * sx, y1 = (d->y + d->h) * sy;
-                const uint32_t top = etl_pack_color(d->color), bottom = etl_pack_color(d->color2);
+                const uint32_t top = etl_pack_color(col), bottom = etl_pack_color(col2);
                 const float xy0[3][2] = { { x0, y0 }, { x1, y0 }, { x1, y1 } };
                 const float st0[3][2] = { { d->s1, d->t1 }, { d->s2, d->t1 }, { d->s2, d->t2 } };
                 const uint32_t c0[3] = { top, top, bottom };
                 const float xy1[3][2] = { { x0, y0 }, { x1, y1 }, { x0, y1 } };
                 const float st1[3][2] = { { d->s1, d->t1 }, { d->s2, d->t2 }, { d->s1, d->t2 } };
                 const uint32_t c1[3] = { top, bottom, bottom };
-                R_DrawTriangle2D(xy0, st0, c0, g);
-                R_DrawTriangle2D(xy1, st1, c1, g);
+                R_DrawTriangle2D(xy0, st0, c0, g, flags);
+                R_DrawTriangle2D(xy1, st1, c1, g, flags);
                 continue;
             }
         }
-        if (R_DrawTriangle2D && pic > 0 && (d->kind == ETE_2D_ROTATED || mask)) {
+        // turned, cut round or added: as triangles
+        if (R_DrawTriangle2D && pic > 0 && (d->kind == ETE_2D_ROTATED || mask || flags)) {
             // as ET's renderer lays it out (tr_backend.c RB_RotatedPic): a
             // square round the box's centre, its corners the box's
             // half-diagonal out at angle + 0, 1/4, 1/2, 3/4 of a turn
@@ -1541,11 +1587,11 @@ bool CL_ETL_Draw2D(void)
                 p[2][1] = p[3][1] = (d->y + d->h) * sy;
             }
             etl_mask.on = mask;
-            etl_quad2d(p, st, etl_pack_color(d->color), pic);
+            etl_quad2d(p, st, etl_pack_color(col), pic, flags);
             etl_mask.on = false;
             continue;
         }
-        etl_set_color(d->color);
+        etl_set_color(col);
         if (d->kind == ETE_2D_ROTATED) {
             // ET's square round the box's centre (ETE_2D_ROTATED): its first
             // corner, the picture's top left, at angle turns, so the picture
@@ -1560,7 +1606,7 @@ bool CL_ETL_Draw2D(void)
         if (pic < 0) {
             color_t color;
             for (int k = 0; k < 4; k++)
-                color.u8[k] = (uint8_t)(max(0.0f, min(1.0f, d->color[k])) * 255.0f + 0.5f);
+                color.u8[k] = (uint8_t)(max(0.0f, min(1.0f, col[k])) * 255.0f + 0.5f);
             R_ClearColor();
             R_DrawFill32(Q_rint(d->x * sx), Q_rint(d->y * sy), Q_rint((d->x + d->w) * sx) - Q_rint(d->x * sx),
                          Q_rint((d->y + d->h) * sy) - Q_rint(d->y * sy), color.u32);
