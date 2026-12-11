@@ -10,6 +10,13 @@ without the game or any window. The shape of src/doom3/host/d3host.c.
             [-cmd <at> <text>]... [+cmd args]...
     etlhost -seconds 20 +set fs_game legacy_eg +devmap oasis
 
+With bots (3c): Omni-Bot is a server-side fake client, so it needs no network.
+It writes into its own folder (et/user/omni-bot.cfg on its first run), so it
+runs from a copy in the home path, never from an ET: Legacy install:
+
+    etlhost -seconds 60 -cmd 5 "bot maxbots 6" +set fs_game legacy_eg
+            +set omnibot_enable 1 +set omnibot_path <home>/omni-bot +map oasis
+
 -base    fs_basepath: the folder holding etmain/ (and legacy/, legacy_eg/);
          read only. Default: the folder above this program's (Q2RTX-MOD, when
          the program is in Q2RTX-MOD/etlengine/)
