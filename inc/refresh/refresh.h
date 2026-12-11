@@ -864,6 +864,7 @@ extern void    (*R_DrawRotatedPic)(float cx, float cy, float w, float h, float a
 // not clipped; flags R_2D_ADDITIVE: its light added. NULL on renderers without
 // it (vkpt and d3d12 have it)
 #define R_2D_ADDITIVE   1
+#define R_2D_MULTIPLY   2   // what is behind times its grey (a greyscale filter)
 extern void    (*R_DrawTriangle2D)(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags);
 // part of a pic - texture coordinates s1,t1 to s2,t2 (0..1 across the whole
 // image) - stretched over x, y, w, h; floats, so a 640x480 layout scaled to

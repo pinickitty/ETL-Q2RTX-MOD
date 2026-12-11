@@ -1384,8 +1384,11 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
             return 0;
         const q3stage_t *stage = &sh->stages[st];
         bool black;
-        if (etl_stage_blend(stage, &black) == DECAL_ADD)
+        const int blend = etl_stage_blend(stage, &black);
+        if (blend == DECAL_ADD)
             *flags = etl.pics[index].flags = R_2D_ADDITIVE;
+        else if (blend == DECAL_DARKEN)     // blendfunc filter: the binoculars' and scopes' masks
+            *flags = etl.pics[index].flags = R_2D_MULTIPLY;
         const bool rgb_vertex = stage->rgbgen == Q3RGB_LIGHTING;
         etl.pics[index].vertex = (rgb_vertex ? 1 : 0) |
             ((stage->alphagen == Q3ALPHAGEN_VERTEX || (stage->alphagen == Q3ALPHAGEN_DEFAULT && rgb_vertex)) ? 2 : 0);
@@ -1426,7 +1429,8 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
     etl.pics[index].pic = R_RegisterImage(path, IT_PIC, IF_SRGB, NULL);
     if (etl_show->integer > 1)
         Com_Printf("ET: 2D shader %s -> %s, pic %d%s\n", name, found, etl.pics[index].pic,
-                   etl.pics[index].flags & R_2D_ADDITIVE ? ", adds" : "");
+                   etl.pics[index].flags & R_2D_ADDITIVE ? ", adds" :
+                   etl.pics[index].flags & R_2D_MULTIPLY ? ", multiplies" : "");
     return etl.pics[index].pic;
 }
 

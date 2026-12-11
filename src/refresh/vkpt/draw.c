@@ -57,6 +57,10 @@ enum {
 // R_DrawTriangle2D's R_2D_ADDITIVE): the pipeline blends premultiplied colour, so
 // stretch_pic.frag writes its alpha as 0 and the colour times alpha adds
 #define STRETCH_PIC_FLAG_ADDITIVE (1u << 25)
+// multiplies what is behind it by its grey (Enemy Territory's blendfunc filter 2D:
+// the binoculars' and scopes' masks, R_2D_MULTIPLY): stretch_pic.frag writes black
+// at alpha 1 - grey, which the premultiplied blend makes behind * grey
+#define STRETCH_PIC_FLAG_MULTIPLY (1u << 24)
 
 static drawStatic_t draw = {
 	.scale = 1.0f,
@@ -1647,7 +1651,7 @@ static void enqueue_triangle(const model2d_tri_t *tri)
    client/etl.c: its 2D polys, its turned pictures with part of their texture,
    its compass map cut round): corners in the 2D layer's units, as a pic's,
    their texture coordinates and colours (packed as R_SetColor's). Alpha
-   blended (R_2D_ADDITIVE: added), not clipped. */
+   blended (R_2D_ADDITIVE: added; R_2D_MULTIPLY: what is behind times its grey), not clipped. */
 void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags)
 {
 	model2d_tri_t tri;
@@ -1661,7 +1665,8 @@ void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint
 		tri.t[k] = st[k][1];
 		tri.color[k] = color[k];
 	}
-	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE | ((flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0);
+	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE | ((flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0)
+	               | ((flags & R_2D_MULTIPLY) ? STRETCH_PIC_FLAG_MULTIPLY : 0);
 	tri.depth = 0;
 	enqueue_triangle(&tri);
 }

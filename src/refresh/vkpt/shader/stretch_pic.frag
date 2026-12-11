@@ -43,7 +43,7 @@ layout(location = 0) in vec4 color;
 layout(location = 1) in flat uint tex_id;
 layout(location = 2) in vec2 tex_coord;
 layout(location = 3) in flat vec4 tex_rect;
-layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive
+layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive; bit 9: multiply
 layout(location = 5) in flat uint base_id;    // bit 4's base texture
 
 layout(location = 0) out vec4 outColor;
@@ -151,6 +151,12 @@ main()
 			t.rgb = pow(linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))), vec3(ui_hdr_video_gamma));
 
 		c *= t;
+		// multiply (bit 9): what is behind times this grey - black at alpha
+		// 1 - grey through the premultiplied blend (linear, as the blend is)
+		if ((pic_flags & 512u) != 0u) {
+			outColor = vec4(0.0, 0.0, 0.0, clamp(1.0 - dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+			return;
+		}
 	}
 	if(spec_tone_mapping_hdr != 0) {
 		/* The UI as an SDR monitor shows it - the sRGB encode an SDR swapchain does,

@@ -103,11 +103,12 @@ main()
 	base_id       = ~0u;
 	// ~0 is TEXNUM_WHITE, "no texture", and has every bit set - not flags
 	if (sp.tex_handle != ~0u) {
-		tex_id    = sp.tex_handle & 0x01ffffffu;
+		tex_id    = sp.tex_handle & 0x00ffffffu;
 		// bits 30-31 -> 1, 2; bits 28-29 ('mat author's map view) -> 4, 8; bit 27 (its layer) -> 16;
-		// bit 26 (a triangle) -> 128; bit 25 (additive) -> 256
+		// bit 26 (a triangle) -> 128; bit 25 (additive) -> 256; bit 24 (multiply) -> 512
 		pic_flags = (sp.tex_handle >> 30) | (((sp.tex_handle >> 28) & 3u) << 2) | (((sp.tex_handle >> 27) & 1u) << 4)
-		          | (((sp.tex_handle >> 26) & 1u) << 7) | (((sp.tex_handle >> 25) & 1u) << 8);
+		          | (((sp.tex_handle >> 26) & 1u) << 7) | (((sp.tex_handle >> 25) & 1u) << 8)
+		          | (((sp.tex_handle >> 24) & 1u) << 9);
 		if ((pic_flags & 16u) != 0u) {
 			// no tint: the base's handle, and the opacity as given (not raised to 2.4)
 			base_id = sp.color & 0xffffu;
