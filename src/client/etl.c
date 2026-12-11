@@ -131,6 +131,7 @@ static struct {
         qhandle_t       pic;            // 0: none (drawn as nothing), -1: a white fill
     }                   pics[ETL_PICS];
     int                 numpics;
+    qhandle_t           white_pic;      // a 1x1 white picture, for fills drawn as triangles
     int                 draw2d_total, draw2d_skipped;   // etl_show
     int                 num_quads;
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
@@ -197,6 +198,7 @@ static void etl_clear_models(void)
     etl.numskinned = 0;
     etl.numfx = 0;
     etl.numpics = 0;
+    etl.white_pic = 0;
     etl.num_decals_kept = etl.decal_next = 0;
     etl.remap_serial = -1;
     etl.num_remaps = 0;
@@ -1489,6 +1491,34 @@ bool CL_ETL_Draw2D(void)
                 R_DrawTriangle2D(xy, st, c, pic);
             }
             continue;
+        }
+        if (R_DrawTriangle2D && d->kind == ETE_2D_GRADIENT) {
+            // its top corners the colour set, its bottom ones the gradient's
+            // (tr_backend.c RB_StretchPicGradient; gradient_type is not used)
+            qhandle_t g = pic;
+            if (g < 0) {
+                if (!etl.white_pic) {
+                    byte *white = Z_Malloc(4);
+                    memset(white, 255, 4);
+                    etl.white_pic = R_RegisterRawImage("**etl_white**", 1, 1, white, IT_PIC, IF_NO_MIPMAPS);
+                    if (!etl.white_pic)
+                        Z_Free(white);
+                }
+                g = etl.white_pic;
+            }
+            if (g > 0) {
+                const float x0 = d->x * sx, y0 = d->y * sy, x1 = (d->x + d->w) * sx, y1 = (d->y + d->h) * sy;
+                const uint32_t top = etl_pack_color(d->color), bottom = etl_pack_color(d->color2);
+                const float xy0[3][2] = { { x0, y0 }, { x1, y0 }, { x1, y1 } };
+                const float st0[3][2] = { { d->s1, d->t1 }, { d->s2, d->t1 }, { d->s2, d->t2 } };
+                const uint32_t c0[3] = { top, top, bottom };
+                const float xy1[3][2] = { { x0, y0 }, { x1, y1 }, { x0, y1 } };
+                const float st1[3][2] = { { d->s1, d->t1 }, { d->s2, d->t2 }, { d->s1, d->t2 } };
+                const uint32_t c1[3] = { top, bottom, bottom };
+                R_DrawTriangle2D(xy0, st0, c0, g);
+                R_DrawTriangle2D(xy1, st1, c1, g);
+                continue;
+            }
         }
         if (R_DrawTriangle2D && pic > 0 && (d->kind == ETE_2D_ROTATED || mask)) {
             // as ET's renderer lays it out (tr_backend.c RB_RotatedPic): a
