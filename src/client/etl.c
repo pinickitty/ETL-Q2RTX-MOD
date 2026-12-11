@@ -94,6 +94,8 @@ static struct {
     void                *library;
     const ete_export_t  *api;
     char                map[MAX_QPATH];
+    char                following[MAX_QPATH];   // a map ET's game went to that ours is loading
+    unsigned            following_since;
     unsigned            start_ms;   // cls.realtime at its map's start
     int                 script_next;    // etl_script items done
     int                 world_serial;
@@ -341,6 +343,15 @@ void CL_ETL_MapLoaded(void)
         return;
 
     name = cl.mapname + 3;
+    // the map ET's game went to by itself (etl_follow_world): it is there
+    if (etl.state == ETL_RUNNING && etl.following[0] && !Q_stricmp(name, etl.following)) {
+        etl.following[0] = 0;
+        Q_strlcpy(etl.map, name, sizeof(etl.map));
+        etl.active = true;
+        etl.have_view = false;
+        return;
+    }
+    etl.following[0] = 0;
     if (etl.state == ETL_OFF) {
         if (!etl_start(name))
             return;
@@ -361,6 +372,8 @@ void CL_ETL_MapLoaded(void)
 
 void CL_ETL_Disconnect(void)
 {
+    if (etl.following[0])
+        return;     // ours is changing map to follow ET's game
     if (etl.state == ETL_RUNNING && etl.active)
         etl.api->command("disconnect");
     etl.active = false;
@@ -415,6 +428,32 @@ static void etl_run_script(void)
 static bool etl_has_input(void);
 static void etl_release_keys(void);
 
+/* ET's game went to another map by itself (the next one of its campaign or
+   rotation, one picked in its menus): ours follows, and the engine is left
+   as it is (CL_ETL_MapLoaded, CL_ETL_Disconnect). */
+static void etl_follow_world(void)
+{
+    const ete_scene_t *scene = etl.api->scene();
+    char name[MAX_QPATH];
+
+    if (etl.following[0] && cls.realtime - etl.following_since > 30000) {
+        Com_EPrintf("ET: our map et/%s did not load; not following\n", etl.following);
+        etl.following[0] = 0;
+    }
+    if (!scene || !scene->world || !scene->world[0] || etl.following[0] || !etl.map[0])
+        return;
+    const char *base = scene->world;
+    if (!Q_strncasecmp(base, "maps/", 5))
+        base += 5;
+    COM_StripExtension(name, base, sizeof(name));
+    if (!name[0] || !Q_stricmp(name, etl.map))
+        return;
+    Com_Printf("ET: its game went to %s: following it\n", name);
+    Q_strlcpy(etl.following, name, sizeof(etl.following));
+    etl.following_since = cls.realtime;
+    Cbuf_AddText(&cmd_buffer, va("map et/%s\n", name));
+}
+
 void CL_ETL_Frame(void)
 {
     if (!CL_ETL_Active())
@@ -432,7 +471,13 @@ void CL_ETL_Frame(void)
             Com_Printf("ET: the engine quit\n");
         etl.state = ETL_DEAD;
         etl.active = false;
+        // its menu's Exit (or a fatal error): this map is over too - it
+        // cannot be started again in this run (etlengine.h)
+        if (etl_draw2d->integer)
+            Cbuf_AddText(&cmd_buffer, "disconnect\n");
+        return;
     }
+    etl_follow_world();
 }
 
 /*
