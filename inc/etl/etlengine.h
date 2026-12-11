@@ -30,7 +30,7 @@ extern "C" {
 // version 3 (4b, 2026-12-11): keys and the mouse.
 // version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals).
 // version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
-#define ETE_API_VERSION     5
+#define ETE_API_VERSION     6
 
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
@@ -83,6 +83,13 @@ typedef struct ete_export_s {
     // a key, a character or a mouse move, as the engine's own input layer
     // would have queued it (ete_input_t below); used at the next frame()
     void        (*input)(const struct ete_input_s *in);
+
+    // version 6:
+    // a picture ET's renderer made in memory, not from a file - its fonts'
+    // glyph pages, "fonts/<font>_<n>_<size>_scalable.tga", that 2D calls
+    // draw text with: 1 and its size and RGBA pixels (kept until shutdown),
+    // or 0 if no picture of that name was made
+    int         (*image_pixels)(const char *name, int *width, int *height, const unsigned char **rgba);
 } ete_export_t;
 
 /* ---- version 3: input ----
@@ -362,7 +369,39 @@ typedef struct ete_scene_s {
     struct {
         int     entities, polys, poly_buffers, lights, coronas, decals;
     } ref;
+
+    // version 6: the 2D calls (ete_draw2d_t), on a screen this size
+    int         screen_width, screen_height;
+    int         num_draw2d;
+    const struct ete_draw2d_s *draw2d;
+    int         num_draw2d_verts;
+    const ete_poly_vert_t *draw2d_verts;
+    int         dropped_draw2d;
 } ete_scene_t;
+
+// version 6: a 2D call of the frame (the client's console, cgame's HUD, the
+// ui's menus), in the order made, in the client's screen pixels
+// (ete_scene_t.screen_width x screen_height). color is the SetColor in force.
+#define ETE_2D_PIC          0   // DrawStretchPic: x y w h, s1 t1 s2 t2
+#define ETE_2D_ROTATED      1   // DrawRotatedPic: as ET's renderer draws it, a
+                                // square round the box's centre, corners at
+                                // angle (turns) + 0, 1/4, 1/2, 3/4 of a turn
+                                // from it, the box's half-diagonal out
+#define ETE_2D_GRADIENT     2   // DrawStretchPicGradient: color2, gradient_type
+#define ETE_2D_POLYS        3   // Add2dPolys: num_verts in draw2d_verts (xyz[0..1] on screen)
+typedef struct ete_draw2d_s {
+    int         kind;                   // ETE_2D_*
+    int         shader;                 // 0: white
+    const char  *shader_name;
+    float       x, y, w, h;
+    float       s1, t1, s2, t2;
+    float       angle;
+    float       color[4];
+    float       color2[4];
+    int         gradient_type;
+    int         first_vert, num_verts;
+    int         view;                   // the views made before it (it is over views[0 .. view-1])
+} ete_draw2d_t;
 
 // etlengine.dll's one export; NULL if the api_version is not this one. The
 // engine keeps the import pointer: it must live as long as the engine does.

@@ -29,7 +29,8 @@
  *   LerpTag               a query; remembered, so an entity put where a tag
  *                         query put it is known to hang on that tag
  * Two scenes: the one being built and the one published, swapped at EndFrame.
- * The 2D calls are not captured yet (Step 5).
+ *   SetColor, DrawStretchPic, DrawRotatedPic, DrawStretchPicGradient,
+ *   Add2dPolys            the 2D calls (version 6), in order
  */
 
 #include "../qcommon/q_shared.h"            /* ET: Legacy src/qcommon, through src/sys on the include path */
@@ -46,6 +47,7 @@ const char *ETE_R_AssetName(int kind, int handle);
 void ETE_R_Sun(float color[3], float dir[3]);
 int ETE_R_MDMBones(const refEntity_t *refent, float (*out)[12], int max);
 void ETE_R_SceneCounts(int out[6]);
+void ETE_R_ScreenSize(int *width, int *height);
 
 static refexport_t ete_gl1;     /* GL1's table, as it gave it */
 static refexport_t ete_re;      /* what the client calls */
@@ -64,6 +66,8 @@ static refexport_t ete_re;      /* what the client calls */
 #define ETE_MAX_TAGS        2048
 #define ETE_MAX_REMAPS      256
 #define ETE_MAX_DECALS      256
+#define ETE_MAX_DRAW2D      16384
+#define ETE_MAX_DRAW2D_VERTS 16384
 
 typedef struct
 {
@@ -88,6 +92,9 @@ typedef struct
 	short           entity_tag[ETE_MAX_ENTITIES];   /* the tag query an entity matched, -1 none */
 	ete_decal_t     decals[ETE_MAX_DECALS];
 	int             num_decals;
+	ete_draw2d_t    draw2d[ETE_MAX_DRAW2D];
+	ete_poly_vert_t draw2d_verts[ETE_MAX_DRAW2D_VERTS];
+	int             num_draw2d, num_draw2d_verts, dropped_draw2d;
 	int             num_views, num_entities, num_bones, num_polys, num_verts, num_indexes;
 	int             num_lights, num_coronas, num_fog_calls, num_tags;
 	/* what the next view starts at (GL1's r_firstScene*) */
@@ -126,6 +133,7 @@ static void ETE_ResetFrame(ete_frame_t *f)
 	f->num_views        = f->num_entities = f->num_bones = f->num_polys = f->num_verts = f->num_indexes = 0;
 	f->num_lights       = f->num_coronas = f->num_fog_calls = f->num_tags = 0;
 	f->num_decals       = 0;
+	f->num_draw2d       = f->num_draw2d_verts = f->dropped_draw2d = 0;
 	f->first_entity     = f->first_poly = f->first_light = f->first_corona = 0;
 	f->dropped_entities = f->dropped_polys = f->dropped_bones = 0;
 }
@@ -196,6 +204,12 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->dropped_bones    = f->dropped_bones;
 	s->num_decals       = f->num_decals;
 	s->decals           = f->decals;
+	ETE_R_ScreenSize(&s->screen_width, &s->screen_height);
+	s->num_draw2d       = f->num_draw2d;
+	s->draw2d           = f->draw2d;
+	s->num_draw2d_verts = f->num_draw2d_verts;
+	s->draw2d_verts     = f->draw2d_verts;
+	s->dropped_draw2d   = f->dropped_draw2d;
 	{
 		int ref[6];
 
@@ -489,6 +503,120 @@ static void ETE_AddCoronaToScene(const vec3_t org, float r, float g, float b, fl
 	ete_gl1.AddCoronaToScene(org, r, g, b, scale, id, visible);
 }
 
+/* ---- the 2D calls (version 6): kept in order, GL1 gets them too ---- */
+
+static float ete_color2d[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+static void ETE_SetColor(const float *rgba)
+{
+	if (rgba)
+	{
+		Vector4Copy(rgba, ete_color2d);
+	}
+	else
+	{
+		Vector4Set(ete_color2d, 1.0f, 1.0f, 1.0f, 1.0f);
+	}
+	ete_gl1.SetColor(rgba);
+}
+
+static ete_draw2d_t *ETE_New2D(int kind, float x, float y, float w, float h, float s1, float t1, float s2, float t2,
+                               qhandle_t hShader)
+{
+	ete_frame_t  *f = &ete_frames[ete_building];
+	ete_draw2d_t *d;
+
+	if (f->num_draw2d >= ETE_MAX_DRAW2D)
+	{
+		f->dropped_draw2d++;
+		return NULL;
+	}
+	d = &f->draw2d[f->num_draw2d++];
+	Com_Memset(d, 0, sizeof(*d));
+	d->kind        = kind;
+	d->shader      = hShader;
+	d->shader_name = ETE_Name(ETE_ASSET_SHADER, hShader);
+	d->x           = x;
+	d->y           = y;
+	d->w           = w;
+	d->h           = h;
+	d->s1          = s1;
+	d->t1          = t1;
+	d->s2          = s2;
+	d->t2          = t2;
+	Vector4Copy(ete_color2d, d->color);
+	d->view = f->num_views;
+	return d;
+}
+
+static void ETE_DrawStretchPic(float x, float y, float w, float h, float s1, float t1, float s2, float t2, qhandle_t hShader)
+{
+	ETE_New2D(ETE_2D_PIC, x, y, w, h, s1, t1, s2, t2, hShader);
+	ete_gl1.DrawStretchPic(x, y, w, h, s1, t1, s2, t2, hShader);
+}
+
+static void ETE_DrawRotatedPic(float x, float y, float w, float h, float s1, float t1, float s2, float t2, qhandle_t hShader,
+                               float angle)
+{
+	ete_draw2d_t *d = ETE_New2D(ETE_2D_ROTATED, x, y, w, h, s1, t1, s2, t2, hShader);
+
+	if (d)
+	{
+		d->angle = angle;
+	}
+	ete_gl1.DrawRotatedPic(x, y, w, h, s1, t1, s2, t2, hShader, angle);
+}
+
+static void ETE_DrawStretchPicGradient(float x, float y, float w, float h, float s1, float t1, float s2, float t2,
+                                       qhandle_t hShader, const float *gradientColor, int gradientType)
+{
+	ete_draw2d_t *d = ETE_New2D(ETE_2D_GRADIENT, x, y, w, h, s1, t1, s2, t2, hShader);
+
+	if (d)
+	{
+		if (gradientColor)
+		{
+			Vector4Copy(gradientColor, d->color2);
+		}
+		d->gradient_type = gradientType;
+	}
+	ete_gl1.DrawStretchPicGradient(x, y, w, h, s1, t1, s2, t2, hShader, gradientColor, gradientType);
+}
+
+static void ETE_Add2dPolys(polyVert_t *polys, int numverts, qhandle_t hShader)
+{
+	ete_frame_t *f = &ete_frames[ete_building];
+
+	if (polys && numverts >= 3)
+	{
+		if (f->num_draw2d_verts + numverts > ETE_MAX_DRAW2D_VERTS)
+		{
+			f->dropped_draw2d++;
+		}
+		else
+		{
+			ete_draw2d_t *d = ETE_New2D(ETE_2D_POLYS, 0, 0, 0, 0, 0, 0, 0, 0, hShader);
+			int          i;
+
+			if (d)
+			{
+				d->first_vert = f->num_draw2d_verts;
+				d->num_verts  = numverts;
+				for (i = 0; i < numverts; i++)
+				{
+					ete_poly_vert_t *v = &f->draw2d_verts[f->num_draw2d_verts++];
+
+					VectorCopy(polys[i].xyz, v->xyz);
+					v->st[0] = polys[i].st[0];
+					v->st[1] = polys[i].st[1];
+					Com_Memcpy(v->rgba, polys[i].modulate, 4);
+				}
+			}
+		}
+	}
+	ete_gl1.Add2dPolys(polys, numverts, hShader);
+}
+
 /* a projected decal (version 4): kept as asked, GL1 projects it too */
 static void ETE_ProjectDecal(qhandle_t hShader, int numPoints, vec3_t *points, vec4_t projection, vec4_t color,
                              int lifeTime, int fadeTime)
@@ -713,5 +841,10 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	ete_re.RemapShader          = ETE_RemapShader;
 	ete_re.LerpTag              = ETE_LerpTag;
 	ete_re.ProjectDecal         = ETE_ProjectDecal;
+	ete_re.SetColor             = ETE_SetColor;
+	ete_re.DrawStretchPic       = ETE_DrawStretchPic;
+	ete_re.DrawRotatedPic       = ETE_DrawRotatedPic;
+	ete_re.DrawStretchPicGradient = ETE_DrawStretchPicGradient;
+	ete_re.Add2dPolys           = ETE_Add2dPolys;
 	return &ete_re;
 }

@@ -161,3 +161,77 @@ void ETE_R_SceneCounts(int out[6])
 	out[4] = r_numcoronas;
 	out[5] = r_numDecalProjectors;
 }
+
+/* the screen the client draws its 2D on (version 6) */
+void ETE_R_ScreenSize(int *width, int *height)
+{
+	*width  = glConfig.vidWidth;
+	*height = glConfig.vidHeight;
+}
+
+/* ETE TR_FONT (version 6): the fonts' glyph pages, which tr_font.c makes in
+ * memory, kept for the host (export image_pixels) */
+#define ETE_MAX_FONT_IMAGES 128
+
+typedef struct
+{
+	char name[MAX_QPATH];
+	int  width, height;
+	byte *rgba;
+} ete_font_image_t;
+
+static ete_font_image_t ete_font_images[ETE_MAX_FONT_IMAGES];
+static int              ete_num_font_images;
+
+image_t *ETE_R_CreateFontImage(const char *name, const byte *pic, int width, int height, qboolean mipmap,
+                               qboolean allowPicmip, int wrapClampMode)
+{
+	if (name && pic && width > 0 && height > 0 && width <= 4096 && height <= 4096)
+	{
+		ete_font_image_t *f = NULL;
+		int              i;
+
+		for (i = 0; i < ete_num_font_images; i++)
+		{
+			if (!Q_stricmp(ete_font_images[i].name, name))
+			{
+				f = &ete_font_images[i];
+				free(f->rgba);
+				break;
+			}
+		}
+		if (!f && ete_num_font_images < ETE_MAX_FONT_IMAGES)
+		{
+			f = &ete_font_images[ete_num_font_images++];
+		}
+		if (f)
+		{
+			Q_strncpyz(f->name, name, sizeof(f->name));
+			f->width  = width;
+			f->height = height;
+			f->rgba   = (byte *)malloc((size_t)width * height * 4);
+			if (f->rgba)
+			{
+				Com_Memcpy(f->rgba, pic, (size_t)width * height * 4);
+			}
+		}
+	}
+	return R_CreateImage(name, pic, width, height, mipmap, allowPicmip, wrapClampMode);
+}
+
+int ETE_R_ImagePixels(const char *name, int *width, int *height, const unsigned char **rgba)
+{
+	int i;
+
+	for (i = 0; name && i < ete_num_font_images; i++)
+	{
+		if (ete_font_images[i].rgba && !Q_stricmp(ete_font_images[i].name, name))
+		{
+			*width  = ete_font_images[i].width;
+			*height = ete_font_images[i].height;
+			*rgba   = ete_font_images[i].rgba;
+			return 1;
+		}
+	}
+	return 0;
+}

@@ -4475,7 +4475,11 @@ static void SCR_Draw2D(void)
 
     // Doom 3's game draws its own 2D over its view - HUD, crosshair, PDA
     // (doom3.c); the crosshair has its own color and alpha
-    if (!CL_D3_DrawScreen(scr.hud_width, scr.hud_height))
+    // ET's game draws its own 2D - HUD, crosshair, menus, console (etl.c)
+    const bool etl_2d = CL_ETL_Draw2D();
+    if (etl_2d)
+        R_SetScale(scr.hud_scale);
+    else if (!CL_D3_DrawScreen(scr.hud_width, scr.hud_height))
         SCR_DrawCrosshair();
 
     // photo mode over the Quake III podium (ui/q3sp.c): nothing but photo mode's
@@ -4492,7 +4496,7 @@ static void SCR_Draw2D(void)
     R_SetAlpha(Cvar_ClampValue(scr_alpha, 0, 1));
 
     // Doom 3's game (doom3.c) is not Quake II's: none of its HUD
-    if (CL_D3_Active())
+    if (CL_D3_Active() || etl_2d)
         goto d3_game;
 
     SCR_DrawDamageIndicators();

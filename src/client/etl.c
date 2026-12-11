@@ -71,6 +71,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
+static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
 typedef enum {
@@ -82,6 +83,7 @@ typedef enum {
 #define ETL_MODEL_CACHE     4096    // ET model handles
 #define ETL_MAX_JOINTS      32768   // a frame's bones, all bodies
 #define ETL_SKINNED_CACHE   1024
+#define ETL_PICS            1024    // ET's 2D shaders' pictures
 #define ETL_FX_SHADERS      1024    // shaders its effects drew with
 #define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
 #define ETL_MAX_DECALS      1024    // marks kept (the oldest go first)
@@ -122,6 +124,12 @@ static struct {
         float       alpha_const;
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
+    struct {
+        char            name[MAX_QPATH];
+        qhandle_t       pic;            // 0: none (drawn as nothing), -1: a white fill
+    }                   pics[ETL_PICS];
+    int                 numpics;
+    int                 draw2d_total, draw2d_skipped;   // etl_show
     int                 num_quads;
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
@@ -186,6 +194,7 @@ static void etl_clear_models(void)
     memset(etl.models, 0, sizeof(etl.models));
     etl.numskinned = 0;
     etl.numfx = 0;
+    etl.numpics = 0;
     etl.num_decals_kept = etl.decal_next = 0;
     etl.remap_serial = -1;
     etl.num_remaps = 0;
@@ -1223,6 +1232,134 @@ void CL_ETL_RenderView(void)
 
 // V_RenderView, after the refdef is filled: ET's camera sees every area
 // (ours follows Quake II's player, elsewhere) and is under water as ET says
+/*
+===============================================================================
+
+ET's 2D (Step 5): what its client drew on the screen this frame - the
+console, cgame's HUD and crosshair, the ui's menus - over the path-traced
+image, in its own order, in place of Quake II's HUD. Its screen is ours
+(r_customwidth/height follow r_config), so its pixels are ours, scaled if
+they differ. A shader's picture is the one its first drawn stage maps (most
+2D shaders have one stage); the white image and shader 0 are fills. Blends
+are all drawn as alpha blends; 2D polys (the command map's) are not drawn.
+
+===============================================================================
+*/
+
+static qhandle_t etl_pic(int shader, const char *name)
+{
+    if (shader <= 0 || !name || !*name || !Q_stricmp(name, "white") || !Q_stricmp(name, "*white"))
+        return -1;
+    for (int i = 0; i < etl.numpics; i++)
+        if (!Q_stricmp(etl.pics[i].name, name))
+            return etl.pics[i].pic;
+    if (etl.numpics >= ETL_PICS)
+        return 0;
+
+    const int index = etl.numpics++;
+    Q_strlcpy(etl.pics[index].name, name, sizeof(etl.pics[index].name));
+    etl.pics[index].pic = 0;
+
+    char map[MAX_QPATH], found[MAX_QPATH], path[MAX_QPATH + 1];
+    const q3shader_t *sh = Q3Shader_Find(name);
+    Q_strlcpy(map, name, sizeof(map));      // an implicit shader: its own picture
+    if (sh) {
+        int st = -1;
+        for (int k = 0; st < 0 && k < sh->num_stages; k++)
+            if (!sh->stages[k].lightmap && sh->stages[k].map[0])
+                st = k;
+        if (st < 0)
+            return 0;
+        if (sh->stages[st].white)
+            return etl.pics[index].pic = -1;
+        Q_strlcpy(map, sh->stages[st].map, sizeof(map));
+    }
+    // a picture ET's renderer made in memory: its fonts' glyph pages
+    int width, height;
+    const unsigned char *rgba;
+    if (etl.api->image_pixels(map, &width, &height, &rgba)) {
+        const size_t size = (size_t)width * height * 4;
+        byte *pixels = Z_Malloc(size);
+        memcpy(pixels, rgba, size);
+        etl.pics[index].pic = R_RegisterRawImage(va("**etl**/%s", map), width, height, pixels, IT_PIC,
+                                                 IF_SRGB | IF_NO_MIPMAPS);
+        if (!etl.pics[index].pic)
+            Z_Free(pixels);
+        if (etl_show->integer > 1)
+            Com_Printf("ET: 2D shader %s -> ET's %dx%d picture, pic %d\n", name, width, height, etl.pics[index].pic);
+        return etl.pics[index].pic;
+    }
+    if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
+        !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found))) {
+        if (etl_show->integer > 1)
+            Com_Printf("ET: 2D shader %s: no picture %s\n", name, map);
+        return 0;
+    }
+    Q_concat(path, sizeof(path), "/", found);
+    etl.pics[index].pic = R_RegisterImage(path, IT_PIC, IF_SRGB, NULL);
+    if (etl_show->integer > 1)
+        Com_Printf("ET: 2D shader %s -> %s, pic %d\n", name, found, etl.pics[index].pic);
+    return etl.pics[index].pic;
+}
+
+static void etl_set_color(const float c[4])
+{
+    color_t color;
+    for (int i = 0; i < 4; i++)
+        color.u8[i] = (uint8_t)(max(0.0f, min(1.0f, c[i])) * 255.0f + 0.5f);
+    R_SetColor(color.u32);
+}
+
+// true: ET's 2D was drawn (Quake II's HUD is not)
+bool CL_ETL_Draw2D(void)
+{
+    if (!CL_ETL_Active() || !etl_draw2d->integer)
+        return false;
+    const ete_scene_t *scene = etl.api->scene();
+    if (!scene || scene->screen_width <= 0 || scene->screen_height <= 0)
+        return true;
+
+    const float sx = (float)r_config.width / scene->screen_width;
+    const float sy = (float)r_config.height / scene->screen_height;
+
+    R_SetScale(1.0f);
+    R_SetAlphaScale(1.0f);
+    for (int i = 0; i < scene->num_draw2d; i++) {
+        const ete_draw2d_t *d = &scene->draw2d[i];
+        const qhandle_t pic = etl_pic(d->shader, d->shader_name);
+
+        etl.draw2d_total++;
+        if (!pic || d->kind == ETE_2D_POLYS) {
+            etl.draw2d_skipped++;
+            continue;
+        }
+        etl_set_color(d->color);
+        if (d->kind == ETE_2D_ROTATED) {
+            // ET's square round the box's centre (ETE_2D_ROTATED): its first
+            // corner, the picture's top left, at angle turns, so the picture
+            // is turned 3/8 of a turn past that, clockwise on the screen
+            const float cx = (d->x + d->w * 0.5f) * sx, cy = (d->y + d->h * 0.5f) * sy;
+            const float side = sqrtf(d->w * d->w + d->h * d->h) * 0.70710678f;
+            const float angle = d->angle * 2.0f * M_PI + 0.75f * M_PI;
+            if (pic > 0)
+                R_DrawRotatedPic(cx, cy, side * sx, side * sy, angle, pic);
+            continue;
+        }
+        if (pic < 0) {
+            color_t color;
+            for (int k = 0; k < 4; k++)
+                color.u8[k] = (uint8_t)(max(0.0f, min(1.0f, d->color[k])) * 255.0f + 0.5f);
+            R_ClearColor();
+            R_DrawFill32(Q_rint(d->x * sx), Q_rint(d->y * sy), Q_rint((d->x + d->w) * sx) - Q_rint(d->x * sx),
+                         Q_rint((d->y + d->h) * sy) - Q_rint(d->y * sy), color.u32);
+            continue;
+        }
+        R_DrawStretchSubPic(d->x * sx, d->y * sy, d->w * sx, d->h * sy, d->s1, d->t1, d->s2, d->t2, pic);
+    }
+    R_ClearColor();
+    return true;
+}
+
 void CL_ETL_FixRefdef(void)
 {
     if (!CL_ETL_Active() || !etl.have_view)
@@ -1251,6 +1388,7 @@ void CL_ETL_Init(void)
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
+    etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);

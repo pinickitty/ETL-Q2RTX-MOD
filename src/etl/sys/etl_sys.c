@@ -232,6 +232,8 @@ const char *ETE_AssetName(int kind, int handle);
 int ETE_ModelType(int handle);
 /* version 3: sys/etl_input.c */
 void ETE_Input(const ete_input_t *in);
+/* version 6: sys/etl_tr_access.c */
+int ETE_R_ImagePixels(const char *name, int *width, int *height, const unsigned char **rgba);
 
 static const ete_export_t ete_export =
 {
@@ -246,6 +248,7 @@ static const ete_export_t ete_export =
 	ETE_AssetName,
 	ETE_ModelType,
 	ETE_Input,
+	ETE_R_ImagePixels,
 };
 
 __declspec(dllexport) const ete_export_t *ETE_GetAPI(const ete_import_t *import)
