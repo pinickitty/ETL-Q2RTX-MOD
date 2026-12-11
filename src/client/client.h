@@ -1669,6 +1669,8 @@ void CL_ETL_Frame(void);            // before the screen is drawn
 void CL_ETL_RenderView(void);       // V_RenderView: its camera and entities
 void CL_ETL_FixRefdef(void);        // ...and after the refdef is filled
 bool CL_ETL_Active(void);
+bool CL_ETL_KeyEvent(unsigned key, bool down);   // Key_Event: true if ET's game took it
+bool CL_ETL_MouseMove(int dx, int dy);          // CL_MouseMove: the same
 
 //
 // doom3.c - Doom 3's own game (the Doom 3 DLLs) on Doom 3 maps

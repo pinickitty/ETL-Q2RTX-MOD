@@ -26,8 +26,9 @@ reordered or retyped.
 extern "C" {
 #endif
 
-// version 1 (3a): start, run, stop. version 2 (4a, 2026-12-11): the scene
-#define ETE_API_VERSION     2
+// version 1 (3a): start, run, stop. version 2 (4a, 2026-12-11): the scene.
+// version 3 (4b, 2026-12-11): keys and the mouse
+#define ETE_API_VERSION     3
 
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
@@ -46,6 +47,7 @@ typedef struct ete_import_s {
 #define ETE_FATAL       (-1)        // a fatal error: error() says it; the engine is dead
 
 struct ete_scene_s;                 // version 2, below
+struct ete_input_s;                 // version 3, below
 
 typedef struct ete_export_s {
     int         api_version;        // ETE_API_VERSION
@@ -74,7 +76,49 @@ typedef struct ete_export_s {
     const char  *(*asset_name)(int kind, int handle);
     // a model handle's kind: ETE_MODEL_*
     int         (*model_type)(int handle);
+
+    // version 3:
+    // a key, a character or a mouse move, as the engine's own input layer
+    // would have queued it (ete_input_t below); used at the next frame()
+    void        (*input)(const struct ete_input_s *in);
 } ete_export_t;
+
+/* ---- version 3: input ----
+
+Keys are ETE_K_* or, for the keys that type them, the lower-case ASCII
+character (32..126). The engine binds them as ET does (its own config). */
+
+#define ETE_INPUT_KEY       0       // key, down
+#define ETE_INPUT_CHAR      1       // key = a typed character (for its menus and console)
+#define ETE_INPUT_MOUSE     2       // dx, dy: raw counts
+
+#define ETE_K_TAB           9
+#define ETE_K_ENTER         13
+#define ETE_K_ESCAPE        27
+#define ETE_K_SPACE         32
+#define ETE_K_BACKSPACE     127
+#define ETE_K_FIRST_SPECIAL 256
+enum {
+    ETE_K_UPARROW = ETE_K_FIRST_SPECIAL, ETE_K_DOWNARROW, ETE_K_LEFTARROW, ETE_K_RIGHTARROW,
+    ETE_K_ALT, ETE_K_CTRL, ETE_K_SHIFT, ETE_K_RALT, ETE_K_RCTRL, ETE_K_RSHIFT,
+    ETE_K_INS, ETE_K_DEL, ETE_K_PGDN, ETE_K_PGUP, ETE_K_HOME, ETE_K_END,
+    ETE_K_F1, ETE_K_F2, ETE_K_F3, ETE_K_F4, ETE_K_F5, ETE_K_F6, ETE_K_F7, ETE_K_F8, ETE_K_F9, ETE_K_F10,
+    ETE_K_F11, ETE_K_F12,
+    ETE_K_KP_HOME, ETE_K_KP_UPARROW, ETE_K_KP_PGUP, ETE_K_KP_LEFTARROW, ETE_K_KP_5, ETE_K_KP_RIGHTARROW,
+    ETE_K_KP_END, ETE_K_KP_DOWNARROW, ETE_K_KP_PGDN, ETE_K_KP_ENTER, ETE_K_KP_INS, ETE_K_KP_DEL,
+    ETE_K_KP_SLASH, ETE_K_KP_MINUS, ETE_K_KP_PLUS, ETE_K_KP_STAR,
+    ETE_K_CAPSLOCK, ETE_K_PAUSE,
+    ETE_K_MOUSE1, ETE_K_MOUSE2, ETE_K_MOUSE3, ETE_K_MOUSE4, ETE_K_MOUSE5,
+    ETE_K_MWHEELDOWN, ETE_K_MWHEELUP,
+    ETE_K_LAST
+};
+
+typedef struct ete_input_s {
+    int         kind;               // ETE_INPUT_*
+    int         key;
+    int         down;               // ETE_INPUT_KEY: 1 pressed, 0 released
+    int         dx, dy;             // ETE_INPUT_MOUSE
+} ete_input_t;
 
 /* ---- version 2: the scene ----
 

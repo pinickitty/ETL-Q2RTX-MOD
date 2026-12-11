@@ -230,6 +230,8 @@ const struct ete_scene_s *ETE_Scene(void);
 int ETE_AssetCount(int kind);
 const char *ETE_AssetName(int kind, int handle);
 int ETE_ModelType(int handle);
+/* version 3: sys/etl_input.c */
+void ETE_Input(const ete_input_t *in);
 
 static const ete_export_t ete_export =
 {
@@ -243,6 +245,7 @@ static const ete_export_t ete_export =
 	ETE_AssetCount,
 	ETE_AssetName,
 	ETE_ModelType,
+	ETE_Input,
 };
 
 __declspec(dllexport) const ete_export_t *ETE_GetAPI(const ete_import_t *import)

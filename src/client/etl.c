@@ -42,8 +42,8 @@ read or written.
 
 What is not drawn yet, and counted (etl_show 1): sprites, polys (marks,
 smoke), beams, a model drawn whole with one shader (custom_shader: ET's
-highlight and invisibility passes). Nor is there input yet: ET's camera is
-moved by its own commands (etl, etl_script: setviewpos, follow).
+highlight and invisibility passes). Keys and the mouse go to ET's game while it
+plays (INPUT below); its HUD and menus are not drawn yet.
 
 etl_script runs ET console commands at times after its map started, for
 headless checks: "<seconds> <command>|<seconds> <command>..."; a command that
@@ -68,6 +68,7 @@ static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
 static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
+static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 
 typedef enum {
     ETL_OFF,        // never started
@@ -104,6 +105,10 @@ static struct {
     int                 view_rdflags;
     int                 screen_w, screen_h;     // ET's screen: ours, when it started
     unsigned            limbo_since, limbo_closed;  // cls.realtime: only its limbo camera drawn since; closed at
+
+    // keys passed down and not yet let go (released when input goes elsewhere)
+    byte                held[256];
+    bool                any_held;
 
     // etl_show
     unsigned            show_time;
@@ -332,12 +337,17 @@ static void etl_run_script(void)
     }
 }
 
+static bool etl_has_input(void);
+static void etl_release_keys(void);
+
 void CL_ETL_Frame(void)
 {
     if (!CL_ETL_Active())
         return;
 
     etl_run_script();
+    if (!etl_has_input())
+        etl_release_keys();
 
     int result = etl.api->frame();
     if (result != ETE_RUNNING) {
@@ -348,6 +358,182 @@ void CL_ETL_Frame(void)
         etl.state = ETL_DEAD;
         etl.active = false;
     }
+}
+
+/*
+===============================================================================
+
+INPUT (API version 3)
+
+While ET's game plays and the game has the keys (no menu or console of ours),
+every key and the mouse go down to it, as Doom 3's do (doom3.c): ET binds
+them with its own config. Kept ours: Escape (our menu), the console key and
+keys bound here to screenshot or pause. A held key is let go when the input
+goes elsewhere.
+
+===============================================================================
+*/
+
+static bool etl_has_input(void)
+{
+    return CL_ETL_Active() && etl.api->input && etl_input->integer &&
+           cls.key_dest == KEY_GAME && cls.state == ca_active;
+}
+
+// our key as the interface's (etlengine.h ETE_K_*), 0 none
+static int etl_key_code(unsigned key)
+{
+    if (key >= 'A' && key <= 'Z')
+        return key + ('a' - 'A');
+    if (key > K_SPACE && key < K_DEL)
+        return key;
+    switch (key) {
+    case K_TAB:         return ETE_K_TAB;
+    case K_ENTER:       return ETE_K_ENTER;
+    case K_ESCAPE:      return ETE_K_ESCAPE;
+    case K_SPACE:       return ETE_K_SPACE;
+    case K_BACKSPACE:   return ETE_K_BACKSPACE;
+    case K_PAUSE:       return ETE_K_PAUSE;
+    case K_DEL:         return ETE_K_DEL;
+    case K_UPARROW:     return ETE_K_UPARROW;
+    case K_DOWNARROW:   return ETE_K_DOWNARROW;
+    case K_LEFTARROW:   return ETE_K_LEFTARROW;
+    case K_RIGHTARROW:  return ETE_K_RIGHTARROW;
+    case K_ALT:         return ETE_K_ALT;
+    case K_CTRL:        return ETE_K_CTRL;
+    case K_SHIFT:       return ETE_K_SHIFT;
+    case K_INS:         return ETE_K_INS;
+    case K_PGDN:        return ETE_K_PGDN;
+    case K_PGUP:        return ETE_K_PGUP;
+    case K_HOME:        return ETE_K_HOME;
+    case K_END:         return ETE_K_END;
+    case K_CAPSLOCK:    return ETE_K_CAPSLOCK;
+    case K_KP_HOME:     return ETE_K_KP_HOME;
+    case K_KP_UPARROW:  return ETE_K_KP_UPARROW;
+    case K_KP_PGUP:     return ETE_K_KP_PGUP;
+    case K_KP_LEFTARROW: return ETE_K_KP_LEFTARROW;
+    case K_KP_5:        return ETE_K_KP_5;
+    case K_KP_RIGHTARROW: return ETE_K_KP_RIGHTARROW;
+    case K_KP_END:      return ETE_K_KP_END;
+    case K_KP_DOWNARROW: return ETE_K_KP_DOWNARROW;
+    case K_KP_PGDN:     return ETE_K_KP_PGDN;
+    case K_KP_ENTER:    return ETE_K_KP_ENTER;
+    case K_KP_INS:      return ETE_K_KP_INS;
+    case K_KP_DEL:      return ETE_K_KP_DEL;
+    case K_KP_SLASH:    return ETE_K_KP_SLASH;
+    case K_KP_MINUS:    return ETE_K_KP_MINUS;
+    case K_KP_PLUS:     return ETE_K_KP_PLUS;
+    case K_KP_MULTIPLY: return ETE_K_KP_STAR;
+    case K_MOUSE1:      return ETE_K_MOUSE1;
+    case K_MOUSE2:      return ETE_K_MOUSE2;
+    case K_MOUSE3:      return ETE_K_MOUSE3;
+    case K_MOUSE4:      return ETE_K_MOUSE4;
+    case K_MOUSE5:      return ETE_K_MOUSE5;
+    case K_MWHEELDOWN:  return ETE_K_MWHEELDOWN;
+    case K_MWHEELUP:    return ETE_K_MWHEELUP;
+    default:
+        break;
+    }
+    if (key >= K_F1 && key <= K_F12)
+        return ETE_K_F1 + (key - K_F1);
+    return 0;
+}
+
+static void etl_send_key(unsigned key, bool down)
+{
+    // the system auto-repeats a held key: the game wants one press
+    if (down == (bool)etl.held[key & 255])
+        return;
+
+    int code = etl_key_code(key);
+    if (!code)
+        return;
+    ete_input_t in = { ETE_INPUT_KEY, code, down ? 1 : 0 };
+    etl.api->input(&in);
+    etl.held[key & 255] = down;
+    if (down) {
+        etl.any_held = true;
+        // a typed character too, for its menus, chat and console
+        if (code >= 32 && code < 127) {
+            ete_input_t ch = { ETE_INPUT_CHAR, Key_IsDown(K_SHIFT) ? Q_toupper(code) : code };
+            etl.api->input(&ch);
+        }
+    }
+}
+
+// let go of every key passed down (the input is going elsewhere)
+static void etl_release_keys(void)
+{
+    if (!etl.any_held || etl.state != ETL_RUNNING || !etl.api->input)
+        return;
+    for (int k = 0; k < 256; k++) {
+        if (!etl.held[k])
+            continue;
+        int code = etl_key_code(k);
+        if (code) {
+            ete_input_t in = { ETE_INPUT_KEY, code, 0 };
+            etl.api->input(&in);
+        }
+        etl.held[k] = 0;
+    }
+    etl.any_held = false;
+}
+
+// a key while the game has the input (Key_Event): true if ET took it
+bool CL_ETL_KeyEvent(unsigned key, bool down)
+{
+    if (!etl_has_input())
+        return false;
+    if (key >= K_LALT && key <= K_RSHIFT)   // the system sends K_SHIFT alongside
+        return true;
+    if (key == K_ESCAPE)
+        return false;
+
+    const char *bind = Key_GetBindingForKey(key);
+    if (bind && (!Q_strncasecmp(bind, "screenshot", 10) || !Q_strncasecmp(bind, "toggleconsole", 13) ||
+                 !Q_stricmp(bind, "pause")))
+        return false;
+
+    etl_send_key(key, down);
+    return true;
+}
+
+// the mouse while the game has the input (CL_MouseMove): raw counts, ET
+// applies its own sensitivity
+bool CL_ETL_MouseMove(int dx, int dy)
+{
+    if (!etl_has_input())
+        return false;
+    if (dx || dy) {
+        ete_input_t in = { ETE_INPUT_MOUSE };
+        in.dx = dx;
+        in.dy = dy;
+        etl.api->input(&in);
+    }
+    return true;
+}
+
+// for headless checks: "etl_key <key> <1|0>", "etl_mouse <dx> <dy>", as if
+// pressed or moved (the same path as the real ones)
+static void CL_ETL_Key_f(void)
+{
+    int key = Key_StringToKeynum(Cmd_Argv(1));
+    if (Cmd_Argc() != 3 || key < 0) {
+        Com_Printf("usage: etl_key <key> <1|0>\n");
+        return;
+    }
+    if (!CL_ETL_KeyEvent(key, atoi(Cmd_Argv(2)) != 0))
+        Com_Printf("ET's game does not have the input\n");
+}
+
+static void CL_ETL_Mouse_f(void)
+{
+    if (Cmd_Argc() != 3) {
+        Com_Printf("usage: etl_mouse <dx> <dy>\n");
+        return;
+    }
+    if (!CL_ETL_MouseMove(atoi(Cmd_Argv(1)), atoi(Cmd_Argv(2))))
+        Com_Printf("ET's game does not have the input\n");
 }
 
 // a console command to ET's console: "etl <text>"
@@ -642,5 +828,8 @@ void CL_ETL_Init(void)
     etl_show = Cvar_Get("etl_show", "0", 0);
     etl_entities = Cvar_Get("etl_entities", "1", 0);
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
+    etl_input = Cvar_Get("etl_input", "1", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
+    Cmd_AddCommand("etl_key", CL_ETL_Key_f);
+    Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
 }

@@ -1081,6 +1081,10 @@ void Key_Event(unsigned key, bool down, unsigned time)
     if (cls.key_dest == KEY_GAME && CL_D3_KeyEvent(key, down)) {
         return;
     }
+    // and ET's (etl.c)
+    if (cls.key_dest == KEY_GAME && CL_ETL_KeyEvent(key, down)) {
+        return;
+    }
 
     // track if any key is down for BUTTON_ANY
     if (down) {

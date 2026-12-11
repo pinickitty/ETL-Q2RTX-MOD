@@ -797,6 +797,10 @@ static void CL_MouseMove(void)
     if (CL_D3_MouseMove(dx, dy)) {
         return;
     }
+    // and ET's (etl.c)
+    if (CL_ETL_MouseMove(dx, dy)) {
+        return;
+    }
 
     if (m_filter->integer) {
         mx = (dx + input.old_dx) * 0.5f;
