@@ -880,6 +880,29 @@ stage is. Animated stages, tcMods and multi-stage looks are not followed.
 ===============================================================================
 */
 
+/* A stage's blend as an effect is drawn (DECAL_*). q3shader's classes, and
+   two of ET's that it leaves as "other": GL_ONE GL_ONE_MINUS_SRC_COLOR (a
+   soft add: the flamethrower's fire, 336 stages in ET's scripts) adds, and
+   GL_ZERO GL_ONE_MINUS_SRC_ALPHA / _SRC_COLOR (what is behind darkened: black
+   smoke) is a black blend - *black set. */
+static int etl_stage_blend(const q3stage_t *stage, bool *black)
+{
+    *black = false;
+    switch (stage->blend) {
+    case Q3BLEND_ADD:       return DECAL_ADD;
+    case Q3BLEND_FILTER:    return DECAL_DARKEN;
+    case Q3BLEND_BLEND:     return DECAL_BLEND;
+    default:                break;
+    }
+    if ((stage->src_blend == Q3BF_ONE || stage->src_blend == Q3BF_SRC_ALPHA) &&
+        stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
+        return DECAL_ADD;
+    if (stage->src_blend == Q3BF_ZERO &&
+        (stage->dst_blend == Q3BF_ONE_MINUS_SRC_ALPHA || stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR))
+        *black = true;
+    return DECAL_BLEND;
+}
+
 // a shader's picture and blend, looked up once a world
 static int etl_fx_shader(const char *name)
 {
@@ -915,10 +938,11 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].alphagen = stage->alphagen;
         VectorCopy(stage->rgb_const, etl.fx[index].rgb_const);
         etl.fx[index].alpha_const = stage->alpha_const;
-        switch (stage->blend) {
-        case Q3BLEND_ADD:       etl.fx[index].blend = DECAL_ADD; break;
-        case Q3BLEND_FILTER:    etl.fx[index].blend = DECAL_DARKEN; break;
-        default:                etl.fx[index].blend = DECAL_BLEND; break;
+        bool black;
+        etl.fx[index].blend = etl_stage_blend(stage, &black);
+        if (black) {
+            etl.fx[index].rgbgen = Q3RGB_CONST;
+            VectorClear(etl.fx[index].rgb_const);
         }
     } else {
         Q_strlcpy(map, name, sizeof(map));     // an implicit shader: its own picture
@@ -1359,13 +1383,18 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
         if (st < 0)
             return 0;
         const q3stage_t *stage = &sh->stages[st];
-        if (stage->blend == Q3BLEND_ADD)
+        bool black;
+        if (etl_stage_blend(stage, &black) == DECAL_ADD)
             *flags = etl.pics[index].flags = R_2D_ADDITIVE;
         const bool rgb_vertex = stage->rgbgen == Q3RGB_LIGHTING;
         etl.pics[index].vertex = (rgb_vertex ? 1 : 0) |
             ((stage->alphagen == Q3ALPHAGEN_VERTEX || (stage->alphagen == Q3ALPHAGEN_DEFAULT && rgb_vertex)) ? 2 : 0);
         if (stage->rgbgen == Q3RGB_CONST)
             VectorCopy(stage->rgb_const, etl.pics[index].tint);
+        if (black) {
+            etl.pics[index].vertex &= ~1;
+            VectorClear(etl.pics[index].tint);
+        }
         if (stage->alphagen == Q3ALPHAGEN_CONST)
             etl.pics[index].tint[3] = stage->alpha_const;
         if (sh->stages[st].white)
