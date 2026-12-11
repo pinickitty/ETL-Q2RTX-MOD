@@ -1015,6 +1015,12 @@ void Key_Event(unsigned key, bool down, unsigned time)
         return;
     }
 
+    // ET's game (etl.c) drawing its own 2D: Escape is its (limbo menu, its
+    // in-game menu); Shift+Escape is still this menu
+    if (key == K_ESCAPE && cls.key_dest == KEY_GAME && !Key_IsDown(K_SHIFT) && CL_ETL_Escape(down)) {
+        return;
+    }
+
     // menu key is hardcoded, so the user can never unbind it
     if (key == K_ESCAPE) {
         if (!down) {

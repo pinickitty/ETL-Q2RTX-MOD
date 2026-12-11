@@ -562,7 +562,7 @@ bool CL_ETL_KeyEvent(unsigned key, bool down)
     if (key >= K_LALT && key <= K_RSHIFT)   // the system sends K_SHIFT alongside
         return true;
     if (key == K_ESCAPE)
-        return false;
+        return CL_ETL_Escape(down);    // its while its 2D is drawn
 
     const char *bind = Key_GetBindingForKey(key);
     if (bind && (!Q_strncasecmp(bind, "screenshot", 10) || !Q_strncasecmp(bind, "toggleconsole", 13) ||
@@ -570,6 +570,15 @@ bool CL_ETL_KeyEvent(unsigned key, bool down)
         return false;
 
     etl_send_key(key, down);
+    return true;
+}
+
+// Escape, while ET draws its own 2D (its menus are then seen)
+bool CL_ETL_Escape(bool down)
+{
+    if (!etl_has_input() || !etl_draw2d->integer)
+        return false;
+    etl_send_key(K_ESCAPE, down);
     return true;
 }
 
@@ -1121,7 +1130,8 @@ void CL_ETL_RenderView(void)
     // a local client can start in the limbo menu, which draws only its small
     // camera: closed (it is opened again by toggling) once it has been all
     // there is for a second, and not more than every 3 seconds
-    if (view && !etl_full_view(view) && etl_close_limbo->integer) {
+    // - unless its 2D is drawn, when the menu is seen and used
+    if (view && !etl_full_view(view) && etl_close_limbo->integer && !etl_draw2d->integer) {
         if (!etl.limbo_since)
             etl.limbo_since = cls.realtime;
         if (cls.realtime - etl.limbo_since > 1000 && cls.realtime - etl.limbo_closed > 3000) {
