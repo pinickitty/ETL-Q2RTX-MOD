@@ -22,6 +22,10 @@ expansions *Scourge of Armagon*, *Dissolution of Eternity*, *Dimension of the
 Past*, *Dimension of the Machine* and *Dawn of the Machine*, each running its
 own QuakeC, plus the deathmatch and Threewave CTF maps in bot match.
 
+This branch adds *Wolfenstein: Enemy Territory*: [ET: Legacy 2.86.2's own game,
+bots and online play, path traced](#enemy-territory-legacy-support), with your
+own copy of the game data.
+
 Lineage: **Quake II RTX** builds on [Q2VKPT](http://brechpunkt.de/q2vkpt), which
 builds on [Q2PRO](https://skuller.net/q2pro/), which is a modernised *Quake II*.
 Most Q2PRO and Q2RTX console variables still work here.
@@ -626,6 +630,162 @@ Doom 3 maps use the same tools as Quake II's, from `rerelease`:
 * `rerelease/maps/d3/<map>.cfg` for [per-map settings](#per-map-settings-mapcvar),
   and `rerelease/maps/lights/d3/<map>.cfg` for
   [placed lights](#the-light-placement-system).
+
+## Enemy Territory: Legacy support
+
+*Wolfenstein: Enemy Territory*, as [ET: Legacy](https://www.etlegacy.com/)
+2.86.2 plays it, runs inside this engine and is drawn by the path tracer: its
+maps, players, weapons, effects, HUD and menus, with its own game rules, bots
+and online play. Nothing from ET ships with this project; you bring the game
+data (below and [ETL-ASSETS.md](ETL-ASSETS.md)).
+
+### How it runs
+
+ET: Legacy's own engine does the playing. It is built from ET: Legacy 2.86.2's
+source as `etlengine/etlengine.dll`: the engine with no window and no renderer
+of its own, behind a small plain-C interface (`inc/etl/etlengine.h`). Each
+frame q2rtx runs one engine frame and asks it for what ET's renderer would have
+drawn: the view, every model with its skin and bones, effects and polygons,
+lights, fog and the 2D screen. The path tracer then draws that scene.
+Q2RTX's own server keeps the map loaded but plays no part in the game. So the
+rules, weapons, objectives, bots and network code are all ET: Legacy's own, and
+so is the mod: by default **eG** (`legacy_eg`, v1.0.7.1), which this port was
+built and tested against.
+
+**Licence boundary.** q2rtx.exe is GPL v2 (or later); ET: Legacy is GPL v3.
+They are kept apart: ET: Legacy's code is only in `etlengine.dll`, and the two
+talk through that C interface. A release carries ET: Legacy's licence in
+`licenses/etlegacy/`. The ET game data stays id Software's and cannot be
+redistributed. The ET: Legacy packs, the remade maps and the HD texture pack
+each have their own terms; none of them is in this repository or a release.
+
+### What you need
+
+* The Windows x64 build of this project (a release zip or your own build) with
+  `etlengine/etlengine.dll` in it.
+* **Quake II's own paks** (`pak0.pak`... from your copy of Quake II) in
+  `baseq2/`. The engine will not start without its palette, console font and
+  default config, even to play ET.
+* An RTX graphics card. ET runs on the **Vulkan** path tracer (`vid_rtx 1`).
+  The Direct3D 12 path tracer has not been tested with ET yet.
+* ET's data from an **ET: Legacy 2.86.2** install, copied next to `q2rtx.exe`
+  as [ETL-ASSETS.md](ETL-ASSETS.md) lists:
+  * `etmain/`: `pak0.pk3`, `pak1.pk3`, `pak2.pk3`, the `etl_*` map packs and,
+    if you want them, the 4x AI Upscale textures (`z_et_4x_AI_UpScale.pk3`).
+  * `legacy/`: `legacy_v2.86.2.pk3`.
+  * `legacy_eg/`: the eG mod's pack and its game DLL, for the default mod.
+  * `etlengine/etlhome/omni-bot/`: Omni-Bot, for bots (ET: Legacy ships it in
+    its `legacy/omni-bot` folder).
+
+Nothing outside this folder is read or written. ET's config, logs, downloads
+and keys go in `etlengine/etlhome/`, never in your own ET: Legacy folders, so
+an installed ET: Legacy and this build do not disturb each other.
+
+### Playing a map
+
+From a command line in the game folder:
+
+    q2rtx.exe +set deathmatch 1 +set etl_game 1 +map et/goldrush
+
+Any map from your packs works: `et/oasis`, `et/radar`, `et/railgun`,
+`et/fueldump`, `et/battery`, `et/etl_ice`, `et/etl_supply`... With
+`etl_game 0` (the default) `map et/<name>` only shows the map, which is
+useful for looking at the lighting. With `etl_game 1` ET's game is played on
+it: its limbo menu to pick a team and class, its HUD, and your keys and mouse
+going to ET (ET's own bindings, in `etlengine/etlhome/legacy_eg/profiles/`).
+When ET's game moves to the next map of its campaign or rotation, q2rtx
+follows it.
+
+**Bots.** `etl_bots N` (6 by default; 0 = none) fills a local game with N
+Omni-Bot players. The game makes room for them (up to 60). A local game is a
+`devmap` by default (`etl_devmap 1`: cheats allowed, for testing); `etl_devmap 0`
+plays it as `map`.
+
+**Online.** To join a server instead of playing locally:
+
+    q2rtx.exe +set deathmatch 1 +set etl_game 1 +set etl_connect host:27960 +set etl_password secret +map et/railgun
+
+Name the server's current map on the command line; after that q2rtx follows
+the server's map. ET opens its own network port, 27990 and up, so an ET:
+Legacy client already running on 27960 is not in the way. It sends no
+message-of-the-day request, and its auto-update is compiled out. A pure server
+downloads its packs into `etlengine/etlhome/` as usual. This has been tested on
+an ET: Legacy 2.86.2 / eG server: a long session spectating its bots, a map
+ending on a timelimit vote and the next map loading, without a disconnect.
+
+**Fair play.** The path tracer has settings no ET server can see: fog
+strength, exposure, the light floors, debug views. Turning the map fog off
+would show players a stock client cannot. While you are online, or in a local
+game without cheats, every render setting that `baseq2/maps/et.cfg` gives the
+map is **held**: setting it from the console or a menu is refused ("held at the
+map's value while playing online"). `etl_fair_play` controls this: 1 (the
+default) = held online and in `map` games, 2 = always, 0 = never, except
+online, where it is always held. The server's own `sv_cvar` rules apply to
+ET's cvars as in the stock client, since ET's client game enforces them inside
+`etlengine.dll`.
+
+### Settings
+
+| cvar | default | what it does |
+|---|---|---|
+| `etl_game` | 0 | 1 = play ET's game on an ET map; 0 = show the map only |
+| `etl_fs_game` | `legacy_eg` | the ET mod folder (`legacy` = ET: Legacy's own mod, not yet tested here) |
+| `etl_bots` | 6 | Omni-Bot players in a local game |
+| `etl_devmap` | 1 | 1 = a local game is a `devmap` (cheats), 0 = `map` |
+| `etl_connect`, `etl_password` | | join this server (host:port) instead of a local game |
+| `etl_fair_play` | 1 | hold the map's render settings (see above) |
+| `etl_sound` | 1 | ET's own sound |
+| `etl_draw2d` | 1 | draw ET's HUD and menus |
+| `etl_dlights` | 1.5 | strength of ET's dynamic lights (muzzle flashes, explosions) |
+| `etl_show` | 0 | 1 = print what ET drew and what was left out, once a second |
+| `etl_script` | | timed ET console commands for scripted checks: `"<seconds> <command>\|..."`; a command starting with `!` is a q2rtx command |
+
+The per-map look of every ET map is in `baseq2/maps/et.cfg`, with a
+`baseq2/maps/et/<map>.cfg` where one map needs more. The light, fog and sky
+settings there were matched against stock ET: Legacy, view by view.
+
+### Compared with the stock game
+
+The renderer is the only thing that differs from stock ET: Legacy, so it was
+measured against the stock client at matched positions and times. A row fails
+if the path tracer shows more than the stock game would:
+
+| Check | Result |
+|---|---|
+| Fog visibility distance (6 foggy maps) | PASS: as flat as stock where stock is fogged, 90-94% of stock's contrast in thin fog |
+| Smoke opacity (covert ops smoke) | PASS: hides as much as stock, a little sooner |
+| Foliage density | PASS: per map a median 81-99% of stock's detail |
+| Darkest areas (160 views on 16 maps) | PASS: a median 1-1.5 levels brighter in the darkest 5-10% of each view |
+| Player visibility at range | PASS: players lit as ET lights them, light grid and its far-player lift included |
+| Server `sv_cvar` rules | PASS: ET's enforced as stock; the path tracer's held by fair play |
+| 24 bots on goldrush | 4.2-4.7 ms a GPU frame (RTX 5090), at ET's 125 fps cap |
+
+Still different from stock, and known:
+
+* **Lighting is path traced.** ET's maps were lit by a compiler; here light
+  bounces, and surfaces lit only by bounced light can come out a little
+  different from the compiler's picture, even after matching it.
+* **The limbo menu's small camera view** is an empty panel: q2rtx draws one
+  world view a frame.
+* **Cinematics** (`DrawStretchRaw`) are not shown.
+* **Rain** is drawn but faint. Underwater fog uses the map's fog, not ET's
+  `waterfogvars`.
+* Some effects are lightly tested: the dynamite and landmine blasts, the
+  mortar shell's landing.
+* Online play has been tested on one server, spectating.
+
+### Building
+
+`etlengine.dll` is built from ET: Legacy's own CMake project, with
+`src/etl/etlengine.cmake` passed as `CMAKE_PROJECT_INCLUDE`. That file explains
+the command line and what it adds. It needs an ET: Legacy 2.86.2 source tree
+(the eG mod's tag `v2.86.2_eG_v1.0.7.1` is what has been built). Copy the
+result to `etlengine/etlengine.dll`. q2rtx.exe itself builds as usual and needs
+nothing of ET's to build. Without `etlengine.dll`, `etl_game 1` prints that the
+engine cannot be loaded, and the maps are shown only.
+
+`setup/package_etl.py` packs this project's own files for ET play into a zip
+in `dist/`, with no game data: its `README-FIRST.txt` says what to add.
 
 ## Path tracer
 

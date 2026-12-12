@@ -1,5 +1,37 @@
 # Quake II RTX Change Log
 
+## ET: Legacy support (branch `etl_001`, December 2026)
+
+*Wolfenstein: Enemy Territory* as ET: Legacy 2.86.2 plays it, path traced. See the readme's
+"Enemy Territory: Legacy support" section and `ETL-ASSETS.md`.
+
+**Maps and lighting:**
+  * ET maps load as `map et/<name>` from `etmain/` pk3s, ET: Legacy's `legacy/` pack and the mod's folder
+  * Lit and fogged like stock ET: Legacy, matched view by view on 16 maps: the compiler's lightmaps and light
+    grid as fill light, the map's lamps found again in the grid, sun and sky from the sky shader, map fog
+    blended as the game blends it, the game's tone curve (`baseq2/maps/et.cfg`)
+  * Sky portals, suns and moons, light-shaft cards, decals blended as the game blends them, two-sided
+    lightmapped surfaces, alpha-blended glass and liquids drawn by their shader stages
+
+**ET's own game (`etl_game 1`):**
+  * `etlengine.dll`: ET: Legacy 2.86.2's engine built as a headless DLL behind a plain-C API
+    (`inc/etl/etlengine.h`, `src/etl/`); GPL v3, kept out of q2rtx.exe
+  * ET's camera, movers, MD3/MDC models, MDM players with their bones and skins, shader remaps
+  * Effects: sprites and polys (smoke, flames, rain, snow), projected marks, dynamic lights as sphere
+    lights, ET's blend and colour rules
+  * ET's HUD, menus and console drawn over the image; keys and mouse go to ET; ET's own sound
+  * Models lit at least as the game lights them (its light grid, `pt_q3_model_light`)
+  * Bots: `etl_bots N` (Omni-Bot), with room made for them; 24 bots tested
+  * Online: `etl_connect` / `etl_password` join a server; q2rtx follows the server's map
+  * Fair play: the map's render settings are held online and in games without cheats (`etl_fair_play`)
+  * Follows ET's game to the next map of its campaign or rotation
+
+**Packaging:** `setup/package_etl.py` makes a zip of this project's files for ET play in `dist/`, never any
+game data.
+
+**Known limits:** Quake II's paks are still needed to start; the limbo menu's camera view is empty; no
+cinematics; the Direct3D 12 path tracer is untested with ET.
+
 ## 1.7.0
 
 **Fixed Issues:**
