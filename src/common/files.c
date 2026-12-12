@@ -5148,15 +5148,30 @@ static void fs_game_changed(cvar_t *self)
 
         FS_Path_f();
 
+        bool have_conchars = FS_FileExists("pics/conchars.pcx") || FS_FileExists("pics/conchars.png"); // PCX: original release, PNG: rerelease
+        bool have_quake2 = FS_FileExists("pics/colormap.pcx") && FS_FileExists("default.cfg");
+
+        /* ENEMY TERRITORY ONLY (2026-12-12): with ET's data (etmain) and no
+           Quake II paks at all, the engine starts for ET alone. The console
+           font is the stock media's (q2rtx_media.pkz); the palette falls
+           back to a grey ramp (IMG_GetPalette: ET's pictures are TGA and
+           JPG, never 8-bit); there is no default.cfg, so no Quake II key
+           bindings - ET's game takes the keys while it plays (client/etl.c).
+           Quake II's own maps, models and sounds are simply not there. */
+        bool et_only = !have_quake2 && have_conchars && fs_et && fs_et->integer > 0;
+
 		// Detect if we're running full version of the game.
-		// Shareware version can't have multiplayer enabled for legal reasons.
-		if (FS_FileExists("maps/base1.bsp"))
+		// Shareware version can't have multiplayer enabled for legal reasons
+		// - which is Quake II's demo data's rule, not Enemy Territory's.
+		if (FS_FileExists("maps/base1.bsp") || et_only)
 			Cvar_Set("fs_shareware", "0");
 		else
 			Cvar_Set("fs_shareware", "1");
 
-        bool have_conchars = FS_FileExists("pics/conchars.pcx") || FS_FileExists("pics/conchars.png"); // PCX: original release, PNG: rerelease
-        if (!FS_FileExists("pics/colormap.pcx") || !have_conchars || !FS_FileExists("default.cfg"))
+        if (et_only) {
+            Com_Printf("No Quake II game data: starting for Enemy Territory only "
+                       "(%d pk3 file(s) in etmain).\n", fs_et->integer);
+        } else if (!have_quake2 || !have_conchars)
 		{
 			Com_Error(ERR_FATAL, "No game data files detected. Please make sure that there are .pak files"
 				" in the game directory: %s.\nReinstalling the game can fix the issue.", fs_gamedir);

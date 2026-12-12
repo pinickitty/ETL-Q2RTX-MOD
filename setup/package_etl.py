@@ -68,10 +68,9 @@ ETL-Q2RTX: Wolfenstein: Enemy Territory (ET: Legacy 2.86.2), path traced
 This zip holds this project's own files only: the executable, ET: Legacy's
 engine as etlengine/etlengine.dll, the shaders, the map settings and the docs.
 No game data is included. Extract this zip and the -media zip into one folder,
-then add your own files: Quake II's paks (the engine will not start without
-them, even for ET) and ET's data from an ET: Legacy 2.86.2 install:
+then add your own files from an ET: Legacy 2.86.2 install (Quake II's paks are
+not needed for ET):
 
-  baseq2/      pak0.pak, pak1.pak, pak2.pak from your copy of Quake II
   etmain/      pak0.pk3, pak1.pk3, pak2.pk3, the etl_*.pk3 map packs,
                and if you want HD textures z_et_4x_AI_UpScale.pk3
   legacy/      legacy_v2.86.2.pk3

@@ -7,7 +7,7 @@ folders named, next to `q2rtx.exe`:
 
 ```
 q2rtx.exe
-baseq2/pak0.pak ...              Quake II's own paks: the engine needs its palette, font and default config to start
+baseq2/pak0.pak ...              Quake II's own paks: optional, for Quake II itself; ET runs without them
 etlengine/etlengine.dll          (this project's build of ET: Legacy's engine: in the package)
 etlengine/etlhome/               (ET's own config, logs, downloads and keys; made on first run)
 etlengine/etlhome/omni-bot/      Omni-Bot, for bots (below)

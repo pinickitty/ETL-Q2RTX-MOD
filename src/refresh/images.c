@@ -3343,6 +3343,15 @@ void IMG_GetPalette(void)
     return;
 
 fail:
+    // Enemy Territory alone, without Quake II's paks (common/files.c, "ENEMY
+    // TERRITORY ONLY"): nothing it draws is 8-bit, so any palette will do -
+    // a grey ramp, 255 transparent as ever
+    if (Cvar_VariableInteger("fs_et") > 0 && ret == Q_ERR(ENOENT)) {
+        Com_Printf("No %s (no Quake II data): a grey palette for 8-bit pictures.\n", R_COLORMAP_PCX);
+        for (i = 0; i < 256; i++)
+            d_8to24table[i] = MakeColor(i, i, i, i == 255 ? 0 : 255);
+        return;
+    }
     Com_Error(ERR_FATAL, "Couldn't load %s: %s", R_COLORMAP_PCX, Q_ErrorString(ret));
 }
 

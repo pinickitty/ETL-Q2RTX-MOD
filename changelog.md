@@ -29,8 +29,11 @@
 **Packaging:** `setup/package_etl.py` makes a zip of this project's files for ET play in `dist/`, never any
 game data.
 
-**Known limits:** Quake II's paks are still needed to start; the limbo menu's camera view is empty; no
-cinematics; the Direct3D 12 path tracer is untested with ET.
+  * Starts for ET alone when there are no Quake II paks (`fs_et` set, no `colormap.pcx` or `default.cfg`):
+    the stock media's font, a grey palette for 8-bit pictures
+
+**Known limits:** the limbo menu's camera view is empty; no cinematics; the Direct3D 12 path tracer is
+untested with ET.
 
 ## 1.7.0
 

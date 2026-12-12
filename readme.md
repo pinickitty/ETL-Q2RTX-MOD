@@ -663,9 +663,10 @@ each have their own terms; none of them is in this repository or a release.
 
 * The Windows x64 build of this project (a release zip or your own build) with
   `etlengine/etlengine.dll` in it.
-* **Quake II's own paks** (`pak0.pak`... from your copy of Quake II) in
-  `baseq2/`. The engine will not start without its palette, console font and
-  default config, even to play ET.
+* Quake II is **not** needed. With ET's data in `etmain/` and no Quake II
+  paks, the engine starts for ET alone: the menus and console come from the
+  stock Quake II RTX media in the package. With Quake II's paks as well, both
+  games are there.
 * An RTX graphics card. ET runs on the **Vulkan** path tracer (`vid_rtx 1`).
   The Direct3D 12 path tracer has not been tested with ET yet.
 * ET's data from an **ET: Legacy 2.86.2** install, copied next to `q2rtx.exe`
