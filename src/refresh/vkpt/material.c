@@ -3351,6 +3351,12 @@ static void q3_solid_slot(pbr_material_t* mat, image_t* like, int attr, image_t*
 
 static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype_t type, imageflags_t flags)
 {
+	// whether the game lights it at all (material.h); an implicit shader it does
+	mat->q3_unlit = !q3->implicit && q3->num_stages > 0;
+	for (int i = 0; i < q3->num_stages; i++)
+		if (q3->stages[i].lightmap || q3->stages[i].rgbgen == Q3RGB_LIGHTING || q3->stages[i].rgbgen == Q3RGB_ONE_MINUS_LIGHTING)
+			mat->q3_unlit = false;
+
 	const int base_index = q3_base_stage_index(mat, q3);
 
 	/* A KIND TAKEN BACK. Glass, a mirror and chrome swap the base (and the

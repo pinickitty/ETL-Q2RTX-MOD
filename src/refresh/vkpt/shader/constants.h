@@ -352,6 +352,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // are Doom 3's burn, 0-15 its picture, which use those fields; the two are
 // never on one instance. Read in asvgf_atrous.comp.
 #define Q3_MODEL_LIGHT_FLAG          0x20000000u
+// ... and it is not the most this one shows: the game draws its shader without
+// any light (material.h q3_unlit: etl_beach's planes, "rgbGen identity")
+#define Q3_MODEL_LIGHT_NO_MOST       0x10000000u
 
 #define CHECKERBOARD_FLAG_PRIMARY    1
 #define CHECKERBOARD_FLAG_REFLECTION 2

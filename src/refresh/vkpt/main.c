@@ -4167,12 +4167,13 @@ static uint32_t q3_snorm10(float v)
 	return (uint32_t)((int)floorf(max(-1.f, min(v, 1.f)) * 511.f + 0.5f) & 0x3ff);
 }
 
-static void q3_model_light_instance(ModelInstance* instance, const entity_t* entity)
+static void q3_model_light_instance(ModelInstance* instance, const entity_t* entity, uint32_t material_id)
 {
+	const pbr_material_t* mat = MAT_ForIndex((int)(material_id & MATERIAL_INDEX_MASK));
 	const uint32_t way = q3_snorm10(entity->q3_light_way[0]) | (q3_snorm10(entity->q3_light_way[1]) << 10)
 		| (q3_snorm10(entity->q3_light_way[2]) << 20);
 	const uint32_t dir_gb = q3_unorm16(entity->q3_directed[1]) | (q3_unorm16(entity->q3_directed[2]) << 16);
-	instance->instance_pad0 = Q3_MODEL_LIGHT_FLAG;
+	instance->instance_pad0 = Q3_MODEL_LIGHT_FLAG | (mat && mat->q3_unlit ? Q3_MODEL_LIGHT_NO_MOST : 0u);
 	instance->instance_pad1 = q3_unorm16(entity->q3_ambient[0]) | (q3_unorm16(entity->q3_ambient[1]) << 16);
 	instance->instance_pad2 = q3_unorm16(entity->q3_ambient[2]) | (q3_unorm16(entity->q3_directed[0]) << 16);
 	memcpy(&instance->melt_z0, &dir_gb, sizeof(dir_gb));
@@ -4319,7 +4320,7 @@ static void fill_model_instance(ModelInstance* instance, const entity_t* entity,
 	// constants.h Q3_MODEL_LIGHT_FLAG) - only on an instance no burn has
 	// taken: those fields are Doom 3's there
 	if (entity->q3_model_light && instance->instance_pad0 == 0)
-		q3_model_light_instance(instance, entity);
+		q3_model_light_instance(instance, entity, material_id);
 
 	// If this is a static wall light model, the renderer creates a custom set of light polys
 	// for this model. Mark the material with the light flag to avoid double contribution and noise

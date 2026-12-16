@@ -1205,7 +1205,12 @@ static void build_decal_light(q3load_t *L, const char *mapname)
         const q3shader_t *sh = Q3Shader_Find(name);
         if (!BSP_Q3_DecalByStages(sh) || sh->stages[sh->diffuse_stage].rgbgen != Q3RGB_LIGHTING)
             continue;
-        if (nv > Q3_DECAL_LIGHT_VERTS) {
+        // (the share travels where a corner's alpha does (bsp_mesh.c corner_fade):
+        // one that fades by its corners' alpha keeps that instead)
+        bool whole = nv <= Q3_DECAL_LIGHT_VERTS;
+        for (int k = 0; whole && k < nv; k++)
+            whole = L->verts[fv + k].color[3] == 255;
+        if (!whole) {
             left++;
             continue;
         }

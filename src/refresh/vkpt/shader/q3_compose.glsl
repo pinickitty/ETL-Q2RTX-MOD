@@ -360,6 +360,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	   Without it a player on goldrush's square stood out darker against the
 	   lit street than the game's: 20 to its 29 near, 14 to its 31 far, where
 	   the game lifts him by half of full light (Step 7 parity). */
+	bool model_held = false;
 	if (global_ubo.pt_q3_model_light > 0.0 && global_ubo.pt_maxlight > 0.0
 		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{
@@ -383,8 +384,10 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			/* ... AND THE MOST (pt_q3_model_light_most, global_ubo.h), as a
 			   lightmap is to what has one, with the same leave for the lights the
 			   map never had (pt_q3_bake_fill_most, above). */
-			if (global_ubo.pt_q3_model_light_most > 0.0)
+			if (global_ubo.pt_q3_model_light_most > 0.0
+				&& (instance_buffer.model_instances[inst].instance_pad0 & Q3_MODEL_LIGHT_NO_MOST) == 0u)
 			{
+				model_held = true;
 				float model_most = max(model_light.r, max(model_light.g, model_light.b)) * global_ubo.pt_q3_model_light_most
 					+ q3_flash_leave(global_ubo.cam_pos.xyz + texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz
 						* abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x), normal);
@@ -396,7 +399,9 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	}
 
 	// the least light a surface shows (pt_minlight, global_ubo.h): not the sky.
-	if (global_ubo.pt_minlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	// (nor a model held to the game's own light for it: the map's least light
+	// reaches one through the light grid alone, halved, and is in that light)
+	if (global_ubo.pt_minlight > 0.0 && !model_held && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{
 		float lit_lum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
 		/* (An Enemy Territory map's floor is each channel's by itself, in the

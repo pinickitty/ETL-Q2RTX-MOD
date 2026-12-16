@@ -2677,42 +2677,9 @@ void R_SetLightBakeFill(const qhandle_t *images, const float *origin, const floa
     q3_bake.layers_x = layers_x;
 }
 
-static void q3_bake_fill_upload(QVKUniformBuffer_t *ubo)
+static void q3_flash_upload(QVKUniformBuffer_t *ubo)
 {
-    Vector4Clear(ubo->q3_bake_origin);
-    Vector4Clear(ubo->q3_bake_cell);
-    Vector4Clear(ubo->q3_bake_bounds);
-    Vector4Clear(ubo->q3_bake_images_a);
-    Vector4Clear(ubo->q3_bake_images_b);
-    memset(ubo->q3_flash, 0, sizeof(ubo->q3_flash));
-
-    const float strength = Cvar_Get("pt_q3_bake_fill", "0", 0)->value;
-    if (strength <= 0.f || q3_bake.layers_x <= 0)
-        return;
-    // (the pictures are freed with the map they were made for)
-    for (int i = 0; i < 6; i++) {
-        const int at = q3_bake.images[i];
-        if (at <= 0 || at >= MAX_RIMAGES || !r_images[at].registration_sequence || strncmp(r_images[at].name, "**etbake", 8))
-            return;
-    }
-    for (int i = 0; i < 3; i++) {
-        ubo->q3_bake_origin[i] = q3_bake.origin[i];
-        ubo->q3_bake_cell[i] = 1.f / max(q3_bake.spacing[i], 1.f);
-        ubo->q3_bake_bounds[i] = (float)q3_bake.bounds[i];
-    }
-    ubo->q3_bake_origin[3] = min(strength, 4.f);
-    // (2: the least light shown alone, to look at; 3 and 4: full light and half of it in its place)
-    ubo->q3_bake_cell[3] = max(0.f, min(floorf(Cvar_Get("pt_q3_bake_fill_only", "0", 0)->value + 0.5f), 9.f));
-    ubo->q3_bake_bounds[3] = (float)q3_bake.layers_x;
-    for (int i = 0; i < 4; i++)
-        ubo->q3_bake_images_a[i] = (float)q3_bake.images[i];
-    ubo->q3_bake_images_b[0] = (float)q3_bake.images[4];
-    ubo->q3_bake_images_b[1] = (float)q3_bake.images[5];
-    // the most a surface shows, in times its lightmap's light and a share of full light over (shader: AND THE MOST)
-    ubo->q3_bake_images_b[2] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_most", "0", 0)->value, 64.f));
-    ubo->q3_bake_images_b[3] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_over", "0.03", 0)->value, 4.f));
-
-    /* ... AND THE LIGHTS THAT CEILING MUST LET THROUGH (2026-12-09): the
+    /* THE LIGHTS THE CEILINGS MUST LET THROUGH (2026-12-09): the
        lightmap is all the light the MAP had, and a gun's flash, a rocket or
        an explosion is light it never had - held to the lightmap they would
        light nothing. The eight strongest at the eye of the lights that are
@@ -2720,8 +2687,10 @@ static void q3_bake_fill_upload(QVKUniformBuffer_t *ubo)
        and the light editor's are fixtures), as the path tracer has them
        (main.c add_dlights: colour x intensity / 25, a ball of its radius);
        the shader adds what each could give a surface, unshadowed, to the
-       most that surface may show. */
-    if (ubo->q3_bake_images_b[2] > 0.f && vkpt_refdef.fd) {
+       most that surface may show. A model's ceiling (pt_q3_model_light_most)
+       needs them too, with the lightmaps' one on or off. */
+    memset(ubo->q3_flash, 0, sizeof(ubo->q3_flash));
+    if ((ubo->q3_bake_images_b[2] > 0.f || Cvar_Get("pt_q3_model_light_most", "0", 0)->value > 0.f) && vkpt_refdef.fd) {
         const refdef_t *fd = vkpt_refdef.fd;
         int   pick[8], npick = 0;
         float score[8];
@@ -2773,6 +2742,41 @@ static void q3_bake_fill_upload(QVKUniformBuffer_t *ubo)
             }
         }
     }
+}
+
+static void q3_bake_fill_upload(QVKUniformBuffer_t *ubo)
+{
+    Vector4Clear(ubo->q3_bake_origin);
+    Vector4Clear(ubo->q3_bake_cell);
+    Vector4Clear(ubo->q3_bake_bounds);
+    Vector4Clear(ubo->q3_bake_images_a);
+    Vector4Clear(ubo->q3_bake_images_b);
+
+    const float strength = Cvar_Get("pt_q3_bake_fill", "0", 0)->value;
+    if (strength <= 0.f || q3_bake.layers_x <= 0)
+        return;
+    // (the pictures are freed with the map they were made for)
+    for (int i = 0; i < 6; i++) {
+        const int at = q3_bake.images[i];
+        if (at <= 0 || at >= MAX_RIMAGES || !r_images[at].registration_sequence || strncmp(r_images[at].name, "**etbake", 8))
+            return;
+    }
+    for (int i = 0; i < 3; i++) {
+        ubo->q3_bake_origin[i] = q3_bake.origin[i];
+        ubo->q3_bake_cell[i] = 1.f / max(q3_bake.spacing[i], 1.f);
+        ubo->q3_bake_bounds[i] = (float)q3_bake.bounds[i];
+    }
+    ubo->q3_bake_origin[3] = min(strength, 4.f);
+    // (2: the least light shown alone, to look at; 3 and 4: full light and half of it in its place)
+    ubo->q3_bake_cell[3] = max(0.f, min(floorf(Cvar_Get("pt_q3_bake_fill_only", "0", 0)->value + 0.5f), 9.f));
+    ubo->q3_bake_bounds[3] = (float)q3_bake.layers_x;
+    for (int i = 0; i < 4; i++)
+        ubo->q3_bake_images_a[i] = (float)q3_bake.images[i];
+    ubo->q3_bake_images_b[0] = (float)q3_bake.images[4];
+    ubo->q3_bake_images_b[1] = (float)q3_bake.images[5];
+    // the most a surface shows, in times its lightmap's light and a share of full light over (shader: AND THE MOST)
+    ubo->q3_bake_images_b[2] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_most", "0", 0)->value, 64.f));
+    ubo->q3_bake_images_b[3] = max(0.f, min(Cvar_Get("pt_q3_bake_fill_over", "0.03", 0)->value, 4.f));
 }
 
 /* A PICTURE'S NUMBER AS LIGHT (2026-12-09; pt_env_srgb, global_ubo.h): the sky
@@ -3284,7 +3288,8 @@ bool vkpt_q3_sky_set(const q3shader_t *sky)
         return false;
 
     for (int i = 0; i < sky->num_stages && q3_sky.num_layers < Q3_SKY_MAX_LAYERS; i++) {
-        if (sky_layer_from_stage(&sky->stages[i], &q3_sky.layers[q3_sky.num_layers]))
+        if (sky_layer_from_stage(&sky->stages[i], &q3_sky.layers[q3_sky.num_layers]))
+
             q3_sky.num_layers++;
     }
 
@@ -3436,6 +3441,7 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
     q3_cloud_shadow_upload(ubo);
     q3_grid_fill_upload(ubo);
     q3_bake_fill_upload(ubo);
+    q3_flash_upload(ubo);
 }
 
 bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation)

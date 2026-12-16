@@ -275,6 +275,9 @@ typedef struct pbr_material_s {
 	// program, 0 for none. Built by apply_q3_shader for shaders that animate or
 	// draw from more than one image; cleared with the material.
 	uint16_t q3_program;
+	// No stage of its Quake III shader takes any light ("rgbGen identity" and no
+	// lightmap): the game draws it full bright (apply_q3_shader).
+	bool q3_unlit;
 	// A Quake III shader that only ADDS light over what is behind it (q3shader.c
 	// q3_analyze "additive"): nothing of the surface itself shows, so its faces
 	// get alpha 0 (bsp_mesh.c create_poly) and the primary ray goes straight
