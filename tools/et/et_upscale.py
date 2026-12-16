@@ -44,6 +44,8 @@ OUT = "q2rtx_et_2x.pkz"
 MODEL = "SwinIR"
 FOLDERS = ("textures/", "models/", "sprites/")
 MAX = 1024
+# packs whose art its maker has enlarged already (a pk3's name begins with it): left as it is
+SHARP = ("erdenberg",)
 EDGE = 16
 FINE = .35
 
@@ -136,7 +138,8 @@ def wanted(game, outdir):
     files, _ = pack.read_packs(game)
     with open(os.path.join(outdir, "et_materials.csv"), encoding="utf-8") as f:
         first = {p for r in csv.DictReader(f) if r["maps"] != "0" for p in r["pictures"].split()}
-    names = [n for n in files if n.startswith(FOLDERS) and n.endswith(pack.EXTS)]
+    names = [n for n in files if n.startswith(FOLDERS) and n.endswith(pack.EXTS)
+             and not os.path.basename(files[n][0].filename).lower().startswith(SHARP)]
     for n in sorted(names, key=lambda n: (pack.noext(n) not in first, n)):
         try:
             im = Image.open(io.BytesIO(files[n][0].read(files[n][1])))
