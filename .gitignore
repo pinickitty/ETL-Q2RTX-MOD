@@ -72,3 +72,6 @@ baseq2/**/*.txt
 etlengine/etlhome/
 # setup/package_etl.py writes its zips here
 dist/
+
+# the ET engine's headless test host (src/etl/host), copied beside etlengine.so on Linux
+etlengine/etlhost

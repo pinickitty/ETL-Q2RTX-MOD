@@ -1,0 +1,7 @@
+/* etlengine.so exports this and nothing else (etlengine_targets.cmake) */
+{
+	global:
+		ETE_GetAPI;
+	local:
+		*;
+};

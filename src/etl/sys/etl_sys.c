@@ -5,7 +5,7 @@
  * Written for Q2RTX; compiled only into etlengine.dll, with ET: Legacy's own
  * sources (GPLv3), never into q2rtx.exe. It stands in for what of
  * src/sys/sys_main.c owns the process (main(), the Com_Frame loop) and for
- * sys_win32_con.c / con_win32.c (the console window, the tty console): see
+ * sys_win32_con.c / con_win32.c (the console window; con_tty.c on Linux): see
  * etlengine_targets.cmake. The rest of sys_main.c is compiled as it is, from
  * the copy made at configure time (etl_sys_main.c, ETE SYS_MAIN), with
  * MAIN_MUST_RETURN: its Sys_Exit - the end of a quit or of Sys_Error -
@@ -20,7 +20,13 @@
 #include <setjmp.h>
 #include <string.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#define ETE_EXPORT __declspec(dllexport)
+#else
+/* the one name etlengine.so exports (etlengine.map hides the rest) */
+#define ETE_EXPORT __attribute__((visibility("default")))
+#endif
 
 #include "sys_local.h"      /* ET: Legacy src/sys (include path) */
 
@@ -133,8 +139,11 @@ static int ETE_Init(int argc, const char **argv)
 
 	/* what Sys_PlatformInit does that a guest may: no error boxes. Not
 	   Sys_PlatformInit itself: it raises the whole process to
-	   HIGH_PRIORITY_CLASS (sys_win32.c Sys_SetProcessProperties) */
+	   HIGH_PRIORITY_CLASS (sys_win32.c Sys_SetProcessProperties), and on
+	   Linux takes the process's signals (sys_unix.c), which are the host's */
+#ifdef _WIN32
 	SetErrorMode(SEM_FAILCRITICALERRORS);
+#endif
 	Sys_Milliseconds();     /* the time base */
 
 	Sys_SetBinaryPath(host->base_path);
@@ -251,7 +260,7 @@ static const ete_export_t ete_export =
 	ETE_R_ImagePixels,
 };
 
-__declspec(dllexport) const ete_export_t *ETE_GetAPI(const ete_import_t *import)
+ETE_EXPORT const ete_export_t *ETE_GetAPI(const ete_import_t *import)
 {
 	if (!import || import->api_version != ETE_API_VERSION || !import->base_path || !import->home_path)
 	{

@@ -28,6 +28,16 @@
  *      any arguments (the caller cleans up). wgl* names get NULL, so GLEW's
  *      WGL part takes its "crippled" path and asks for nothing more.
  *
+ * ON LINUX a GL 1.1 call is a call to the function of that name in libGL.so, so
+ * this file defines functions of those names (the same macros below), and
+ * etlengine_targets.cmake takes libGL out of the link and makes an unresolved
+ * name an error: a GL function missing here stops the link. GLEW asks
+ * glXGetProcAddressARB, and its GLX part first wants glX functions, then a
+ * display. So glX* names are answered as gl* ones are: glXGetCurrentDisplay
+ * then returns no display, GLEW_ERROR_NO_GLX_DISPLAY, which the renderer lets
+ * pass (tr_common_opengl.c RE_InitOpenGlSubsystems). A NULL instead would be
+ * GLEW_ERROR_GLX_VERSION_11_ONLY, which it does not.
+ *
  * What the renderer is told (glGetString): OpenGL 2.1, and four extensions
  * only - GL_ARB_multitexture (its two-texture path; no state of ours depends
  * on it), GL_EXT_texture_env_add, GL_ARB_texture_non_power_of_two (so no
@@ -148,6 +158,7 @@ static void ete_glGenTextures(ete_glsizei n, ete_gluint *textures)
 	}
 }
 
+#ifdef _WIN32
 static void *ete_wglGetProcAddress(const char *name)
 {
 	if (!name || !strncmp(name, "wgl", 3))
@@ -156,18 +167,57 @@ static void *ete_wglGetProcAddress(const char *name)
 	}
 	return (void *)ete_gl_zero;
 }
+#else
+static void *ete_glXGetProcAddressARB(const unsigned char *name)
+{
+	const char *n = (const char *)name;
+
+	if (!n)
+	{
+		return NULL;
+	}
+	/* GLEW reads the version and extension strings through this one too */
+	if (!strcmp(n, "glGetString"))
+	{
+		return (void *)ete_glGetString;
+	}
+	if (!strcmp(n, "glGetIntegerv"))
+	{
+		return (void *)ete_glGetIntegerv;
+	}
+	if (!strcmp(n, "glGetFloatv"))
+	{
+		return (void *)ete_glGetFloatv;
+	}
+	if (!strcmp(n, "glGenTextures"))
+	{
+		return (void *)ete_glGenTextures;
+	}
+	return (void *)ete_gl_zero;
+}
+#endif
 
 /* The import table slots (see 1. above). The renderer's and GLEW's calls
    read the function's address from __imp_<name>; defined here, they are this
    DLL's own data and opengl32.lib is never pulled in for them. */
+#ifdef _WIN32
 #define ETE_GL(name)        void *__imp_ ## name = (void *)ete_gl_zero;
 #define ETE_GL_OWN(name)    void *__imp_ ## name = (void *)ete_ ## name;
+#else
+/* functions of those names: the link takes them, there is no libGL in it */
+#define ETE_GL(name)        extern __typeof__(ete_gl_zero) name __attribute__((alias("ete_gl_zero")));
+#define ETE_GL_OWN(name)    extern __typeof__(ete_ ## name) name __attribute__((alias("ete_" #name)));
+#endif
 
 ETE_GL_OWN(glGetString)
 ETE_GL_OWN(glGetIntegerv)
 ETE_GL_OWN(glGetFloatv)
 ETE_GL_OWN(glGenTextures)
+#ifdef _WIN32
 ETE_GL_OWN(wglGetProcAddress)
+#else
+ETE_GL_OWN(glXGetProcAddressARB)
+#endif
 
 ETE_GL(glAlphaFunc)
 ETE_GL(glBegin)
@@ -235,7 +285,12 @@ ETE_GL(glVertex3f)
 ETE_GL(glVertex3fv)
 ETE_GL(glVertexPointer)
 ETE_GL(glViewport)
+#ifdef _WIN32
 ETE_GL(wglGetCurrentDC)
+#else
+ETE_GL(glXGetClientString)
+ETE_GL(glXQueryVersion)
+#endif
 
 /* ---------------------------------------------------------------------
    the window: none

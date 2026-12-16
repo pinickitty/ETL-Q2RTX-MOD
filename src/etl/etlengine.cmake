@@ -21,6 +21,13 @@
 #   build (ask first; 4 threads, below-normal priority):
 #   set _CL_=/MP4 & cmake --build <build> --config RelWithDebInfo --target etlengine -- /m:1
 #
+# ON LINUX (2026-12-16) the same file makes etlengine.so, from ET: Legacy's own
+# tag v2.86.2 (--recurse-submodules) or eG's, and any generator:
+#
+#   cmake -G Ninja -S <etlegacy> -B <build> -DCMAKE_BUILD_TYPE=RelWithDebInfo
+#     -DCMAKE_PROJECT_INCLUDE=<this repository>/src/etl/etlengine.cmake
+#   cmake --build <build> --target etlengine etlhost -j4
+#
 # Out comes etlengine.dll. It is ET: Legacy code, so it is never part of
 # q2rtx.exe (licence rule, user decision 2026-12-11). The game code (eG's
 # qagame/cgame/ui) is built by eG's own script, not here (BUILD_MOD OFF).
@@ -55,6 +62,9 @@ foreach(ete_off BUILD_SERVER BUILD_MOD CROSS_COMPILE32 RENDERER_DYNAMIC FEATURE_
 		INSTALL_EXTRA)
 	set(${ete_off} OFF CACHE BOOL "" FORCE)
 endforeach()
+# everything static goes into a shared library: position-independent code
+# (nothing to MSVC; needed on Linux)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 	set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()

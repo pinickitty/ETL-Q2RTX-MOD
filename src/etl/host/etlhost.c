@@ -1,7 +1,7 @@
 /*
 etlhost - the headless test host for the ET: Legacy engine DLL (STEP3-PLAN.md 3b, 2026-12-11)
 
-Loads etlengine.dll from beside itself, starts ET: Legacy with the null GL (no
+Loads etlengine.dll (etlengine.so on Linux) from beside itself, starts ET: Legacy with the null GL (no
 window) and no sound, runs it on the clock for a while and prints everything
 the engine says, so a map's scripts, entities and game code can be checked
 without the game or any window. The shape of src/doom3/host/d3host.c.
@@ -47,18 +47,32 @@ never put anything on the screen, so every Windows error box is switched off
 and a crash is printed and ends the process.
 */
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dbghelp.h>
+#define ENGINE_FILE "etlengine.dll"
+#else
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#define MAX_PATH PATH_MAX
+#define ENGINE_FILE "etlengine.so"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <signal.h>
-#include <dbghelp.h>
 #include <math.h>
 
 #include "etl/etlengine.h"
 
+#ifdef _WIN32
 static double clock_start;
 static double clock_scale;
 
@@ -69,12 +83,42 @@ static double now_seconds(void)
     return (double)c.QuadPart * clock_scale - clock_start;
 }
 
+static void clock_init(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    clock_scale = 1.0 / (double)f.QuadPart;
+    clock_start = (double)c.QuadPart * clock_scale;
+}
+#else
+static double clock_start;
+
+static double clock_raw(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void clock_init(void)
+{
+    clock_start = clock_raw();
+}
+
+static double now_seconds(void)
+{
+    return clock_raw() - clock_start;
+}
+#endif
+
 static void host_print(const char *text)
 {
     fputs(text, stdout);
     fflush(stdout);
 }
 
+#ifdef _WIN32
 /* ---- crashes: printed, never a box (as d3host) ---- */
 
 static void print_frame(HANDLE proc, DWORD64 addr)
@@ -214,6 +258,46 @@ static void no_dialogs(void)
     signal(SIGABRT, on_abort);
     SetUnhandledExceptionFilter(on_crash);
 }
+#else
+/* ---- crashes: the signal and the stack, printed (addr2line -e etlengine.so
+   names an offset's line) ---- */
+
+static void on_crash(int sig, siginfo_t *info, void *context)
+{
+    void *stack[32];
+    char line[128];
+    int n;
+
+    (void)context;
+    n = snprintf(line, sizeof(line), "\netlhost: CRASH: signal %d at address %p\n", sig, info->si_addr);
+    if (write(STDOUT_FILENO, line, (size_t)n) < 0)
+        _exit(3);
+    n = backtrace(stack, 32);
+    backtrace_symbols_fd(stack, n, STDOUT_FILENO);
+    _exit(3);
+}
+
+static void no_dialogs(void)
+{
+    static char alt_stack[1 << 16];     /* a stack overflow leaves none */
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    struct sigaction sa;
+    stack_t ss;
+    void *warm[1];
+    size_t i;
+
+    backtrace(warm, 1);     /* loads libgcc now, not in the handler */
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    sigaltstack(&ss, NULL);
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+        sigaction(sigs[i], &sa, NULL);
+}
+#endif
 
 /* ---- timed console lines ---- */
 
@@ -239,6 +323,7 @@ static void run_cmds(const ete_export_t *ete, double t)
 
 /* ---- paths ---- */
 
+#ifdef _WIN32
 static void folder_of_this_program(char *out, size_t size)
 {
     char *slash;
@@ -263,6 +348,100 @@ static int is_users_et_folder(const char *path)
            strstr(lower, "\\appdata\\");
 }
 
+static int full_path(const char *path, char *out, size_t size)
+{
+    return GetFullPathNameA(path, (DWORD)size, out, NULL) != 0;
+}
+
+static void make_folder(const char *path)
+{
+    CreateDirectoryA(path, NULL);
+}
+
+static void *load_engine(const char *path)
+{
+    HMODULE dll = LoadLibraryA(path);
+    if (!dll) {
+        fprintf(stdout, "etlhost: cannot load %s (error %lu)\n", path, GetLastError());
+        return NULL;
+    }
+    return (void *)dll;
+}
+
+static void *engine_symbol(void *dll, const char *name)
+{
+    return (void *)GetProcAddress((HMODULE)dll, name);
+}
+#else
+static void folder_of_this_program(char *out, size_t size)
+{
+    char *slash;
+    ssize_t n = readlink("/proc/self/exe", out, size - 1);
+    out[n > 0 ? n : 0] = '\0';
+    slash = strrchr(out, '/');
+    if (slash)
+        slash[1] = '\0';
+}
+
+/* absolute, links resolved; the last part need not exist yet */
+static int full_path(const char *path, char *out, size_t size)
+{
+    char real[PATH_MAX], parent[PATH_MAX];
+    const char *name;
+    char *slash;
+    size_t len;
+
+    if (realpath(path, real))
+        return snprintf(out, size, "%s", real) < (int)size;
+    if (snprintf(parent, sizeof(parent), "%s", path) >= (int)sizeof(parent))
+        return 0;
+    len = strlen(parent);
+    while (len > 1 && parent[len - 1] == '/')
+        parent[--len] = '\0';
+    slash = strrchr(parent, '/');
+    name = slash ? slash + 1 : parent;
+    if (!strcmp(name, "..") || !strcmp(name, "."))
+        return 0;
+    if (!slash) {
+        if (!realpath(".", real))
+            return 0;
+    } else {
+        *slash = '\0';
+        if (!realpath(slash == parent ? "/" : parent, real))
+            return 0;
+    }
+    return snprintf(out, size, "%s/%s", strcmp(real, "/") ? real : "", name) < (int)size;
+}
+
+/* the user's own ET: Legacy folders are never a home path here: ~/.etlegacy
+   (sys_unix.c Sys_DefaultHomePath), an install's etmain */
+static int is_users_et_folder(const char *path)
+{
+    char full[MAX_PATH + 1];
+    if (!full_path(path, full, MAX_PATH))
+        return 1;
+    strcat(full, "/");
+    return strstr(full, "/.etlegacy/") || strstr(full, "/etlegacy/etmain/") || strstr(full, "/etlegacy/legacy/");
+}
+
+static void make_folder(const char *path)
+{
+    mkdir(path, 0777);
+}
+
+static void *load_engine(const char *path)
+{
+    void *dll = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dll)
+        fprintf(stdout, "etlhost: cannot load %s (%s)\n", path, dlerror());
+    return dll;
+}
+
+static void *engine_symbol(void *dll, const char *name)
+{
+    return dlsym(dll, name);
+}
+#endif
 
 /* ---- the scene dump (4a) ---- */
 
@@ -585,7 +764,7 @@ int main(int argc, char **argv)
     long frames = 0;
     const char *engine_argv[256];
     int engine_argc = 0;
-    HMODULE dll;
+    void *dll;
     ete_get_api_t get_api;
     static ete_import_t import;
     const ete_export_t *ete;
@@ -593,16 +772,10 @@ int main(int argc, char **argv)
 
     no_dialogs();
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
-    {
-        LARGE_INTEGER f, c;
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&c);
-        clock_scale = 1.0 / (double)f.QuadPart;
-        clock_start = (double)c.QuadPart * clock_scale;
-    }
+    clock_init();
 
     folder_of_this_program(here, sizeof(here));
-    snprintf(dll_path, sizeof(dll_path), "%setlengine.dll", here);
+    snprintf(dll_path, sizeof(dll_path), "%s" ENGINE_FILE, here);
     snprintf(base_default, sizeof(base_default), "%s..", here);
     snprintf(home_default, sizeof(home_default), "%setlhome", here);
 
@@ -648,8 +821,11 @@ int main(int argc, char **argv)
 
     {
         static char base_full[MAX_PATH], home_full[MAX_PATH];
-        GetFullPathNameA(base ? base : base_default, sizeof(base_full), base_full, NULL);
-        GetFullPathNameA(home ? home : home_default, sizeof(home_full), home_full, NULL);
+        if (!full_path(base ? base : base_default, base_full, sizeof(base_full)) ||
+            !full_path(home ? home : home_default, home_full, sizeof(home_full))) {
+            fprintf(stdout, "etlhost: no such base or home folder\n");
+            return 2;
+        }
         base = base_full;
         home = home_full;
     }
@@ -657,14 +833,12 @@ int main(int argc, char **argv)
         fprintf(stdout, "etlhost: refusing home path %s: it is (or is under) the user's own ET: Legacy folders\n", home);
         return 2;
     }
-    CreateDirectoryA(home, NULL);
+    make_folder(home);
 
-    dll = LoadLibraryA(dll_path);
-    if (!dll) {
-        fprintf(stdout, "etlhost: cannot load %s (error %lu)\n", dll_path, GetLastError());
+    dll = load_engine(dll_path);
+    if (!dll)
         return 2;
-    }
-    get_api = (ete_get_api_t)GetProcAddress(dll, ETE_GET_API_NAME);
+    get_api = (ete_get_api_t)engine_symbol(dll, ETE_GET_API_NAME);
     import.api_version = ETE_API_VERSION;
     import.base_path = base;
     import.home_path = home;

@@ -2,8 +2,8 @@
 # directory scope: its source lists, the renderer1 target and the
 # client/engine/os _libraries interface targets exist.
 
-if(NOT WIN32)
-	message(FATAL_ERROR "etlengine: only the Windows platform layer is written so far")
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	message(FATAL_ERROR "etlengine: only the Windows and Linux platform layers are written so far")
 endif()
 if(NOT TARGET etl OR NOT TARGET renderer1 OR RENDERER_DYNAMIC)
 	message(FATAL_ERROR "etlengine: ET: Legacy did not make the client (etl) and a static GL1 renderer (renderer1) - see the options in etlengine.cmake")
@@ -27,13 +27,21 @@ set(ETE_SRC "${CMAKE_SOURCE_DIR}/src")
 #   - win_resource.rc: no icon in a DLL
 # sys_win32.c, con_log.c and sys_win32_dpi.c stay: they own nothing (the
 # copy's dead main() still names Sys_SetupDPIAwareness).
+# On Linux they are sys/sys_unix.c, which stays, and sys/con_tty.c (the tty
+# console, which takes the terminal and its signals), which goes.
 set(ete_platform ${PLATFORM_SRC})
 list(LENGTH ete_platform ete_before)
-list(REMOVE_ITEM ete_platform src/sys/sys_win32_con.c src/sys/con_win32.c src/sys/win_resource.rc)
+if(WIN32)
+	set(ete_platform_gone src/sys/sys_win32_con.c src/sys/con_win32.c src/sys/win_resource.rc)
+else()
+	set(ete_platform_gone src/sys/con_tty.c)
+endif()
+list(LENGTH ete_platform_gone ete_gone)
+list(REMOVE_ITEM ete_platform ${ete_platform_gone})
 list(LENGTH ete_platform ete_after)
 math(EXPR ete_removed "${ete_before} - ${ete_after}")
-if(NOT ete_removed EQUAL 3)
-	message(FATAL_ERROR "etlengine: src/sys/sys_win32_con.c, con_win32.c or win_resource.rc is not in PLATFORM_SRC under that name")
+if(NOT ete_removed EQUAL ete_gone)
+	message(FATAL_ERROR "etlengine: one of ${ete_platform_gone} is not in PLATFORM_SRC under that name")
 endif()
 
 # the client's own sources (client, server, botlib, sdl, sys_main, con_log...)
@@ -162,6 +170,25 @@ target_link_libraries(etlengine
 	os_libraries        # has to go after cURL and SDL, as etl's
 )
 
+if(NOT WIN32)
+	# ONE EXPORTED NAME. ELF binds a library's calls to the first definition in
+	# the process, and q2rtx has its own Cvar_Get, Com_Printf, SDL_... : all but
+	# ETE_GetAPI is local to the library (a Windows DLL is so by itself).
+	# NO LIBGL: sys/etl_nullgl.c defines the GL functions; -z defs makes one it
+	# lacks a link error.
+	get_target_property(ete_gl_libs opengl_renderer_libs INTERFACE_LINK_LIBRARIES)
+	list(LENGTH ete_gl_libs ete_before)
+	list(REMOVE_ITEM ete_gl_libs OpenGL::GL)
+	list(LENGTH ete_gl_libs ete_after)
+	if(ete_before EQUAL ete_after)
+		message(FATAL_ERROR "etlengine: OpenGL::GL is not in opengl_renderer_libs under that name")
+	endif()
+	set_target_properties(opengl_renderer_libs PROPERTIES INTERFACE_LINK_LIBRARIES "${ete_gl_libs}")
+	set(ete_map "${ETE_DIR}/etlengine.map")
+	target_link_libraries(etlengine "-Wl,--version-script=${ete_map}" "-Wl,-z,defs")
+	set_target_properties(etlengine PROPERTIES LINK_DEPENDS "${ete_map}")
+endif()
+
 # etl.exe stays a target of ET: Legacy's project but is not built with ALL
 set_target_properties(etl PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
 
@@ -169,7 +196,11 @@ set_target_properties(etl PROPERTIES EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BU
 add_executable(etlhost "${ETE_DIR}/host/etlhost.c")
 set_target_properties(etlhost PROPERTIES FOLDER "Q2RTX")
 target_include_directories(etlhost PRIVATE "${ETE_INC}")
-target_link_libraries(etlhost dbghelp)    # the crash stack, named from the PDBs
+if(WIN32)
+	target_link_libraries(etlhost dbghelp)    # the crash stack, named from the PDBs
+else()
+	target_link_libraries(etlhost dl m)
+endif()
 add_dependencies(etlhost etlengine)
 
 # Q2RTX will load the engine from <basedir>/etlengine, as Doom 3's from
@@ -180,8 +211,12 @@ foreach(ete_target etlengine etlhost)
 	add_custom_command(TARGET ${ete_target} POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${ETE_RUNTIME_DIR}"
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${ete_target}>" "${ETE_RUNTIME_DIR}"
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PDB_FILE:${ete_target}>" "${ETE_RUNTIME_DIR}"
 		VERBATIM)
+	if(WIN32)
+		add_custom_command(TARGET ${ete_target} POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_PDB_FILE:${ete_target}>" "${ETE_RUNTIME_DIR}"
+			VERBATIM)
+	endif()
 endforeach()
 
 # the source list, for the record (configure output)
