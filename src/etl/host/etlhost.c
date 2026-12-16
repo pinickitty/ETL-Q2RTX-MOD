@@ -6,7 +6,7 @@ window) and no sound, runs it on the clock for a while and prints everything
 the engine says, so a map's scripts, entities and game code can be checked
 without the game or any window. The shape of src/doom3/host/d3host.c.
 
-    etlhost [-base <dir>] [-home <dir>] [-seconds <n>] [-sound] [-net]
+    etlhost [-base <dir>] [-home <dir>] [-seconds <n>] [-hz <n>] [-sound] [-net]
             [-scene <file> [-scene-every <n>]] [-cmd <at> <text>]... [+cmd args]...
     etlhost -seconds 20 +set fs_game legacy_eg +devmap oasis
 
@@ -24,6 +24,10 @@ runs from a copy in the home path, never from an ET: Legacy install:
          Default: etlhome/ beside this program. Never the user's own ET: Legacy
          folders: a home path under Documents\ETLegacy or %APPDATA% is refused
 -seconds how long to run once init is done (default 30)
+-hz      pace the frames as a screen with vsync at <n> Hz does, and count the
+         refreshes missed after the first 3 s (the map's first frames are
+         slow): what a stutter in the game would be. Default: as fast as ET
+         runs
 -sound   keep ET's sound (default s_initsound 0)
 -net     keep ET's network (default net_enabled 0: a devmap runs over the
          loopback; no socket is opened, so nothing meets a real game - the
@@ -71,6 +75,8 @@ and a crash is printed and ends the process.
 #include <math.h>
 
 #include "etl/etlengine.h"
+
+#define HZ_SETTLE 3.0   /* -hz counts from here, s */
 
 #ifdef _WIN32
 static double clock_start;
@@ -760,6 +766,8 @@ int main(int argc, char **argv)
     char here[MAX_PATH], dll_path[MAX_PATH], base_default[MAX_PATH], home_default[MAX_PATH];
     const char *base = NULL, *home = NULL;
     double seconds = 30, t = 0, slowest = 0, init_s;
+    double hz = 0, next_tick = 0;
+    long missed = 0;
     int sound = 0, net = 0, i, state, code;
     long frames = 0;
     const char *engine_argv[256];
@@ -786,6 +794,8 @@ int main(int argc, char **argv)
             home = argv[++i];
         else if (!strcmp(argv[i], "-seconds") && i + 1 < argc)
             seconds = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-hz") && i + 1 < argc)
+            hz = atof(argv[++i]);
         else if (!strcmp(argv[i], "-sound"))
             sound = 1;
         else if (!strcmp(argv[i], "-net"))
@@ -883,6 +893,21 @@ int main(int argc, char **argv)
             }
         }
         took = now_seconds() - before;
+        if (hz > 0) {
+            /* a screen with vsync: the frame is shown at the next refresh, and
+               each refresh it was too late for repeats the one before */
+            double now = now_seconds();
+            if (next_tick == 0)
+                next_tick = now;
+            next_tick += 1.0 / hz;
+            while (next_tick < now) {
+                next_tick += 1.0 / hz;
+                if (t >= HZ_SETTLE)
+                    missed++;
+            }
+            while (now_seconds() < next_tick)
+                ;
+        }
         if (took > slowest)
             slowest = took;
         frames++;
@@ -913,6 +938,9 @@ int main(int argc, char **argv)
         ete->shutdown();
         code = 0;
     }
+    if (hz > 0 && t > HZ_SETTLE)
+        fprintf(stdout, "etlhost: at %.0f Hz: %ld refreshes missed, %.1f a second (from %.0f s on)\n",
+                hz, missed, missed / (t - HZ_SETTLE), HZ_SETTLE);
     fprintf(stdout, "etlhost: %ld frames in %.1f s (slowest %.0f ms), exit %d\n", frames, t, slowest * 1000, code);
     fflush(stdout);
     return code;

@@ -371,6 +371,10 @@ static bool etl_start(const char *map)
     if (bots)
         ARG3("+set", "omnibot_path", omni);
     ARG3("+set", "sv_maxclients", maxclients);
+    /* We pace the frames. Com_Frame sleeps until 1/com_maxfps has passed, and
+       its default of 125 made a faster screen show the same ET frame twice
+       (about 19 times a second at 144 Hz). 500 is the most ET accepts. */
+    ARG3("+set", "com_maxfps", "500");
 #undef ARG3
     if (online) {
         argv[argc++] = "+connect";
