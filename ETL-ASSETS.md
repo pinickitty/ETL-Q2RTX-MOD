@@ -51,6 +51,16 @@ It replaces the Splatterladder HD Pack (`z_hdet.pk3`, `z_hdet2.6.pk3`, `z_axis.p
 used until 2026-12-10. Don't keep them alongside it: packs load in alphabetical order, so
 `z_hdet2.6.pk3` would cover nearly all of it.
 
+## Surface detail: `q2rtx_et_media.pkz` (you make it; optional)
+
+Normal and roughness maps for ET's surfaces, made on your own PC from your own copy of the art:
+
+    python tools/et/et_media_pack.py classify . <a work folder>
+    python tools/et/et_media_pack.py build . <the same folder>
+
+It goes into `etmain/` above the pk3s, which stay as they are; ET itself does not read it, so a pure server does
+not mind. Delete the file to be without it. It is made from ET's art: not to be passed on. Not yet seen in the game.
+
 ## The ET: Legacy maps
 
 The ten `etl_*_v*.pk3` map packs are ET: Legacy's own remakes of the classic maps. Get them from ET: Legacy

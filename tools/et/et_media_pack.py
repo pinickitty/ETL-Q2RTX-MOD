@@ -1,12 +1,19 @@
 """The Enemy Territory media pack: our PBR additions to ET's own art (plan Step 9).
 
-Stage 1, here: WHAT EVERY SURFACE IS MADE OF. Walks every shader and plain
-texture the maps and the models draw, names each one's material and says what
-that rests on. Later stages make normal, roughness and glow maps from it.
-
+1. WHAT EVERY SURFACE IS MADE OF. Walks every shader and plain texture the maps
+and the models draw, names each one's material and says what that rests on.
 Reads the pk3s only and needs nothing but Python 3:
 
     python -I et_media_pack.py classify <game folder> <out folder>
+
+2. THE PACK, from that list. A normal map and a roughness map for each picture a
+map's solid surfaces are drawn from, and et.mat, which hands them to the engine
+(refresh/vkpt/material.c ET_MATERIAL_FILE). Needs numpy and Pillow:
+
+    python et_media_pack.py build <game folder> <out folder>
+
+    writes <game folder>/etmain/q2rtx_et_media.pkz. Take the file away and the
+    game is as it was: nothing of ET's is changed.
 
 <game folder> holds etmain/ and legacy/. Written to <out folder>:
     et_materials.csv    a line a surface: material, evidence, use
@@ -23,6 +30,8 @@ The evidence, best first:
     default   a map's solid surface with no steps of its own: the game plays the
               stone step there, so "masonry" (stone, concrete or plaster, which of
               them not known; they are alike in how they shine)
+    vision    a vision model's word (et_vision.py), only where the names say nothing;
+              over "default" only if it names a kind of masonry
 (Not evidence, though it looks it: the letter in id's names, "wall_c03",
 "door_m01". Against the steps, "m" is metal 66 times and wood 43.)
 The steps name the sound underfoot, which the mapper chose per surface, so they
@@ -59,7 +68,7 @@ WORDS = [
     ("snow", "snow ice icy icicle icicles frost"),
     ("grass", "grass lawn"),
     ("metal", "metal steel iron rust rusty rusted corrugated girder girders grate grating rail rails pipe pipes tin copper brass "
-              "chrome machine machinery radiator hinge rivet rivets barbed barbwire wire chain cable tank truck train "
+              "chrome machine machinery radiator hinge rivet rivets barbed barbwire wire chain flak flakgun cable tank truck train "
               "locomotive panzer gun weapon weapons rifle pistol mg mg42 mortar barrel vent duct ladder gauge generator "
               "transformer engine fan bolt lock safe vault helmet antenna radar boiler valve crane crate_metal shutter "
               "locker knife grenade ammo dynamite wrench pliers axle wheel whl "
@@ -73,7 +82,7 @@ WORDS = [
     ("concrete", "concrete cement bunker asphalt road street pavement sidewalk curb"),
     ("plaster", "plaster stucco wallpaper ceiling paint painted drywall"),
     ("gravel", "gravel pebble pebbles ballast"),
-    ("sand", "sand desert dune dunes beach"),
+    ("sand", "sand desert dune dunes"),
     ("dirt", "dirt mud muddy ground earth soil track tracks terrain terrain1"),
     ("rock", "rock rocks stone stones cliff cliffs cave mountain boulder marble granite cobble cobblestone cobblestones wall walls"),
     ("cloth", "cloth fabric canvas tarp flag banner curtain curtains carpet rug net netting camo tent sandbag sandbags "
@@ -105,6 +114,10 @@ VARIANT = re.compile(r"_(landmine|nofoliage|axis|allied|slick|ladder|nodraw|noim
 SAME = {frozenset(p) for p in (("rubble", "gravel"), ("rubble", "rock"), ("gravel", "rock"), ("gravel", "dirt"),
         ("grass", "dirt"), ("gravel", "sand"), ("grass", "foliage"), ("carpet", "cloth"), ("roof", "tile"),
         ("gravel", "concrete"), ("rubble", "concrete"), ("rubble", "brick"), ("rubble", "dirt"), ("glass", "lamp"))}
+# what rests on these is asked of the vision model, if it has been run
+ASK_VISION = ("folder", "picture's name", "picture's folder", "default", "")
+VISION = {"stone": "rock"}          # its word -> ours
+MASONRY = ("rock", "brick", "concrete", "plaster", "tile")
 EXTS = (".tga", ".jpg", ".jpeg", ".png")
 
 
@@ -137,16 +150,24 @@ class Shader:
         self.parms = [p.lower() for p in re.findall(r"(?im)^\s*surfaceparm\s+(\S+)", body)]
         self.light = bool(re.search(r"(?im)^\s*q3map_surfacelight\s+[1-9]", body))
         self.images, self.blends = [], []
+        self.stages = []        # (picture or None, blend, how it is laid on): every stage, as the engine counts them
+        self.animated = bool(re.search(r"(?im)^\s*(?:animmap|videomap|deformvertexes)\s", body)
+                             or re.search(r"(?im)^\s*(?:tcmod\s+(?!scale|transform)|(?:rgb|alpha)gen\s+wave)", body))
         for stage in re.findall(r"\{([^{}]*)\}", body):
             m = re.search(r"(?im)^\s*(?:clampmap|map)\s+(\S+)", stage) or re.search(r"(?im)^\s*animmap\s+\S+\s+(\S+)", stage)
-            if m and not m.group(1).startswith(("$", "*")):
-                self.images.append(noext(m.group(1)))
-                b = re.search(r"(?im)^\s*blendfunc\s+(.+)", stage)
-                self.blends.append(b.group(1).strip().lower() if b else "")
+            b = re.search(r"(?im)^\s*blendfunc\s+(.+)", stage)
+            b = " ".join(b.group(1).lower().split()) if b else ""
+            pic = noext(m.group(1)) if m and not m.group(1).startswith(("$", "*")) else None
+            self.stages.append((pic, b, "env" if re.search(r"(?im)^\s*tcgen\s+env", stage) else
+                                "moved" if re.search(r"(?im)^\s*tc(?:mod|gen)\s", stage) else ""))
+            if pic:
+                self.images.append(pic)
+                self.blends.append(b)
         m = re.search(r"(?im)^\s*implicit(?:map|mask|blend)\s+(\S+)", body)
         if m:
             self.images.insert(0, name if m.group(1) == "-" else noext(m.group(1)))
             self.blends.insert(0, "")
+            self.stages.insert(0, (self.images[0], "", ""))
 
 
 def read_packs(game):
@@ -263,16 +284,21 @@ def same(a, b):
     return a == b or frozenset((a, b)) in SAME
 
 
-def classify(game, outdir):
-    files, _ = read_packs(game)
-    if not files:
-        sys.exit("no pk3 files in %s/etmain or legacy" % game)
+def read_shaders(files):
     shaders = {}
     for low in sorted(files):
         if low.startswith("scripts/") and low.endswith(".shader"):
             z, n = files[low]
             for name, body in shader_blocks(z.read(n).decode("latin-1")):
                 shaders.setdefault(name, Shader(name, body))   # the first one wins, as in the engine
+    return shaders
+
+
+def classify(game, outdir):
+    files, _ = read_packs(game)
+    if not files:
+        sys.exit("no pk3 files in %s/etmain or legacy" % game)
+    shaders = read_shaders(files)
 
     use, maps = {}, 0
     for low in sorted(files):
@@ -286,6 +312,12 @@ def classify(game, outdir):
                 u["flags"] |= flags
     for name, cnt in model_surfaces(files).items():
         use.setdefault(name, {"maps": {}, "flags": 0, "models": 0})["models"] = cnt
+
+    said = {}
+    if os.path.exists(os.path.join(outdir, "et_vision.csv")):
+        with open(os.path.join(outdir, "et_vision.csv"), encoding="utf-8") as f:
+            said = {r["picture"]: VISION.get(r["answer"], r["answer"]) for r in csv.DictReader(f)}
+    known = {m for m, _ in WORDS} | {"carpet"}
 
     rows, agree, clash = [], collections.Counter(), collections.Counter()
     for name in sorted(use):
@@ -318,10 +350,15 @@ def classify(game, outdir):
                 final, why = "masonry", "default"
             else:
                 final, why = "effect", "see-through"
+        seen = said.get(images[0]) if images else None
+        rests_on = why
+        # (no water: ET marks every liquid itself, and it saw water in 17 models)
+        if seen in known and seen != "water" and why in ASK_VISION and (why != "default" or seen in MASONRY):
+            final, why = seen, "vision"
         if step and guess and how == "name":
             (agree if same(step, guess) else clash)[(step, guess)] += 1
         rows.append({
-            "name": name, "material": final, "evidence": why, "by_steps": step or "", "by_name": guess or "",
+            "name": name, "material": final, "evidence": why, "by_steps": step or "", "by_name": guess or "", "by_vision": seen or "", "without_vision": rests_on,
             "glows": int(bool(sh and sh.light)), "scripted": int(bool(sh)), "stages": len(images),
             "maps": len(u["maps"]), "area": round(sum(u["maps"].values())), "models": u["models"],
             "missing_picture": int(not have), "pictures": " ".join(dict.fromkeys(images)),
@@ -341,7 +378,7 @@ def classify(game, outdir):
     print("%d maps, %d surfaces to class (%d on maps, %d on models), %d shader scripts read"
           % (maps, len(rows), sum(r["maps"] > 0 for r in rows), sum(r["models"] > 0 for r in rows), len(shaders)))
     print("\n%-22s %8s %12s" % ("evidence", "surfaces", "map area"))
-    for e in ("script", "map", "look", "name", "folder", "picture's name", "picture's folder", "default", "see-through", ""):
+    for e in ("script", "map", "look", "name", "folder", "picture's name", "picture's folder", "vision", "default", "see-through", ""):
         rr = [r for r in rows if r["evidence"] == e]
         print("%-22s %8d %11.1f%%" % (e or "NONE", len(rr), 100 * sum(r["area"] for r in rr) / area))
     print("\n%-22s %8s %12s %8s" % ("material", "surfaces", "map area", "models"))
@@ -356,7 +393,134 @@ def classify(game, outdir):
         sum(r["glows"] for r in rows), sum(r["missing_picture"] for r in rows), len(review)))
 
 
+# HOW A MATERIAL SHINES: the mean slope of its bumps, its roughness, how far the
+# roughness follows the picture (dark cracks rougher), its specular share.
+# First values, by kind; NOT YET SEEN in the game. Nothing is made metallic:
+# ET's pictures have their light painted in, and a metal shows no diffuse
+# light, so a metallic wall would go dark where the game shows it lit.
+LOOK = {
+    "metal": (.20, .45, .20, .6), "wood": (.20, .70, .15, .35), "rock": (.30, .88, .10, .25),
+    "brick": (.28, .88, .10, .25), "concrete": (.18, .82, .10, .25), "plaster": (.12, .88, .08, .2),
+    "tile": (.14, .40, .15, .5), "masonry": (.22, .85, .10, .25), "gravel": (.35, .92, .06, .2),
+    "dirt": (.25, .95, .05, .15), "sand": (.15, .95, .05, .15), "snow": (.12, .75, .10, .3),
+    "grass": (.25, .95, .05, .15), "roof": (.26, .78, .12, .3), "carpet": (.12, 1.0, .0, .05),
+    "cloth": (.12, .95, .05, .1), "paper": (.05, .70, .05, .25),
+}
+LAYER = ("", "blend", "gl_src_alpha gl_one_minus_src_alpha")
+FILTER = ("filter", "gl_dst_color gl_zero", "gl_zero gl_src_color")
+PACK = "q2rtx_et_media.pkz"
+MAX_STAGES = 8          # shader/constants.h Q3P_MAX_STAGES
+
+
+def make_maps(im, material):
+    """(normal map, roughness map) from a picture's own light and dark"""
+    import numpy as np
+    from PIL import Image
+    slope, rough, spread, _ = LOOK[material]
+    a = np.asarray(im, np.float32) / 255
+    a = np.where(a <= .04045, a / 12.92, ((a + .055) / 1.055) ** 2.4)
+    l = np.sqrt(a @ np.array([.2126, .7152, .0722], np.float32))
+    h, w = l.shape
+    f = np.fft.fft2(l)
+    r2 = np.fft.fftfreq(h)[:, None] ** 2 + np.fft.fftfreq(w)[None] ** 2
+    blur = lambda s: np.real(np.fft.ifft2(f * np.exp(-2 * np.pi ** 2 * s * s * r2)))     # wraps, as a tile does
+    up = max(w, h) / 256        # a bump is as wide on an upscaled picture as on the one it came from
+    fine = l - blur(12 * up)
+    height = (.6 * fine + .4 * (blur(1.5 * up) - blur(24 * up))) * 6 * up
+    # (the wrapped differences; y runs DOWN the picture, as in Quake II RTX's own maps)
+    nx, ny = (np.roll(height, 1, 1) - np.roll(height, -1, 1)) / 2, (np.roll(height, 1, 0) - np.roll(height, -1, 0)) / 2
+    # to the material's slope, but a flat picture is not blown up into bumps
+    k = min(slope / max(float(np.hypot(nx, ny).mean()), 1e-6), 2.0)
+    n = np.dstack([nx * k, ny * k, np.ones_like(nx)])
+    n /= np.linalg.norm(n, axis=2, keepdims=True)
+    ro = np.clip(rough - spread * np.clip(fine / max(float(fine.std()), 1e-3) / 2, -1, 1), .3, 1)
+    # (z as it is, x and y about the middle: material.c, the shaders' rgbToNormal; alpha 0 = no metal)
+    rgba = np.dstack([n[..., 0] * 127.5 + 127.5, n[..., 1] * 127.5 + 127.5, n[..., 2] * 255, np.zeros_like(nx)])
+    return Image.fromarray(np.clip(rgba + .5, 0, 255).astype(np.uint8)), Image.fromarray((ro * 255 + .5).astype(np.uint8))
+
+
+def build(game, outdir):
+    import io
+    from PIL import Image
+    files, _ = read_packs(game)
+    shaders = read_shaders(files)
+    with open(os.path.join(outdir, "et_materials.csv"), encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r["maps"] != "0"]
+    made, lines, skipped, area, done = {}, [], collections.Counter(), 0, 0
+
+    def maps_of(pic, material):
+        """the names of a picture's two maps, made the first time"""
+        if pic in made:
+            return made[pic]
+        got = next((files[pic + e] for e in EXTS if pic + e in files), None)
+        out = "pbr/" + (pic[9:] if pic.startswith("textures/") else pic)
+        made[pic] = None
+        if got and len(out) + 10 < 64:      # MAX_QPATH
+            try:
+                im = Image.open(io.BytesIO(got[0].read(got[1]))).convert("RGB")
+            except OSError:
+                return None
+            if min(im.size) >= 8:
+                made[pic] = (out + "_n.png", out + "_rough.png", make_maps(im, material))
+        return made[pic]
+
+    for r in sorted(rows, key=lambda r: r["name"]):
+        area += int(r["area"])
+        sh, mat, entry = shaders.get(r["name"]), r["material"], []
+        if mat not in LOOK:
+            skipped[mat or "unknown"] += 1
+            continue
+        if sh and sh.light:
+            skipped["glows"] += 1
+            continue
+        stages = sh.stages if sh else [(r["name"], "", "")]
+        pics = [st for st in stages if st[0] and st[2] != "env" and "envmap" not in st[0]]
+        if sh and (sh.animated or len([st for st in stages if st[0]]) > 1):
+            # drawn stage by stage (q3stages.c vkpt_q3_wants_program): a map for each layer
+            first = True
+            for i, (pic, blend, how) in enumerate(stages[:MAX_STAGES]):
+                if not pic or how == "env" or "envmap" in pic:
+                    continue
+                solid = blend in LAYER or (first and blend in FILTER)
+                first = False
+                if not solid:
+                    continue
+                m = by_name(pic)[0]
+                m = m if m in LOOK else mat
+                got = maps_of(pic, m)
+                if got:
+                    entry += ["stage%d_texture_normals %s" % (i, got[0]), "stage%d_texture_roughness %s" % (i, got[1]),
+                              "stage%d_specular_factor %g" % (i, LOOK[m][3])]
+        elif pics:
+            got = maps_of(pics[0][0], mat)
+            if got:
+                entry = ["texture_normals " + got[0], "texture_roughness " + got[1], "specular_factor %g" % LOOK[mat][3],
+                         "metalness_factor 0"]
+        if entry:
+            lines += ["", r["name"] + ":"] + ["\t" + e for e in entry]
+            done += int(r["area"])
+        else:
+            skipped["no picture or layer to use"] += 1
+    if not lines:
+        sys.exit("nothing to pack")
+    path = os.path.join(game, "etmain", PACK)
+    with zipfile.ZipFile(path + ".new", "w") as z:
+        z.writestr(zipfile.ZipInfo("et.mat"), "# Enemy Territory's surfaces: made by tools/et/et_media_pack.py, do not edit.\n"
+                   "# Made from ET's own art: for your own use, not to be passed on.\n" + "\n".join(lines) + "\n")
+        n = 0
+        for got in made.values():
+            for name, im in zip(got[:2], got[2]) if got else ():
+                b = io.BytesIO()
+                im.save(b, "PNG")
+                z.writestr(zipfile.ZipInfo(name), b.getvalue())
+                n += 1
+    os.replace(path + ".new", path)
+    print("%s: %d materials, %d maps, %.0f MB; %.1f%% of the map area" % (
+        path, sum(l.endswith(":") for l in lines), n, os.path.getsize(path) / 1e6, 100 * done / max(area, 1)))
+    print("left as they were:", ", ".join("%s %d" % kv for kv in skipped.most_common()))
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] != "classify":
+    if len(sys.argv) != 4 or sys.argv[1] not in ("classify", "build"):
         sys.exit(__doc__)
-    classify(sys.argv[2], sys.argv[3])
+    {"classify": classify, "build": build}[sys.argv[1]](sys.argv[2], sys.argv[3])

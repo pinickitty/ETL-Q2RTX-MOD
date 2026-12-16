@@ -13,6 +13,9 @@
   * Sky portals, suns and moons, light-shaft cards, decals blended as the game blends them, two-sided
     lightmapped surfaces, alpha-blended glass and liquids drawn by their shader stages
 
+  * Optional surface detail (`tools/et/et_media_pack.py`): normal and roughness maps made from your own copy of
+    ET's pictures, loaded from `etmain/q2rtx_et_media.pkz` on ET maps only. Not yet checked in a picture
+
 **ET's own game (`etl_game 1`):**
   * `etlengine.dll`: ET: Legacy 2.86.2's engine built as a headless DLL behind a plain-C API
     (`inc/etl/etlengine.h`, `src/etl/`); GPL v3, kept out of q2rtx.exe

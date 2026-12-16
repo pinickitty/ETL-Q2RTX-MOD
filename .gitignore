@@ -75,3 +75,4 @@ dist/
 
 # the ET engine's headless test host (src/etl/host), copied beside etlengine.so on Linux
 etlengine/etlhost
+__pycache__/

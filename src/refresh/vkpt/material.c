@@ -2488,6 +2488,33 @@ static int save_to_source_files(void)
 	return changed - saved;
 }
 
+/* The map's own material definitions, from <map>.mat - and under them, on an
+   Enemy Territory map, et.mat: the ones tools/et/et_media_pack.py makes for all
+   of ET's surfaces. Read here and not with materials/ at the start, because
+   ET's files are on the search path only while one of its maps is (files.c
+   FS_SetETMode), and so that they touch no other game's textures of the same
+   name. Returns how many definitions there are. */
+#define ET_MATERIAL_FILE "et.mat"     // sorts before maps/: the map's own entry wins
+
+static uint32_t load_map_materials(const char* file_name)
+{
+	uint32_t count = 0;
+	if (FS_ETMode())
+	{
+		count = load_material_file(ET_MATERIAL_FILE, r_map_materials, MAX_PBR_MATERIALS);
+		if (count > 0)
+			Com_Printf("Loaded %d materials from %s\n", count, ET_MATERIAL_FILE);
+	}
+	if (count < MAX_PBR_MATERIALS)
+	{
+		uint32_t own = load_material_file(file_name, r_map_materials + count, MAX_PBR_MATERIALS - count);
+		if (own > 0)
+			Com_Printf("Loaded %d materials from %s\n", own, file_name);
+		count += own;
+	}
+	return count;
+}
+
 void MAT_ChangeMap(const char* map_name)
 {
 	/* THE SAME MAP RELOADING IS NOT A MAP CHANGE. Every CL_PrepRefresh rebuilds
@@ -2519,12 +2546,11 @@ void MAT_ChangeMap(const char* map_name)
 	truncate_extension(map_name, map_name_no_ext, sizeof(map_name_no_ext));
 	char file_name[MAX_QPATH];
 	Q_snprintf(file_name, sizeof(file_name), "%s.mat", map_name_no_ext);
-	num_map_materials = load_material_file(file_name, r_map_materials, MAX_PBR_MATERIALS);
+	num_map_materials = load_map_materials(file_name);
 	if (num_map_materials > 0) {
 		// find_material_sorted binary-searches this table. Unsorted, an entry
 		// that comes after one with a larger name was never found.
 		sort_and_deduplicate_materials(r_map_materials, &num_map_materials);
-		Com_Printf("Loaded %d materials from %s\n", num_map_materials, file_name);
 	}
 
 	// if there are any overrides now or there were some overrides before,
@@ -6864,7 +6890,7 @@ static void material_command_reload(void)
 
 		memset(r_map_materials, 0, sizeof(r_map_materials));
 		vkpt_q3_stage_override_clear(Q3SS_SCOPE_MAP);
-		num_map_materials = load_material_file(file_name, r_map_materials, MAX_PBR_MATERIALS);
+		num_map_materials = load_map_materials(file_name);
 		if (num_map_materials > 0) {
 			sort_and_deduplicate_materials(r_map_materials, &num_map_materials);
 			Com_Printf("Loaded %d materials from %s\n", num_map_materials, file_name);

@@ -4548,8 +4548,19 @@ static void rename_et_maps(pack_t *pack)
     pack_calc_hashes(pack);
 }
 
+// the pk3s in Enemy Territory's order, then our own .pkz packs above them all:
+// what tools/et/et_media_pack.py adds to ET's art (q2rtx_et_media.pkz). ET
+// itself reads no .pkz, so its pure check does not see them.
+static int et_pakcmp(const void *p1, const void *p2)
+{
+    const char *s1 = *(const char **)p1, *s2 = *(const char **)p2;
+    int z1 = !COM_CompareExtension(s1, ".pkz"), z2 = !COM_CompareExtension(s2, ".pkz");
+
+    return z1 != z2 ? z1 - z2 : pakcmp(p1, p2);
+}
+
 // <basedir>/<sub>: every pk3 in it, in Enemy Territory's order (a later name
-// wins), then the folder itself for loose files. Above everything added so
+// wins), then our .pkz packs, then the folder itself for loose files. Above everything added so
 // far - searched only for an Enemy Territory map (FS_SEARCH_ET). Returns how
 // many pk3 files went on the path.
 static int add_et_dir(const char *sub)
@@ -4566,10 +4577,15 @@ static int add_et_dir(const char *sub)
         listfiles_t list;
 
         memset(&list, 0, sizeof(list));
-        list.filter = ".pk3";
+        list.filter = ".pk3;.pkz";
         Sys_ListFiles_r(&list, dir, 0);
-        qsort(list.files, list.count, sizeof(list.files[0]), pakcmp);
+        qsort(list.files, list.count, sizeof(list.files[0]), et_pakcmp);
         for (int i = 0; i < list.count; i++) {
+            const bool ours = !COM_CompareExtension(list.files[i], ".pkz");
+            if (ours && !count) {       // no ET without its own data
+                Z_Free(list.files[i]);
+                continue;
+            }
             if (Q_concat(path, sizeof(path), dir, "/", list.files[i]) < sizeof(path)) {
                 pack_t *pack = load_pack_file(path);
                 if (pack) {
@@ -4580,7 +4596,10 @@ static int add_et_dir(const char *sub)
                     search->pack = pack_get(pack);
                     search->next = fs_searchpaths;
                     fs_searchpaths = search;
-                    count++;
+                    if (ours)
+                        Com_Printf("Enemy Territory media pack: %s\n", path);
+                    else
+                        count++;
                 } else {
                     Com_EPrintf("Couldn't load %s: %s\n", path, Com_GetLastError());
                 }

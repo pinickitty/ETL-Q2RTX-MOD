@@ -26,7 +26,8 @@ The repo sits inside a work folder that also holds what is never committed:
 | `extra_shots.ps1`, `et_extra_cams.txt` | cameras 6 to 9 of each map |
 | `reshoot_all.ps1` | all ten cameras on all 16 maps, stock then ours |
 | `build_q2rtx_pdb.bat` | Release build with a .pdb, 4 compile jobs, one project at a time |
-| `et_media_pack.py` | `classify <game folder> <out folder>`: what each surface of the maps and models is made of, and on what evidence (Step 9, first stage) |
+| `et_media_pack.py` | `classify <game folder> <out folder>`: what each surface of the maps and models is made of, and on what evidence; `build`: normal and roughness maps from ET's pictures, packed into `etmain/q2rtx_et_media.pkz` (Step 9; needs numpy and Pillow) |
+| `et_vision.py` | asks InvokeAI's LLaVA about the surfaces whose names say nothing, for `classify` (optional; needs Pillow) |
 | `et_*.py`, `tga_look.py` | read-only map file checks (lights, sky, sun, lightmaps, entities) |
 
 `etl_ref_shots.ps1` also needs `tools\et\limbo_menu_template.jpg`: a stock
