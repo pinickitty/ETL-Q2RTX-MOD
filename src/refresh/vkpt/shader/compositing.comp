@@ -53,6 +53,15 @@ void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_fr
 	int field_left = (ipos.x >= global_ubo.pt_field_offset) ? global_ubo.pt_field_offset : 0;
 	int field_right = field_left + global_ubo.pt_field_offset;
 	float sum_w = 1.0;
+	/* (No sample counts for more than eight times full light. The rules clip at full
+	   light anyway, and one spike of thousands among the 25 made the mean so bright
+	   that the clip turned the 24 others next to black: dark specks five pixels
+	   wide, 2026-12-16.) */
+	const float most = global_ubo.pt_maxlight > 0.0 ? 8.0 * global_ubo.pt_maxlight : 1e9;
+	const float most_lf = most * STORAGE_SCALE_LF / max(global_ubo.flt_scale_lf, 1e-3);
+	const float most_hf = most * STORAGE_SCALE_HF / max(global_ubo.flt_scale_hf, 1e-3);
+	low_freq *= min(1.0, most_lf / max(max(low_freq.r, max(low_freq.g, low_freq.b)), 1e-6));
+	high_freq *= min(1.0, most_hf / max(max(high_freq.r, max(high_freq.g, high_freq.b)), 1e-6));
 	for (int y = -radius; y <= radius; y++)
 	{
 		for (int x = -radius; x <= radius; x++)
@@ -65,8 +74,10 @@ void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_fr
 				* pow(max(dot(normal, decode_normal(texelFetch(TEX_PT_NORMAL_A, p, 0).x)), 0.0), 16.0);
 			if (w < 0.01)
 				continue;
-			low_freq += w * texelFetch(TEX_PT_COLOR_LF_SH, p, 0).rgb;
-			high_freq += w * unpackRGBE(texelFetch(TEX_PT_COLOR_HF, p, 0).x);
+			vec3 lf = texelFetch(TEX_PT_COLOR_LF_SH, p, 0).rgb;
+			vec3 hf = unpackRGBE(texelFetch(TEX_PT_COLOR_HF, p, 0).x);
+			low_freq += w * lf * min(1.0, most_lf / max(max(lf.r, max(lf.g, lf.b)), 1e-6));
+			high_freq += w * hf * min(1.0, most_hf / max(max(hf.r, max(hf.g, hf.b)), 1e-6));
 			specular += w * unpackRGBE(texelFetch(TEX_PT_COLOR_SPEC, p, 0).x);
 			sum_w += w;
 		}

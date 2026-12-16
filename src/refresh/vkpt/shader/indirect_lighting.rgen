@@ -1602,6 +1602,12 @@ main()
 		low_freq.shY.xyz += bounce_contrib;
 	#endif
 
+		// (as restir_gi.rgen gi_add_lf: past ~64 the channel would hold +Inf, and
+		// compositing makes a NaN of it that DLSS Ray Reconstruction keeps - black
+		// specks round pirates' lamps, 2026-12-16)
+		if(global_ubo.flt_enable == 0)
+			low_freq.shY.xyz = min(low_freq.shY.xyz, vec3(65000.0));
+
 		STORE_SH(IMG_PT_COLOR_LF_SH, IMG_PT_COLOR_LF_COCG, ipos, low_freq);
 	}
 }
