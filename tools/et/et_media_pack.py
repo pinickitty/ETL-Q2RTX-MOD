@@ -499,6 +499,10 @@ def build(game, outdir):
     for r in sorted(rows, key=lambda r: r["name"]):
         area += int(r["area"])
         sh, mat, entry = shaders.get(r["name"]), r["material"], []
+        # "tile" is the shiniest there is; on the vision model's word alone it was
+        # etl_sp_delivery's concrete ceilings, which mirrored the lamps under them
+        if mat == "tile" and r["evidence"] == "vision":
+            mat = "masonry"
         if mat not in LOOK:
             skipped[mat or "unknown"] += 1
             continue
