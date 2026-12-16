@@ -28,4 +28,9 @@ The repo sits inside a work folder that also holds what is never committed:
 | `build_q2rtx_pdb.bat` | Release build with a .pdb, 4 compile jobs, one project at a time |
 | `et_*.py`, `tga_look.py` | read-only map file checks (lights, sky, sun, lightmaps, entities) |
 
+`etl_ref_shots.ps1` also needs `tools\et\limbo_menu_template.jpg`: a stock
+screenshot with ET's team (limbo) menu open, which it uses to keep the shot
+without the menu. It is ET's own art, so it is not committed (`*.jpg` is ignored):
+copy yours in, or take one in stock ET: Legacy with the limbo menu up.
+
 One game at a time, below-normal priority, a timeout on every run.
