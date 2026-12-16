@@ -82,7 +82,7 @@ static cvar_t   *levelshot_camera;  // "x y z pitch yaw": the camera, in place o
 static cvar_t   *levelshot_view;    // above 0: an Enemy Territory map's Nth limbo camera instead
 static cvar_t   *levelshot_delay;   // seconds the picture settles before it is taken
 static cvar_t   *levelshot_burst;   // frames written before the shot, to see what moves (0 = none)
-static cvar_t   *levelshot_burst_full;  // 1 = those frames pixel for pixel (shimmer a pixel wide is averaged away in a small one)
+static cvar_t   *levelshot_burst_full;  // 1 = those frames pixel for pixel (shimmer a pixel wide is averaged away in a small one), 2 = the whole screen too, not its 4:3
 static cvar_t   *levelshot_burst_ms;    // milliseconds between them
 static int      ls_burst_done, ls_burst_time;
 static cvar_t   *levelshot_dark;    // mean brightness (0..255) under which another camera is tried
@@ -776,7 +776,10 @@ void CL_LevelshotFrame(void)
         if (ls_burst_done && cls.realtime - ls_burst_time < (unsigned)Cvar_ClampInteger(levelshot_burst_ms, 0, 5000))
             return;
         int bw = LS_WIDTH, bh = LS_HEIGHT;
-        if (levelshot_burst_full->integer && r_config.width > 0 && r_config.height > 0) {
+        if (levelshot_burst_full->integer > 1 && r_config.width > 0 && r_config.height > 0) {
+            bw = r_config.width;
+            bh = r_config.height;
+        } else if (levelshot_burst_full->integer && r_config.width > 0 && r_config.height > 0) {
             // the 4:3 the grab crops to, at its own size
             bh = r_config.height;
             bw = bh * 4 / 3;

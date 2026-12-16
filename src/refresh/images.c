@@ -440,7 +440,7 @@ static int IMG_SaveJPG(screenshot_t *s)
 IMG_GrabLevelshot
 
 What the levelshot generator saves (client/levelshot.c): the frame read back,
-the middle 4:3 of it, each output pixel the average of the screen pixels it
+the middle of it in the output's own shape (4:3 for a levelshot), each output pixel the average of the screen pixels it
 covers - in linear light, or a shrunk bright edge goes dark - encoded as a JPEG
 in memory. The caller writes it through the filesystem, so it lands under the
 game's write directory and the menus find it as levelshots/<map>.jpg. Rows stay
@@ -504,12 +504,12 @@ int IMG_GrabLevelshot(int width, int height, int quality, void **data, size_t *l
     if (!pixels)
         return Q_ERR(EIO);
 
-    // the widest 4:3 that fits, centred
+    // the widest cut of the output's shape that fits, centred
     crop_w = w;
-    crop_h = w * 3 / 4;
+    crop_h = (int)((int64_t)w * height / width);
     if (crop_h > h) {
         crop_h = h;
-        crop_w = h * 4 / 3;
+        crop_w = (int)((int64_t)h * width / height);
     }
     x0 = (w - crop_w) / 2;
     y0 = (h - crop_h) / 2;
