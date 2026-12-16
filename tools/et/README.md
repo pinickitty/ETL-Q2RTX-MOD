@@ -1,0 +1,31 @@
+# Enemy Territory test harness
+
+Tools used to tune and check the ET maps against stock ET: Legacy. Windows
+(PowerShell) for the game runs, plain Python 3 (`python -I`) for reading map files.
+
+## Folder layout they expect
+
+The repo sits inside a work folder that also holds what is never committed:
+
+    <work folder>\
+      ETL-Q2RTX-MOD\        this repo (any name), with the build and etmain\
+        tools\et\           these scripts
+      evidence\             pictures, sheets, logs (ref\, ref_vN\, trial\, compare\)
+      etl_ref\              a clean stock ET: Legacy install, own home folder
+      DLSS\                 the DLSS SDK, for build_q2rtx_pdb.bat
+
+## The main ones
+
+| Script | Does |
+|---|---|
+| `run_levelshots.ps1` | runs `q2rtx.exe` on maps with the levelshots tool, stops it by PID |
+| `trial_shots.ps1` | our pictures with settings changed, then side-by-side sheets |
+| `etl_ref_shots.ps1` | stock ET: Legacy's pictures from the same cameras |
+| `brightness.ps1` | ours / stock brightness per map |
+| `img_diff.ps1` | which views changed between two runs, and where |
+| `extra_shots.ps1`, `et_extra_cams.txt` | cameras 6 to 9 of each map |
+| `reshoot_all.ps1` | all ten cameras on all 16 maps, stock then ours |
+| `build_q2rtx_pdb.bat` | Release build with a .pdb, 4 compile jobs, one project at a time |
+| `et_*.py`, `tga_look.py` | read-only map file checks (lights, sky, sun, lightmaps, entities) |
+
+One game at a time, below-normal priority, a timeout on every run.
