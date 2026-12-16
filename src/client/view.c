@@ -91,7 +91,13 @@ void V_AddEntity(entity_t *ent)
     if (r_numentities >= MAX_ENTITIES)
         return;
 
-    r_entities[r_numentities++] = *ent;
+    entity_t *added = &r_entities[r_numentities++];
+    *added = *ent;
+    // an Enemy Territory map looked at without its game ("map et/<name>", level
+    // shots): its placed models get the light the game gives them all the same
+    if (cl.bsp && cl.bsp->et && !added->q3_model_light && added->model && !(added->model & 0x80000000) &&
+        !(added->flags & (RF_WEAPONMODEL | RF_VIEWERMODEL)) && !CL_ETL_Active())
+        added->q3_model_light = CL_ETModelLight(added->origin, 0.f, added);
 }
 
 

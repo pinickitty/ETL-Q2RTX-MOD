@@ -101,6 +101,24 @@ float q3_game_power(float a, float share)
 	return log(q3_game_light(a, share)) / log(share);
 }
 
+// how much of a light the map never had (global_ubo.h q3_flash) could reach `on`
+float q3_flash_leave(vec3 on, vec3 normal)
+{
+	float leave = 0.0;
+	for (int fl = 0; fl < 8; fl++)
+	{
+		vec3 fc = global_ubo.q3_flash[fl * 2 + 1].rgb;
+		float fpeak = max(fc.r, max(fc.g, fc.b));
+		if (fpeak <= 0.0)
+			break;
+		vec4 fp = global_ubo.q3_flash[fl * 2];
+		vec3 to = fp.xyz - on;
+		float d2 = max(dot(to, to), fp.w * fp.w);
+		leave += 2.0 * fpeak * fp.w * fp.w / d2 * max(dot(normal, to) * inversesqrt(d2), 0.25);
+	}
+	return leave;
+}
+
 /* The light of a surface (`lit`: both channels, each x its flt_scale) under the
    map's rules: the least it shows, the most, the game's curve. The result is
    given as  light x mul + add,  so that the rules can be worked out from a light
@@ -301,17 +319,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					   gun's flash, an explosion: global_ubo.h q3_flash, q3stages.c.
 					   Unshadowed and doubled, facing it or not by a quarter: this
 					   is leave to be lit, not light.) */
-					for (int fl = 0; fl < 8; fl++)
-					{
-						vec3 fc = global_ubo.q3_flash[fl * 2 + 1].rgb;
-						float fpeak = max(fc.r, max(fc.g, fc.b));
-						if (fpeak <= 0.0)
-							break;
-						vec4 fp = global_ubo.q3_flash[fl * 2];
-						vec3 to = fp.xyz - on;
-						float d2 = max(dot(to, to), fp.w * fp.w);
-						most_peak += 2.0 * fpeak * fp.w * fp.w / d2 * max(dot(normal, to) * inversesqrt(d2), 0.25);
-					}
+					most_peak += q3_flash_leave(on, normal);
 					most_t = smoothstep(0.02, 0.25, had.a);
 				}
 			}
@@ -372,6 +380,18 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			if (global_ubo.pt_light_curve > 0.0 && model_peak > 0.0)
 				model_light = pow(model_light / model_peak, vec3(q3_game_power(hue_m, model_peak / global_ubo.pt_maxlight))) * model_peak;
 			Q3_LIGHT_ADD(max(model_light - lit, vec3(0.0)))
+			/* ... AND THE MOST (pt_q3_model_light_most, global_ubo.h), as a
+			   lightmap is to what has one, with the same leave for the lights the
+			   map never had (pt_q3_bake_fill_most, above). */
+			if (global_ubo.pt_q3_model_light_most > 0.0)
+			{
+				float model_most = max(model_light.r, max(model_light.g, model_light.b)) * global_ubo.pt_q3_model_light_most
+					+ q3_flash_leave(global_ubo.cam_pos.xyz + texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz
+						* abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x), normal);
+				float now_peak = max(lit.r, max(lit.g, lit.b));
+				if (now_peak > model_most)
+					Q3_LIGHT_TIMES(model_most / now_peak)
+			}
 		}
 	}
 

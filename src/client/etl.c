@@ -869,14 +869,13 @@ static void etl_grid_shift(const byte *in, float *out)
         out[i] = (float)(peak > 255 ? c[i] * 255 / peak : c[i]);
 }
 
-static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
+bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
 {
     const bsp_t *bsp = cl.bsp;
 
-    if (!bsp || !bsp->q3_lightgrid || e->model_type == ETE_MODEL_BRUSH)
+    if (!bsp || !bsp->q3_lightgrid)
         return false;
 
-    const float *at = (e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin;
     const int *b = bsp->q3_lightgrid_bounds;
     int pos[3];
     float frac[3];
@@ -923,12 +922,8 @@ static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
         VectorScale(dir, 1.f / total, dir);
     }
     VectorScale(amb, 0.5f, amb);    // r_ambientScale
-    if (e->hilight_intensity != 0.f)
-        for (int i = 0; i < 3; i++)
-            amb[i] += 128.f * e->hilight_intensity;
-    else if (e->renderfx & ETE_RF_MINLIGHT)
-        for (int i = 0; i < 3; i++)
-            amb[i] += 32.f;
+    for (int i = 0; i < 3; i++)
+        amb[i] += lift;
     for (int i = 0; i < 3; i++) {
         ent->q3_ambient[i] = min(amb[i], 255.f) / 255.f;
         ent->q3_directed[i] = min(dir[i], 255.f) / 255.f;
@@ -937,6 +932,14 @@ static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
         VectorSet(way, 0.f, 0.f, 1.f);
     VectorCopy(way, ent->q3_light_way);
     return true;
+}
+
+static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
+{
+    if (e->model_type == ETE_MODEL_BRUSH)
+        return false;
+    return CL_ETModelLight((e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin,
+                           e->hilight_intensity != 0.f ? 128.f * e->hilight_intensity : (e->renderfx & ETE_RF_MINLIGHT) ? 32.f : 0.f, ent);
 }
 
 static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)

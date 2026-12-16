@@ -1669,6 +1669,8 @@ void CL_ETL_Frame(void);            // before the screen is drawn
 void CL_ETL_RenderView(void);       // V_RenderView: its camera and entities
 void CL_ETL_FixRefdef(void);        // ...and after the refdef is filled
 bool CL_ETL_Active(void);
+// the light Enemy Territory gives a model at `at` (etl.c A MODEL'S OWN LIGHT): `lift` more ambient, 0..255
+bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent);
 bool CL_ETL_KeyEvent(unsigned key, bool down);   // Key_Event: true if ET's game took it
 bool CL_ETL_MouseMove(int dx, int dy);          // CL_MouseMove: the same
 bool CL_ETL_Draw2D(void);                       // SCR_Draw2D: true if ET's 2D was drawn
