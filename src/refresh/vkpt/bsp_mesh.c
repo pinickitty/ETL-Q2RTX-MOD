@@ -234,7 +234,10 @@ create_poly(
 	   terrain fades one rock into the next by it (Matt, 11-26: "The rock
 	   texture should blend with the grass"). Stored as 1 - alpha in the spare
 	   half of each corner's custom field (Triangle.custom_w), so 0 - every
-	   other surface - is fully there. */
+	   other surface - is fully there.
+	   Below 0: an Enemy Territory decal's own light (bsp->corner_light, bsp_q3.c
+	   A DECAL'S OWN LIGHT), as the share of the light NOT shown, where the
+	   corner's alpha is whole - the two are never wanted together. */
 	float corner_fade[MAX_FACE_VERTS];
 	mtexinfo_t *texinfo = surf->texinfo;
 
@@ -303,6 +306,8 @@ create_poly(
 			bases[i] = *(bsp->bases + surf->firstbasis + i);
 		}
 		corner_fade[i] = bsp->corner_alpha ? 1.0f - bsp->corner_alpha[surf->firstbasis + i] * (1.0f / 255) : 0.0f;
+		if (bsp->corner_light && corner_fade[i] <= 0.0f)
+			corner_fade[i] = bsp->corner_light[surf->firstbasis + i] * (1.0f / 255) - 1.0f;
 		
 #if DUMP_WORLD_MESH_TO_OBJ
 		if (obj_dump_file)

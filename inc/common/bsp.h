@@ -402,6 +402,9 @@ typedef struct bsp_s {
     // indexed as the bases (firstbasis + corner) - alphaGen vertex. NULL for
     // the rest.
     byte            *corner_alpha;
+    // ... and how much of the light under it a corner shows, 0..255 = all
+    // (bsp_q3.c A DECAL'S OWN LIGHT), indexed the same. NULL: all of it.
+    byte            *corner_light;
 
     // Quake III fog brushes (bsp_q3.c) - a box of the map's own coloured fog
     int             numfogvolumes;

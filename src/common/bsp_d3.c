@@ -4672,6 +4672,7 @@ int BSP_LoadD3(bsp_t *bsp, const byte *buf, size_t filelen)
     bsp->numbases = numfaces * 3;
     bsp->bases = ALLOC(sizeof(mbasis_t) * max(numfaces * 3, 1));
     bsp->corner_alpha = NULL;
+    bsp->corner_light = NULL;
 
     bsp->numfaces = numfaces;
     bsp->faces = ALLOC(sizeof(mface_t) * max(numfaces, 1));

@@ -122,6 +122,7 @@ typedef struct {
     vec2_t  st;
     vec3_t  normal;
     float   alpha;      // the drawvert's colour alpha, 0..1: alphaGen vertex
+    float   light;      // how much of the light under it shows, 0..1 (A DECAL'S OWN LIGHT)
 } q3vtx_t;
 
 typedef struct {
@@ -183,6 +184,7 @@ typedef struct {
 #if USE_REF
     q3array_t               tris;           // q3tri_t
     int                     numfoliage;     // Enemy Territory: places a foliage mesh stands at
+    float                   *vertlight;     // per drawvert (A DECAL'S OWN LIGHT), or NULL
 #endif
 
     // leaf brush lists, in final leaf order
@@ -222,6 +224,7 @@ static void free_load(q3load_t *L)
     Z_Free(L->edges);
     Z_Free(L->surfedgeedge);
     Z_Free(L->surfedgevert);
+    Z_Free(L->vertlight);
 #endif
     Z_Free(L->leaffirst);
     Z_Free(L->leafcount);
@@ -692,6 +695,7 @@ static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height
                 }
             }
             VectorNormalize(out->normal);
+            out->light = 1.0f;
         }
     }
 
@@ -985,6 +989,263 @@ static void vertex_from_draw(const q3drawvert_t *dv, q3vtx_t *out)
     out->st[1] = dv->st[1];
     VectorCopy(dv->normal, out->normal);
     out->alpha = dv->color[3] * (1.0f / 255);
+    out->light = 1.0f;
+}
+
+/*
+A DECAL'S OWN LIGHT (2026-12-16; map_et_decal_light, 1 = on, Enemy Territory
+maps only; 0 = as the wall it lies on).
+
+A picture blended over a wall with "rgbGen vertex" (textures/etl_decals/
+edelweiss, 11th, oak, the signs) has a lightmap, but its shader never draws it:
+the game lights the picture with the light at its few corners alone, blended
+across. Mostly that is the wall's light. Where a corner stands in a dark spot it
+is not: etl_supply's edelweiss over the gate has 2 and 133 at its corners, 0.47
+of full light over the picture where its lightmap has 0.87, and the game shows
+it at 63 where the path tracer, lighting it as the wall, showed 90
+(etl_adlernest 40 and 57, etl_bergen 41 and 59; the other ten looked at have
+the two lights alike and matched).
+
+So each corner is given the share of the light that the game shows there. The
+corners' light over the lightmap AT the corner is no use: the lightmap is dark
+there too, and the share 1. The share wanted is the one that, blended across the
+picture and multiplied by the lightmap, comes nearest the corners' light blended
+across: least squares over points spread on the surface's triangles, with a
+little pull to the surface's one mean share for what the points do not settle.
+The path tracer's own light, shadows and flashes then still play on it
+(path_tracer_rgen.h q3_vertex_light). Never over 1.
+*/
+#define Q3_DECAL_LIGHT_VERTS    64
+#define Q3_DECAL_LIGHT_STEPS    12
+#define Q3_LIGHTMAP_SIZE        128
+
+typedef struct {
+    byte    *rgb;       // w x h x 3, top row first
+    int     w, h;
+    bool    tried;
+} q3lightmap_t;
+
+// a lightmap in a file of its own: an uncompressed TGA, as q3map2 writes them
+static void read_lightmap_tga(const char *path, q3lightmap_t *lm)
+{
+    byte *data;
+    const int len = FS_LoadFile(path, (void **)&data);
+
+    if (!data)
+        return;
+    if (len > 18 && data[2] == 2 && (data[16] == 24 || data[16] == 32)) {
+        const int idlen = data[0], step = data[16] / 8;
+        const int w = data[12] | (data[13] << 8), h = data[14] | (data[15] << 8);
+
+        if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && (size_t)len >= 18 + idlen + (size_t)w * h * step) {
+            const bool top = (data[17] & 0x20) != 0;
+
+            lm->rgb = Z_Malloc((size_t)w * h * 3);
+            for (int y = 0; y < h; y++) {
+                const byte *from = data + 18 + idlen + (size_t)(top ? y : h - 1 - y) * w * step;
+                byte *to = lm->rgb + (size_t)y * w * 3;
+                for (int x = 0; x < w; x++, from += step, to += 3) {
+                    to[0] = from[2];
+                    to[1] = from[1];
+                    to[2] = from[0];
+                }
+            }
+            lm->w = w;
+            lm->h = h;
+        }
+    }
+    FS_FreeFile(data);
+}
+
+// a baked light as the game shows it, 0..1: four times the number, a brighter one
+// scaled back to full by its strongest channel (R_ColorShiftLightingBytes)
+static float shown_light(const byte *c)
+{
+    const float peak = max(c[0], max(c[1], c[2])) * (4.0f / 255);
+    const float mean = (c[0] + c[1] + c[2]) * (4.0f / (3 * 255));
+
+    return peak > 1.0f ? mean / peak : mean;
+}
+
+// A x = b, n x n, positive definite; A and b are used up
+static bool solve_linear(double *A, double *b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        const double pivot = A[i * n + i];
+        if (pivot < 1e-12)
+            return false;
+        for (int r = i + 1; r < n; r++) {
+            const double f = A[r * n + i] / pivot;
+            if (f == 0.0)
+                continue;
+            for (int c = i; c < n; c++)
+                A[r * n + c] -= f * A[i * n + c];
+            b[r] -= f * b[i];
+        }
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        for (int c = i + 1; c < n; c++)
+            b[i] -= A[i * n + c] * b[c];
+        b[i] /= A[i * n + i];
+    }
+    return true;
+}
+
+static bool decal_light_surface(const q3load_t *L, const q3dsurface_t *s, const q3lightmap_t *lm, float *out)
+{
+    const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
+    const int fi = LittleLong(s->firstIndex), ni = LittleLong(s->numIndexes);
+    const q3drawvert_t *verts = L->verts + fv;
+    double *A = Z_Mallocz(sizeof(double) * nv * nv), *b = Z_Mallocz(sizeof(double) * nv);
+    double total = 0.0, ll = 0.0, lv = 0.0;
+    bool ok = false;
+
+    for (int t = 0; t + 2 < ni; t += 3) {
+        int idx[3];
+        vec3_t e1, e2, n;
+
+        for (int k = 0; k < 3; k++) {
+            idx[k] = LittleLong(L->indexes[fi + t + k]);
+            if (idx[k] < 0 || idx[k] >= nv)
+                goto done;
+        }
+        const q3drawvert_t *v[3] = { &verts[idx[0]], &verts[idx[1]], &verts[idx[2]] };
+        const float corner[3] = { shown_light(v[0]->color), shown_light(v[1]->color), shown_light(v[2]->color) };
+
+        VectorSubtract(v[1]->xyz, v[0]->xyz, e1);
+        VectorSubtract(v[2]->xyz, v[0]->xyz, e2);
+        CrossProduct(e1, e2, n);
+        const double weight = VectorLength(n);
+
+        for (int i = 0; i < Q3_DECAL_LIGHT_STEPS; i++)
+            for (int j = 0; i + j < Q3_DECAL_LIGHT_STEPS; j++) {
+                double w[3];
+                w[1] = (i + 1.0 / 3) / Q3_DECAL_LIGHT_STEPS;
+                w[2] = (j + 1.0 / 3) / Q3_DECAL_LIGHT_STEPS;
+                w[0] = 1.0 - w[1] - w[2];
+
+                double lu = 0.0, lt = 0.0, shown = 0.0;
+                for (int k = 0; k < 3; k++) {
+                    lu += w[k] * v[k]->lightmap[0];
+                    lt += w[k] * v[k]->lightmap[1];
+                    shown += w[k] * corner[k];
+                }
+                const int x = min(max((int)(lu * lm->w), 0), lm->w - 1);
+                const int y = min(max((int)(lt * lm->h), 0), lm->h - 1);
+                const double under = shown_light(lm->rgb + ((size_t)y * lm->w + x) * 3);
+
+                for (int r = 0; r < 3; r++) {
+                    b[idx[r]] += weight * w[r] * under * shown;
+                    for (int c = 0; c < 3; c++)
+                        A[idx[r] * nv + idx[c]] += weight * w[r] * w[c] * under * under;
+                }
+                total += weight;
+                ll += weight * under * under;
+                lv += weight * under * shown;
+            }
+    }
+    if (total > 0.0 && ll > 1e-9) {
+        const double mean = lv / ll, pull = 0.02 * ll / nv + 1e-9;
+
+        for (int i = 0; i < nv; i++) {
+            A[i * nv + i] += pull;
+            b[i] += pull * mean;
+        }
+        if (solve_linear(A, b, nv)) {
+            for (int i = 0; i < nv; i++)
+                out[i] = min(max((float)b[i], 0.0f), 1.0f);
+            ok = true;
+        }
+    }
+done:
+    Z_Free(A);
+    Z_Free(b);
+    return ok;
+}
+
+static void build_decal_light(q3load_t *L, const char *mapname)
+{
+    int lumplen = 0, numlms = 0, done = 0, left = 0;
+    const byte *lump;
+    q3lightmap_t *lms;
+    char base[MAX_QPATH];
+
+    if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_decal_light", "1", 0)->integer)
+        return;
+    lump = get_lump(L, Q3_LUMP_LIGHTMAPS, 1, &lumplen);
+    const int internal = lump && lumplen > 0 ? lumplen / (Q3_LIGHTMAP_SIZE * Q3_LIGHTMAP_SIZE * 3) : 0;
+    for (int i = 0; i < L->numsurfaces; i++)
+        numlms = max(numlms, (int)LittleLong(L->surfaces[i].lightmapNum) + 1);
+    if (numlms < 1 || numlms > 4096)
+        return;
+    lms = Z_Mallocz(sizeof(*lms) * numlms);
+
+    // maps/et/<x>.bsp -> maps/<x>: the map's file is renamed as its pk3 loads, its lightmaps' folder is not
+    Q_strlcpy(base, mapname, sizeof(base));
+    char *dot = strrchr(base, '.');
+    if (dot)
+        *dot = 0;
+    if (!Q_strncasecmp(base, "maps/et/", 8))
+        memmove(base + 5, base + 8, strlen(base + 8) + 1);
+
+    for (int i = 0; i < L->numsurfaces; i++) {
+        const q3dsurface_t *s = &L->surfaces[i];
+        const int shader = LittleLong(s->shaderNum), type = LittleLong(s->surfaceType), n = LittleLong(s->lightmapNum);
+        const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
+        const int fi = LittleLong(s->firstIndex), ni = LittleLong(s->numIndexes);
+        char name[sizeof(L->shaders[0].shader) + 1];
+
+        // (1 a flat face, 3 triangles)
+        if ((type != 1 && type != 3) || n < 0 || shader < 0 || shader >= L->numshaders)
+            continue;
+        if (fv < 0 || nv < 3 || fv + nv > L->numverts || fi < 0 || ni < 3 || fi + ni > L->numindexes)
+            continue;
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        const q3shader_t *sh = Q3Shader_Find(name);
+        if (!BSP_Q3_DecalByStages(sh) || sh->stages[sh->diffuse_stage].rgbgen != Q3RGB_LIGHTING)
+            continue;
+        if (nv > Q3_DECAL_LIGHT_VERTS) {
+            left++;
+            continue;
+        }
+
+        q3lightmap_t *lm = &lms[n];
+        if (!lm->tried) {
+            lm->tried = true;
+            if (n < internal) {
+                const size_t size = Q3_LIGHTMAP_SIZE * Q3_LIGHTMAP_SIZE * 3;
+                lm->rgb = Z_Malloc(size);
+                memcpy(lm->rgb, lump + n * size, size);
+                lm->w = lm->h = Q3_LIGHTMAP_SIZE;
+            } else {
+                read_lightmap_tga(va("%s/lm_%04d.tga", base, n), lm);
+            }
+        }
+        if (!lm->rgb) {
+            left++;
+            continue;
+        }
+        if (!L->vertlight) {
+            L->vertlight = Z_Malloc(sizeof(float) * L->numverts);
+            for (int k = 0; k < L->numverts; k++)
+                L->vertlight[k] = 1.0f;
+        }
+        if (decal_light_surface(L, s, lm, L->vertlight + fv)) {
+            done++;
+            if (Cvar_Get("map_et_decal_light_list", "0", 0)->integer)
+                Com_Printf("  decal %s at %.0f %.0f %.0f: shares %.2f %.2f %.2f %.2f\n", name,
+                           L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2],
+                           L->vertlight[fv], L->vertlight[fv + 1], L->vertlight[fv + 2], nv > 3 ? L->vertlight[fv + 3] : 0.0f);
+        } else {
+            left++;
+        }
+    }
+    for (int i = 0; i < numlms; i++)
+        Z_Free(lms[i].rgb);
+    Z_Free(lms);
+    if (done || left)
+        Com_Printf("Enemy Territory map: %d decals lit by the light at their corners, %d left as their walls are\n", done, left);
 }
 
 static int build_trisurf(q3load_t *L, int surfnum)
@@ -1043,6 +1304,8 @@ static int build_trisurf(q3load_t *L, int surfnum)
             if (idx < 0 || idx >= nv)
                 return Q_ERR_BAD_INDEX;
             vertex_from_draw(&L->verts[fv + idx], &v[k]);
+            if (L->vertlight)
+                v[k].light = L->vertlight[fv + idx];
             if (lift > 0.f)
                 VectorMA(v[k].xyz, lift, v[k].normal, v[k].xyz);
         }
@@ -1177,6 +1440,7 @@ static void lerp_vertex(const q3vtx_t *a, const q3vtx_t *b, float da, float db, 
     out->st[0] = a->st[0] + f * (b->st[0] - a->st[0]);
     out->st[1] = a->st[1] + f * (b->st[1] - a->st[1]);
     out->alpha = a->alpha + f * (b->alpha - a->alpha);
+    out->light = a->light + f * (b->light - a->light);
 }
 
 static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
@@ -2133,6 +2397,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 #endif
 
     translate_shaders(&L);
+#if USE_REF
+    build_decal_light(&L, bsp->name);
+#endif
 
     if ((ret = build_surfaces(&L)) != 0)
         goto fail;
@@ -2178,7 +2445,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     memsize += HUNK_SIZE(numfaces * 3, msurfedge_t);
     memsize += HUNK_SIZE(numfaces * 3 * 2, vec3_t);
     memsize += HUNK_SIZE(numfaces * 3, mbasis_t);
-    memsize += HUNK_SIZE(numfaces * 3, byte);
+    memsize += HUNK_SIZE(numfaces * 3, byte) * 2;
     numfogvolumes = build_fog_volumes(&L, NULL);
     memsize += HUNK_SIZE(max(numfogvolumes, 1), mfogvolume_t);
 #endif
@@ -2471,6 +2738,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     // each corner's vertex alpha, for alphaGen vertex (Team Arena's terrain
     // blends one rock into the next by it): indexed as the bases
     bsp->corner_alpha = ALLOC(max(numfaces * 3, 1));
+    bsp->corner_light = L.vertlight ? ALLOC(max(numfaces * 3, 1)) : NULL;
 
     bsp->numfaces = numfaces;
     bsp->faces = ALLOC(sizeof(mface_t) * max(numfaces, 1));
@@ -2534,6 +2802,8 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 
             float a = min(max(tri->v[k].alpha, 0.0f), 1.0f) * 255;
             bsp->corner_alpha[s] = (byte)Q_rint(a);
+            if (bsp->corner_light)
+                bsp->corner_light[s] = (byte)Q_rint(min(max(tri->v[k].light, 0.0f), 1.0f) * 255);
         }
     }
 

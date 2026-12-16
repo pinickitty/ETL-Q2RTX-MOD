@@ -3019,7 +3019,7 @@ get_material(
 	q3_surface_alpha = -1.0;
 	vec3 q3_albedo, q3_emission;
 	float q3_alpha;
-	// alphaGen vertex: the map's vertex alpha here (1 - custom_w, bsp_mesh.c)
+	// alphaGen vertex: the map's vertex alpha here (1 - custom_w, bsp_mesh.c; below 0 it is a decal's light, next)
 	q3_vertex_alpha = 1.0 - clamp(dot(triangle.custom_w, bary), 0.0, 1.0);
 	bool q3_program = q3_program_material(triangle.material_id, triangle.positions * bary,
 		tex_coord, tex_coord_x, tex_coord_y, mip_level, normalize(triangle.normals * bary),
@@ -3031,6 +3031,15 @@ get_material(
 	if (q3_program && !is_glass(triangle.material_id))
 	{
 		base_color = clamp(q3_albedo * minfo.base_factor, vec3(0), vec3(1));
+		/* An Enemy Territory decal's own light (bsp_q3.c A DECAL'S OWN LIGHT): the
+		   share of the light the game shows here, held below 0 in custom_w. The
+		   game multiplies the picture's number by its light's, so the share is
+		   taken off the number too. */
+		float q3_vertex_light = 1.0 + clamp(dot(triangle.custom_w, bary), -1.0, 0.0);
+		if (q3_vertex_light < 1.0 && q3_vertex_alpha >= 1.0)
+			base_color = vec3(srgb_to_linear(linear_to_srgb(base_color.r) * q3_vertex_light),
+				srgb_to_linear(linear_to_srgb(base_color.g) * q3_vertex_light),
+				srgb_to_linear(linear_to_srgb(base_color.b) * q3_vertex_light));
 		if ((triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT)
 			q3_surface_alpha = q3_alpha;
 	}
