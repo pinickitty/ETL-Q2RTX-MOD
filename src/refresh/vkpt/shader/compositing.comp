@@ -34,7 +34,47 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #include "global_textures.h"
 
 #include "utils.glsl"
+
+// (the model instances: AN ENEMY TERRITORY MODEL'S OWN LIGHT, q3_compose.glsl)
+#define VERTEX_BUFFER_DESC_SET_IDX 2
+#include "vertex_buffer.h"
 #include "brdf.glsl"
+#include "q3_compose.glsl"
+
+/* THE LIGHT ROUND ABOUT A PIXEL (pt_q3_compose_mean, global_ubo.h). What comes
+   here is raw samples, for DLSS Ray Reconstruction to clean up after. The map's
+   rules bend and clip the light (q3_compose.glsl), so they are worked out from
+   the mean of the samples near by on the same surface. */
+void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_freq, inout vec3 specular)
+{
+	int radius = clamp(int(global_ubo.pt_q3_compose_mean + 0.5), 0, 4);
+	float depth = texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x;
+	float depth_slope = texelFetch(TEX_PT_MOTION, ipos, 0).w;
+	int field_left = (ipos.x >= global_ubo.pt_field_offset) ? global_ubo.pt_field_offset : 0;
+	int field_right = field_left + global_ubo.pt_field_offset;
+	float sum_w = 1.0;
+	for (int y = -radius; y <= radius; y++)
+	{
+		for (int x = -radius; x <= radius; x++)
+		{
+			ivec2 p = ipos + ivec2(x, y);
+			if ((x == 0 && y == 0) || p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= global_ubo.height)
+				continue;
+			// (the same surface, as the A-SVGF filters tell it)
+			float w = exp(-abs(texelFetch(TEX_PT_VIEW_DEPTH_A, p, 0).x - depth) * depth_slope)
+				* pow(max(dot(normal, decode_normal(texelFetch(TEX_PT_NORMAL_A, p, 0).x)), 0.0), 16.0);
+			if (w < 0.01)
+				continue;
+			low_freq += w * texelFetch(TEX_PT_COLOR_LF_SH, p, 0).rgb;
+			high_freq += w * unpackRGBE(texelFetch(TEX_PT_COLOR_HF, p, 0).x);
+			specular += w * unpackRGBE(texelFetch(TEX_PT_COLOR_SPEC, p, 0).x);
+			sum_w += w;
+		}
+	}
+	low_freq /= sum_w;
+	high_freq /= sum_w;
+	specular /= sum_w;
+}
 
 void
 main()
@@ -71,9 +111,17 @@ main()
 	vec3 specular = unpackRGBE(texelFetch(TEX_PT_COLOR_SPEC, ipos, 0).x);
 	vec3 throughput = texelFetch(TEX_PT_THROUGHPUT, ipos, 0).rgb;
 	
+	// (only an idTech 3 map's rules need the mean: pt_maxlight, pt_minlight and the fog)
+	vec3 mean_lf = low_freq, mean_hf = high_freq, mean_spec = specular;
+	if (global_ubo.pt_q3_compose_mean > 0 && (global_ubo.pt_maxlight > 0.0 || global_ubo.pt_minlight > 0.0))
+		mean_light(ipos, normal, mean_lf, mean_hf, mean_spec);
+
 	low_freq /= STORAGE_SCALE_LF;
 	high_freq /= STORAGE_SCALE_HF;
 	specular /= STORAGE_SCALE_SPEC;
+	mean_lf /= STORAGE_SCALE_LF;
+	mean_hf /= STORAGE_SCALE_HF;
+	mean_spec /= STORAGE_SCALE_SPEC;
 
 	// SPARSE RENDERING (pt_sparse, constants.h): a pixel is lit with probability
 	// pt_sparse, so its light counts 1 / pt_sparse times - unbiased, as in Remix. The
@@ -86,30 +134,9 @@ main()
 		low_freq *= sparse_weight;
 		high_freq *= sparse_weight;
 		specular *= sparse_weight;
-	}
-
-	// the least light a surface shows (pt_minlight, global_ubo.h): not the sky
-	if (global_ubo.pt_minlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
-	{
-		float lit = dot(low_freq * global_ubo.flt_scale_lf + high_freq * global_ubo.flt_scale_hf, vec3(0.2126, 0.7152, 0.0722));
-		low_freq += vec3(max(global_ubo.pt_minlight - lit, 0.0)) / max(global_ubo.flt_scale_lf, 1e-3);
-	}
-
-	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
-	if (global_ubo.pt_maxlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
-	{
-		vec3 lit3 = max(low_freq * global_ubo.flt_scale_lf + high_freq * global_ubo.flt_scale_hf, vec3(0.0));
-		float peak = max(lit3.r, max(lit3.g, lit3.b));
-		// ... and the game's curve on what is under it (pt_light_curve, global_ubo.h)
-		if (peak > global_ubo.pt_maxlight || (global_ubo.pt_light_curve > 0.0 && peak > 0.0))
-		{
-			// (one factor for the three channels: see asvgf_atrous.comp)
-			float share = min(peak / global_ubo.pt_maxlight, 1.0);
-			float k = min(global_ubo.pt_maxlight / peak, 1.0)
-				* ((global_ubo.pt_light_curve > 0.0) ? pow(share, global_ubo.pt_light_curve - 1.0) : 1.0);
-			low_freq *= k;
-			high_freq *= k;
-		}
+		mean_lf *= sparse_weight;
+		mean_hf *= sparse_weight;
+		mean_spec *= sparse_weight;
 	}
 
 	// Load the other image channels
@@ -117,9 +144,36 @@ main()
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).rg;
 	vec4 transparent = texelFetch(TEX_PT_TRANSPARENT, ipos, 0);
 
+	// (pt_light_exact 2, to look at: the light alone, as in asvgf_atrous.comp)
+	if (global_ubo.pt_light_exact > 1.5 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		base_color = vec3(1.0);
+		metal_rough.r = 0.0;
+		specular = mean_spec = vec3(0.0);
+		transparent = vec4(0.0);
+		throughput = vec3(1.0);
+	}
+
+	// What the map's rules make of the light (q3_compose.glsl): worked out from
+	// the mean light, done to this pixel's and to the mean
+	{
+		vec3 light_mul, light_add;
+		q3_compose_light(ipos, normal, base_color,
+			mean_lf * global_ubo.flt_scale_lf + mean_hf * global_ubo.flt_scale_hf, light_mul, light_add);
+		light_add /= max(global_ubo.flt_scale_lf, 1e-3);
+		low_freq = low_freq * light_mul + light_add;
+		high_freq *= light_mul;
+		mean_lf = mean_lf * light_mul + light_add;
+		mean_hf *= light_mul;
+	}
+
 	// Composite
 	vec3 final_color = composite_color(base_color.rgb, metal_rough.r, throughput, low_freq, high_freq, specular, transparent);
 	vec3 color_no_transparency = composite_color_without_transparent(base_color.rgb, metal_rough.r, throughput, low_freq, high_freq, specular);
+
+	// the map's fog (the guide stays without it, as without every other fog)
+	final_color = q3_compose_fog(ipos, final_color,
+		composite_color(base_color, metal_rough.r, throughput, mean_lf, mean_hf, mean_spec, transparent));
 
 	// pt_dlss_bt_guide 1: put back the OPAQUE part of the overlay - sky and emissive -
 	// that primary_rays / reflect_refract accumulated in IMG_PT_BEFORE_TRANSPARENT, blended

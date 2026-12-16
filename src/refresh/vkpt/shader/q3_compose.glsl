@@ -1,0 +1,469 @@
+/*
+Copyright (C) 2018 Christoph Schied
+Copyright (C) 2019, NVIDIA CORPORATION. All rights reserved.
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program; if not, write to the Free Software Foundation, Inc.,
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+*/
+
+// ========================================================================== //
+// WHAT A SURFACE'S LIGHT IS MADE INTO BEFORE IT MEETS ITS TEXTURE, and an Enemy
+// Territory map's fog over the result. It belongs to composing the picture, and
+// two shaders do that: asvgf_atrous.comp with A-SVGF, compositing.comp without
+// it (DLSS Ray Reconstruction, the reference mode). These lived in the first
+// alone, so with Ray Reconstruction on the maps lost their baked fill, their
+// models' light, the exact curve and their whole-map fog (2026-12-16).
+//
+// Needs global_ubo.h, global_textures.h, utils.glsl and vertex_buffer.h.
+// ========================================================================== //
+
+#ifndef _Q3_COMPOSE_GLSL_
+#define _Q3_COMPOSE_GLSL_
+
+/* THE GAME'S CURVE WORKED EXACTLY (global_ubo.h pt_light_exact). The light, as a
+   share of full light as light, under which a texture of brightness `a` (as
+   light) shows at `share` of its own numbers - which is how the game shows it
+   in that share of full light. */
+float q3_game_light(float a, float share)
+{
+	a = clamp(a, 0.002, 1.0);
+	return srgb_to_linear(linear_to_srgb(a) * clamp(share, 0.0, 1.0)) / a;
+}
+
+// ... and the power that is of the share, for a light's colour (its channels as shares of its brightest)
+/* AN ENEMY TERRITORY MAP'S FOG AS THE GAME BLENDS IT (pt_fog_q3_exact,
+   global_ubo.h): the share of the fog's number over the picture's, for what
+   the eye sees directly at `dist` along `dir` - the depth along the view's own
+   axis over the fog's far distance (fog.c: density.w is 1 / that distance,
+   density.y 1 = the sky is left clear, 2 = the sky too). */
+float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
+{
+	float f = 0.0;
+	color = vec3(0.0);
+	bool sky = dist >= float(PRIMARY_RAY_T_MAX) - 1.0;
+	float depth = dist * abs(dot(dir, normalize(global_ubo.invV[2].xyz)));
+	for (int i = 0; i < MAX_FOG_VOLUMES; i++)
+	{
+		uint a = global_ubo.fog_volumes[i].is_active;
+		if (a == 0u)
+			break;
+		if (a != 2u || global_ubo.fog_volumes[i].density.y == 0.0)
+			continue;
+		if (sky && global_ubo.fog_volumes[i].density.y == 1.0)
+			continue;
+		/* (The game reads the share from a picture 16 steps of distance wide
+		   - etlegacy renderer/tr_image.c R_CreateFogImage: 270 x step / 16 x 15 / 16
+		   of 255, none in the first step and all in the last - between the steps'
+		   middles: nothing for the first 32nd of the distance, 0.9926 of the rest
+		   from there, and the last tenth up to all of it. Measured in the game's
+		   lightmap-only pictures of railgun and radar: 0.04 of fog at 0.07 of the
+		   distance, 0.09 at 0.12, 0.34 at 0.37.) */
+		float d = depth * global_ubo.fog_volumes[i].density.w;
+		float s = sky ? 1.0 : (d >= 0.96875) ? 1.0
+			: (d > 0.90625) ? mix(0.8685, 1.0, (d - 0.90625) / 0.0625) : max(0.9926 * (d - 0.03125), 0.0);
+		if (s > f)
+		{
+			f = s;
+			color = global_ubo.fog_volumes[i].color;
+		}
+	}
+	return f;
+}
+
+/* One facing's picture of an Enemy Territory map's lightmap bake (q3_bake_*,
+   below: THE LIGHTMAPS THEMSELVES) at a place in grid steps: smooth across the
+   sheet's two ways, and between the two layers the third lies between. */
+vec4 q3_bake_at(uint img, vec3 g, vec3 kb, float kacross, vec2 ksheet)
+{
+	g = clamp(g, vec3(0.0), kb - vec3(1.0));
+	float z0 = floor(g.z), z1 = min(z0 + 1.0, kb.z - 1.0);
+	vec2 uv0 = (vec2(mod(z0, kacross), floor(z0 / kacross)) * kb.xy + g.xy + vec2(0.5)) / ksheet;
+	vec2 uv1 = (vec2(mod(z1, kacross), floor(z1 / kacross)) * kb.xy + g.xy + vec2(0.5)) / ksheet;
+	return mix(global_textureLod(img, uv0, 0.0), global_textureLod(img, uv1, 0.0), g.z - z0);
+}
+
+float q3_game_power(float a, float share)
+{
+	if (global_ubo.pt_light_exact <= 0.0)
+		return global_ubo.pt_light_curve;
+	share = clamp(share, 0.01, 0.95);
+	return log(q3_game_light(a, share)) / log(share);
+}
+
+/* The light of a surface (`lit`: both channels, each x its flt_scale) under the
+   map's rules: the least it shows, the most, the game's curve. The result is
+   given as  light x mul + add,  so that the rules can be worked out from a light
+   with little noise in it and then done to one with much: they bend and clip,
+   and done to raw samples one by one they change how bright the average is.
+   Handed the pixel's own light, light x mul + add is exactly the rules' result. */
+void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out vec3 mul, out vec3 add)
+{
+	mul = vec3(1.0);
+	add = vec3(0.0);
+#define Q3_LIGHT_ADD(x) { vec3 q3_more = (x); lit += q3_more; add += q3_more; }
+#define Q3_LIGHT_TIMES(x) { lit *= (x); mul *= (x); add *= (x); }
+
+	/* THE BAKE AS FILL LIGHT (global_ubo.h q3_fill_origin; q3stages.c): an Enemy
+	   Territory map's light grid, where the surface is, as the least light it
+	   shows - in the compiler's units, under the game's curve (below). The
+	   point is taken a little off the surface, into the room. */
+	if (global_ubo.q3_fill_origin.w > 0.0 && global_ubo.pt_maxlight > 0.0
+		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		/* (How far into the room: pt_q3_grid_fill_reach of a grid cell along
+		   the normal, 12 units at least. At 12 units a floor is read half
+		   from the layer of points under it - radar's barracks floor, whose
+		   room has 110 at every point, gets the 27 to 60 from beneath mixed
+		   in, and half a cell in took that view from 0.70 to 0.81. But half
+		   a cell in is also nearer the room's lamp than the surface is, and
+		   an Enemy Territory light loses a unit for every unit of distance:
+		   etl_supply's room went to 1.24, goldrush's bank to 1.31, and over
+		   32 views it was worse. Taking the line through two such readings
+		   back to the surface was worse again. So 0, the 12 units, in
+		   et.cfg.) */
+		vec3 fill_in = max(vec3(12.0), global_ubo.q3_fill_more.x / max(global_ubo.q3_fill_cell.xyz, vec3(1e-4)));
+		vec3 at = global_ubo.cam_pos.xyz + texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz * abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x)
+			+ normal * fill_in;
+		vec3 nb = global_ubo.q3_fill_bounds.xyz;
+		vec3 g = clamp((at - global_ubo.q3_fill_origin.xyz) * global_ubo.q3_fill_cell.xyz, vec3(0.0), nb - vec3(1.0));
+		float across = max(global_ubo.q3_fill_bounds.w, 1.0);
+		vec2 sheet = vec2(across * nb.x, ceil(nb.z / across) * nb.y);
+		uint fill_amb = uint(global_ubo.q3_fill_images.x + 0.5), fill_dir = uint(global_ubo.q3_fill_images.y + 0.5),
+			fill_way = uint(global_ubo.q3_fill_images.z + 0.5);
+		float z0 = floor(g.z), z1 = min(z0 + 1.0, nb.z - 1.0);
+		vec2 xy = g.xy + vec2(0.5);
+		vec2 uv0 = (vec2(mod(z0, across), floor(z0 / across)) * nb.xy + xy) / sheet;
+		vec2 uv1 = (vec2(mod(z1, across), floor(z1 / across)) * nb.xy + xy) / sheet;
+		float fz = g.z - z0;
+		// (the light added to every surface: four times the compiler's units)
+		vec3 amb = mix(global_textureLod(fill_amb, uv0, 0.0).rgb, global_textureLod(fill_amb, uv1, 0.0).rgb, fz)
+			* (255.0 / 256.0) * global_ubo.pt_maxlight;
+		vec3 dir = mix(global_textureLod(fill_dir, uv0, 0.0).rgb, global_textureLod(fill_dir, uv1, 0.0).rgb, fz);
+		vec3 way = mix(global_textureLod(fill_way, uv0, 0.0).rgb, global_textureLod(fill_way, uv1, 0.0).rgb, fz) * 2.0 - vec3(1.0);
+		float way_len = length(way);
+		// (this place's light is the sun's or the sky's: dynamiclights.c, the picture's fourth number)
+		float way_open = mix(global_textureLod(fill_way, uv0, 0.0).a, global_textureLod(fill_way, uv1, 0.0).a, fz);
+		// as a lightmap has a lamp's light: directed x how far the surface faces it
+		// ... reaching round as a room's several lamps and its own walls do
+		// (pt_q3_grid_fill_wrap, q3stages.c)
+		float wrap = global_ubo.q3_fill_images.w;
+		float facing = (way_len > 0.05) ? max((dot(normal, way / way_len) + wrap) / (1.0 + wrap), 0.0) : wrap / (1.0 + wrap);
+		/* ... OR, WHERE THAT IS MORE, AS ONE LIGHT'S (pt_q3_grid_fill_hard,
+		   q3_fill_cell.w; 2026-12-09). The grid's directed light is its
+		   lights added as vectors, so on a surface turned squarely to it the
+		   lightmap has AT LEAST all of it - exactly that where one light
+		   does the lighting. The share above (pt_q3_grid_fill, 0.6 with the
+		   wrap) is right for a room's walls and wrong there: radar's
+		   barracks, whose roof let the moon through in the bake, has 110 of
+		   moonlight at every point inside and the game shows its floor at
+		   57, this 26. So the fill is the larger of the two. */
+		float hard = (way_len > 0.05) ? global_ubo.q3_fill_cell.w * max(dot(normal, way / way_len), 0.0) : 0.0;
+		// (twice the compiler's units: 128 of 255 is full light)
+		vec3 fill = dir * max(facing * global_ubo.q3_fill_origin.w, hard) * (255.0 / 128.0) * global_ubo.pt_maxlight;
+		// (their colours are in the compiler's numbers: as light, under the curve below)
+		float hue_a = max(base_color.r, max(base_color.g, base_color.b));
+		float fill_peak = max(fill.r, max(fill.g, fill.b));
+		if (global_ubo.pt_light_curve > 0.0 && fill_peak > 0.0)
+			fill = pow(fill / fill_peak, vec3(q3_game_power(hue_a, fill_peak / global_ubo.pt_maxlight))) * fill_peak;
+		float amb_peak = max(amb.r, max(amb.g, amb.b));
+		if (global_ubo.pt_light_curve > 0.0 && amb_peak > 0.0)
+			amb = pow(amb / amb_peak, vec3(q3_game_power(hue_a, amb_peak / global_ubo.pt_maxlight))) * amb_peak;
+		vec3 least = amb + fill;
+		float most_peak = -1.0, most_t = 0.0;
+		/* ... AND THE LIGHTMAPS THEMSELVES, WHERE THEY ARE KNOWN (q3_bake_*,
+		   pt_q3_bake_fill; q3stages.c THE LIGHTMAPS AS FILL LIGHT). The map's
+		   lightmap light by place and by the way a surface faces, six
+		   pictures: read at the surface itself, for the three ways its normal
+		   has a share of, each weighted by that share. A picture's alpha is
+		   whether a surface was there, and its colour is 0 where none was, so
+		   the mix over the points round about is of the known ones only.
+		   255 = full light. The least light is then the larger of this and
+		   the grid's - or this alone (q3_bake_cell.w). */
+		if (global_ubo.q3_bake_origin.w > 0.0)
+		{
+			vec3 on = at - normal * fill_in;
+			vec3 kb = global_ubo.q3_bake_bounds.xyz;
+			vec3 kg = clamp((on - global_ubo.q3_bake_origin.xyz) * global_ubo.q3_bake_cell.xyz, vec3(0.0), kb - vec3(1.0));
+			float kacross = max(global_ubo.q3_bake_bounds.w, 1.0);
+			vec2 ksheet = vec2(kacross * kb.x, ceil(kb.z / kacross) * kb.y);
+			float k0 = floor(kg.z), k1 = min(k0 + 1.0, kb.z - 1.0), kf = kg.z - k0;
+			/* (Each way's picture is read at the NEAREST point along that way
+			   and smoothly along the other two: across a surface's own way
+			   lie other surfaces - the floor below, the far side of a wall's
+			   room - and along it lies the same surface. The points are set
+			   a fifth of a step off the light grid's, so that floors and
+			   walls built on the mapper's grid do not lie midway between
+			   two: dynamiclights.c.) */
+			vec3 kr = floor(kg + vec3(0.5));
+	#define Q3_BAKE_UV(px, py, layer) ((vec2(mod(layer, kacross), floor((layer) / kacross)) * kb.xy + vec2(px, py) + vec2(0.5)) / ksheet)
+			uint kx = uint((normal.x >= 0.0 ? global_ubo.q3_bake_images_a.x : global_ubo.q3_bake_images_a.y) + 0.5);
+			uint ky = uint((normal.y >= 0.0 ? global_ubo.q3_bake_images_a.z : global_ubo.q3_bake_images_a.w) + 0.5);
+			uint kz = uint((normal.z >= 0.0 ? global_ubo.q3_bake_images_b.x : global_ubo.q3_bake_images_b.y) + 0.5);
+			vec3 kw = normal * normal;
+			vec4 had = kw.x * mix(global_textureLod(kx, Q3_BAKE_UV(kr.x, kg.y, k0), 0.0), global_textureLod(kx, Q3_BAKE_UV(kr.x, kg.y, k1), 0.0), kf)
+				+ kw.y * mix(global_textureLod(ky, Q3_BAKE_UV(kg.x, kr.y, k0), 0.0), global_textureLod(ky, Q3_BAKE_UV(kg.x, kr.y, k1), 0.0), kf)
+				+ kw.z * global_textureLod(kz, Q3_BAKE_UV(kg.x, kg.y, kr.z), 0.0);
+	#undef Q3_BAKE_UV
+			if (had.a > 0.02)
+			{
+				vec3 baked = had.rgb / had.a * global_ubo.q3_bake_origin.w * global_ubo.pt_maxlight;
+				// (its colour is in the compiler's numbers, as the grid's is)
+				float baked_peak = max(baked.r, max(baked.g, baked.b));
+				if (global_ubo.pt_light_curve > 0.0 && baked_peak > 0.0)
+					baked = pow(baked / baked_peak, vec3(q3_game_power(hue_a, baked_peak / global_ubo.pt_maxlight))) * baked_peak;
+				/* ... AND WHERE THE LIGHTMAP HAS AN EDGE, THE TRACE DECIDES
+				   (pt_q3_bake_fill_edge, global_ubo.h). The least and the most
+				   of the bake a little way to each side along the surface - in
+				   the picture of the way it faces most - as shares of the bake
+				   here: the floor is the bake x the lesser, the ceiling the
+				   bake x the greater. On even ground both are 1. */
+				float edge_lo = 1.0, edge_hi = 1.0;
+				if (global_ubo.pt_q3_bake_fill_edge > 0.0)
+				{
+					vec3 es = min(vec3(1.0), global_ubo.pt_q3_bake_fill_edge * global_ubo.q3_bake_cell.xyz);
+					bool ex = kw.x >= kw.y && kw.x >= kw.z, ey = !ex && kw.y >= kw.z;
+					uint ei = ex ? kx : ey ? ky : kz;
+					vec3 eg = ex ? vec3(kr.x, kg.y, kg.z) : ey ? vec3(kg.x, kr.y, kg.z) : vec3(kg.x, kg.y, kr.z);
+					vec3 ea = ex ? vec3(0.0, es.y, 0.0) : vec3(es.x, 0.0, 0.0);
+					vec3 eb = (ex || ey) ? vec3(0.0, 0.0, es.z) : vec3(0.0, es.y, 0.0);
+					vec4 ec = q3_bake_at(ei, eg, kb, kacross, ksheet);
+					float ec_peak = max(ec.r, max(ec.g, ec.b));
+					if (ec.a > 0.25 && ec_peak > 0.0)
+					{
+						ec_peak /= ec.a;
+						float e_lo = ec_peak, e_hi = ec_peak;
+						for (int et = 0; et < 4; et++)
+						{
+							vec4 en = q3_bake_at(ei, eg + ((et == 0) ? ea : (et == 1) ? -ea : (et == 2) ? eb : -eb), kb, kacross, ksheet);
+							if (en.a > 0.25)
+							{
+								float en_peak = max(en.r, max(en.g, en.b)) / en.a;
+								e_lo = min(e_lo, en_peak);
+								e_hi = max(e_hi, en_peak);
+							}
+						}
+						/* (Only where the light is THE SUN'S OR THE SKY'S - where the
+						   map's light grid has its light coming from open sky,
+						   way_open above: those are the lights the trace has
+						   exactly as the compiler had them. Let decide everywhere,
+						   the trace darkened every room whose lamps' light it does
+						   not have as the lightmap has it - a lamp's pool fades by
+						   a fifth from one step to the next, and the floor sank
+						   with it: etl_supply's rooms to 0.83 of the game's,
+						   radar's to 0.81. Picked out by brightness and contrast
+						   instead - near full light, well over the least - it still
+						   took a tenth off rooms with a bright lamp and left half
+						   the sun's edges soft; and by the grid's light coming the
+						   sun's way it passed nowhere, the grid's way being the
+						   sun's and the sky's together, 25 to 30 degrees off.) */
+						/* (... and only at a HARD edge, the most a third and more over
+						   the least: a lamp's pool out of doors fades slowly, the
+						   trace has less of it than the lightmap, and etl_adlernest's
+						   yards went to 0.90 of the game's without this.) */
+						/* (... and of BRIGHT light, the most six tenths of full light
+						   and more: etl_warbell's hall has the sky through its
+						   windows, so its grid points count as open, and the pools
+						   on its floor are the mapper's lights at the windows -
+						   0.1 to 0.3 of full, of which the trace has less: the
+						   floor went from 0.90 of the game's to 0.87.) */
+						float e_gate = smoothstep(0.3, 0.7, way_open) * smoothstep(1.3, 1.8, e_hi / max(e_lo, 1e-4))
+							* smoothstep(0.6, 0.9, e_hi * global_ubo.q3_bake_origin.w);
+						edge_lo = mix(1.0, clamp(e_lo / ec_peak, 0.0, 1.0), e_gate);
+						edge_hi = mix(1.0, clamp(e_hi / ec_peak, 1.0, 16.0), e_gate);
+					}
+				}
+				least = mix(least, (global_ubo.q3_bake_cell.w > 0.5) ? baked * edge_lo : max(least, baked * edge_lo), smoothstep(0.02, 0.25, had.a));
+				/* ... AND THE MOST (pt_q3_bake_fill_most, q3_bake_images_b.z; _over, .w).
+				   The lightmap is all the light the game had there, shadows
+				   and all: what is traced over it is the same lights found
+				   again - the sun, the sky, lamps guessed from the grid -
+				   and where the trace has no shadow the bake has (battery's
+				   dunes, whose shadow nothing in the map's own surfaces
+				   casts) or guesses a lamp too strong, the surface came out
+				   brighter than the game's. So what a surface shows is held
+				   to this many times its lightmap's light and a little over
+				   (a share of full light). 0 = no limit. */
+				if (global_ubo.q3_bake_images_b.z > 0.0)
+				{
+					most_peak = baked_peak * edge_hi * global_ubo.q3_bake_images_b.z + global_ubo.q3_bake_images_b.w * global_ubo.pt_maxlight;
+					/* (... and all that a light the map never had could give it - a
+					   gun's flash, an explosion: global_ubo.h q3_flash, q3stages.c.
+					   Unshadowed and doubled, facing it or not by a quarter: this
+					   is leave to be lit, not light.) */
+					for (int fl = 0; fl < 8; fl++)
+					{
+						vec3 fc = global_ubo.q3_flash[fl * 2 + 1].rgb;
+						float fpeak = max(fc.r, max(fc.g, fc.b));
+						if (fpeak <= 0.0)
+							break;
+						vec4 fp = global_ubo.q3_flash[fl * 2];
+						vec3 to = fp.xyz - on;
+						float d2 = max(dot(to, to), fp.w * fp.w);
+						most_peak += 2.0 * fpeak * fp.w * fp.w / d2 * max(dot(normal, to) * inversesqrt(d2), 0.25);
+					}
+					most_t = smoothstep(0.02, 0.25, had.a);
+				}
+			}
+		}
+		// the added light is added; the bake's light is the least there is over it
+		Q3_LIGHT_ADD(amb)
+		Q3_LIGHT_ADD(max(least - lit, vec3(0.0)))
+		if (most_peak >= 0.0)
+		{
+			vec3 now3 = max(lit, vec3(0.0));
+			float now_peak = max(now3.r, max(now3.g, now3.b));
+			if (now_peak > most_peak)
+			{
+				float held = mix(1.0, most_peak / now_peak, most_t);
+				Q3_LIGHT_TIMES(held)
+			}
+		}
+		// (pt_q3_bake_fill_only 2, to look at it: the least light alone, as if nothing were traced)
+		if (global_ubo.q3_bake_cell.w > 1.5)
+		{
+			// (3 and 4, to check the picture against the game's own arithmetic: every
+			// surface in full light - its texture as it is - and in half of it)
+			// (... and 5: no light at all - what still shows is not a surface's light)
+			if (global_ubo.q3_bake_cell.w > 2.5)
+				least = vec3(global_ubo.pt_maxlight * ((global_ubo.q3_bake_cell.w > 4.5 && global_ubo.q3_bake_cell.w < 5.5) ? 0.0 : (global_ubo.q3_bake_cell.w > 3.5 && global_ubo.q3_bake_cell.w < 4.5) ? 0.5 : 1.0));
+			lit = add = least;
+			mul = vec3(0.0);
+		}
+	}
+
+	/* AN ENEMY TERRITORY MODEL'S OWN LIGHT (2026-12-11; client etl.c
+	   etl_model_light, constants.h Q3_MODEL_LIGHT_FLAG). The game lights a
+	   model from the light grid alone: ambient + directed x how far the
+	   surface faces the way it comes, up to full light, a far player's
+	   hilight in the ambient - so that, x pt_q3_model_light, is the least
+	   light a model shows, in the compiler's units and under the game's
+	   curve as the fill above. The traced light shows where there is more.
+	   Without it a player on goldrush's square stood out darker against the
+	   lit street than the game's: 20 to its 29 near, 14 to its 31 far, where
+	   the game lifts him by half of full light (Step 7 parity). */
+	if (global_ubo.pt_q3_model_light > 0.0 && global_ubo.pt_maxlight > 0.0
+		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		const uint inst = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).x;
+		if (inst != ~0u && (instance_buffer.model_instances[inst].instance_pad0 & Q3_MODEL_LIGHT_FLAG) != 0u)
+		{
+			const vec2 amb_rg = unpackUnorm2x16(instance_buffer.model_instances[inst].instance_pad1);
+			const vec2 amb_b_dir_r = unpackUnorm2x16(instance_buffer.model_instances[inst].instance_pad2);
+			const vec2 dir_gb = unpackUnorm2x16(floatBitsToUint(instance_buffer.model_instances[inst].melt_z0));
+			const uint w = floatBitsToUint(instance_buffer.model_instances[inst].melt_height);
+			const ivec3 wi = (ivec3(uvec3(w, w >> 10, w >> 20) & 0x3ffu) ^ 0x200) - 0x200;
+			const vec3 way = normalize(vec3(wi) / 511.0 + vec3(0.0, 0.0, 1e-6));
+			vec3 model_light = min(vec3(amb_rg, amb_b_dir_r.x)
+				+ vec3(amb_b_dir_r.y, dir_gb) * max(dot(normal, way), 0.0), vec3(1.0))
+				* global_ubo.pt_q3_model_light * global_ubo.pt_maxlight;
+			const float hue_m = max(base_color.r, max(base_color.g, base_color.b));
+			const float model_peak = max(model_light.r, max(model_light.g, model_light.b));
+			if (global_ubo.pt_light_curve > 0.0 && model_peak > 0.0)
+				model_light = pow(model_light / model_peak, vec3(q3_game_power(hue_m, model_peak / global_ubo.pt_maxlight))) * model_peak;
+			Q3_LIGHT_ADD(max(model_light - lit, vec3(0.0)))
+		}
+	}
+
+	// the least light a surface shows (pt_minlight, global_ubo.h): not the sky.
+	if (global_ubo.pt_minlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		float lit_lum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+		/* (An Enemy Territory map's floor is each channel's by itself, in the
+		   map's "_color", as the compiler's was: it is in the lightmap already -
+		   oasis's rooms hold 16 16 18 of 64 from a "_minlight" of 20 x 0.8 0.84
+		   0.9, bsp_q3.c - and one over it, white and by brightness, showed them
+		   at 1.3 times that. The colour is in the compiler's numbers: as light,
+		   under the game's curve, as the bake's. It still lifts what has no
+		   lightmap: etl_beach's leaves. global_ubo.h q3_minlight_color) */
+		if (global_ubo.q3_minlight_color.w > 0.0 && global_ubo.pt_light_curve > 0.0 && global_ubo.pt_maxlight > 0.0)
+		{
+			float floor_a = max(base_color.r, max(base_color.g, base_color.b));
+			vec3 floor3 = global_ubo.pt_minlight * pow(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
+				vec3(q3_game_power(floor_a, global_ubo.pt_minlight / global_ubo.pt_maxlight)));
+			Q3_LIGHT_ADD(max(floor3 - lit, vec3(0.0)))
+		}
+		else
+			Q3_LIGHT_ADD(vec3(max(global_ubo.pt_minlight - lit_lum, 0.0)))
+	}
+
+	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
+	if (global_ubo.pt_maxlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		vec3 lit3 = max(lit, vec3(0.0));
+		float peak = max(lit3.r, max(lit3.g, lit3.b));
+		// ... and the game's curve on what is under it (pt_light_curve, global_ubo.h)
+		if (peak > global_ubo.pt_maxlight || (global_ubo.pt_light_curve > 0.0 && peak > 0.0))
+		{
+			/* (one factor for the three channels, from the brightest: the light keeps
+		   its colour as light. Each channel through the curve by itself took a
+		   traced colour - the sky's, a wall's bounce - as if it were the
+		   compiler's numbers and doubled its saturation: etl_beach's sand and
+		   etl_sp_delivery's cliff came out violet. Sources given in the
+		   compiler's numbers - sun, lamps, the fill - bring their colour as
+		   light instead: q3stages.c, dynamiclights.c.) */
+			float share = min(peak / global_ubo.pt_maxlight, 1.0);
+			vec3 k = vec3(min(global_ubo.pt_maxlight / peak, 1.0));
+			if (global_ubo.pt_light_curve > 0.0)
+			{
+				// (exactly, from the pixel's own texture, channel by channel: pt_light_exact)
+				if (global_ubo.pt_light_exact > 0.0)
+					k *= vec3(q3_game_light(base_color.r, share), q3_game_light(base_color.g, share), q3_game_light(base_color.b, share))
+						/ max(share, 1e-5);
+				else
+					k *= pow(share, global_ubo.pt_light_curve - 1.0);
+			}
+			Q3_LIGHT_TIMES(k)
+		}
+	}
+
+#undef Q3_LIGHT_ADD
+#undef Q3_LIGHT_TIMES
+}
+
+/* THE MAP'S FOG, AS THE GAME BLENDS IT (pt_fog_q3_exact, global_ubo.h): over
+   the finished picture, in the screen's numbers - 1 is a white wall in full
+   light. Not through glass, water or a mirror (a negative depth): the fog
+   pass does those as it did (god_rays_filter.comp, which leaves this fog out
+   exactly where this puts it in). Not with the eye in a liquid.
+   `mean` is the colour with little noise in it, as above (the colour itself
+   where that has none): the blend bends too. */
+vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
+{
+	if (global_ubo.pt_fog_q3_exact > 0.0 && global_ubo.pt_fog_q3_level > 0.0 && global_ubo.fog_enable != 0
+		&& global_ubo.pt_fog_extinction <= 0.0 && global_ubo.medium == MEDIUM_NONE)
+	{
+		float fog_depth = texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x;
+		vec3 fog_dir = texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz;
+		if (fog_depth >= 0.0 && dot(fog_dir, fog_dir) > 0.0)
+		{
+			vec3 fog_color;
+			float fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
+			if (fog_f > 0.0)
+			{
+				float white = max(global_ubo.pt_maxlight, 1e-3);
+				vec3 was = clamp(mean / white, vec3(0.0), vec3(64.0));
+				vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
+				vec3 fog_n = vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * fog_f;
+				vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f) + fog_n;
+				vec3 blended = vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white;
+				// (a line from the fog alone, at no light, through the mean's own blend)
+				vec3 bare = vec3(srgb_to_linear(fog_n.r), srgb_to_linear(fog_n.g), srgb_to_linear(fog_n.b)) * white;
+				return blended + (final_color - mean) * (blended - bare) / max(mean, vec3(1e-4));
+			}
+		}
+	}
+	return final_color;
+}
+
+#endif // _Q3_COMPOSE_GLSL_
