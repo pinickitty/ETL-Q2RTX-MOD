@@ -612,6 +612,8 @@ of the cosine, 0.8) and a spot light 2 x colour / distance^2. The guessed lamps
 above are worked out with pi for that 0.8, a quarter of what is meant; they
 were tuned by eye as they are and are left alone.
 Not done: a linear light has no cosine unless <angle> is 1; here it always has.
+A light taken over in the light editor comes out far too dim: the editor holds
+a brightness to 255 and knows neither a reach nor this cone.
 */
 #define ET_MAP_LIGHTS_MAX   1536    // leaves room for flashes and placed lights under MAX_DLIGHTS
 
@@ -658,6 +660,8 @@ static void CL_ETLoadMapLights(void)
         if (n <= 0)
             continue;       // a comment, a blank line
         bool fine = n >= 8 && a[0] > 0.0f && a[0] < 1e12f;
+        for (int i = 0; i < 6; i++)
+            fine = fine && isfinite(a[i]);
         for (int i = 0; i < 3; i++)
             fine = fine && fabsf(l.origin[i]) < 131072.0f && l.color[i] >= 0.0f && l.color[i] <= 1.0f;
         if (fine && kind == 'L' && n >= 9 && a[1] > 0.0f) {
@@ -667,6 +671,7 @@ static void CL_ETLoadMapLights(void)
             kinds[0]++;
         } else if (fine && kind == 'Q') {
             l.strength = a[0];
+            l.reach = -1.0f;    // none, with q3map2's nearest distance (dlight_t.reach)
             kinds[1]++;
         } else if (fine && kind == 'S' && n >= 12 && a[4] > 0.0f && a[4] < 1e6f) {
             VectorSet(l.dir, a[1], a[2], a[3]);
@@ -2111,7 +2116,8 @@ void CL_LoadDynamicLights(void)
 
         if (sun_scale <= 0.0f)
             sun_scale = 0.05f;
-        sun_scale /= max(cl_dynamic_light_scale->value, 0.01f);
+        // (the frame multiplies by it as it is then; loaded with the lamps at 0, by its default)
+        sun_scale /= cl_dynamic_light_scale->value >= 0.01f ? cl_dynamic_light_scale->value : 0.5f;
         for (int i = 0; i < et_num_map_lights; i++) {
             const et_map_light_t *l = &et_map_lights[i];
             cdynamiclight_t *dl = &cl_dynamiclights[cl_num_dynamiclights++];
@@ -2257,7 +2263,7 @@ void CL_AddDynamicLightsToScene(void)
         // retunes the light just added; the sentinel puts it back on the
         // pt_fog_scale_dynamic class default, which is the normal case
         V_SetLightVolumetricScale(dl->vol_scale);
-        if (dl->reach > 0.0f && !dl->is_spot)
+        if (dl->reach != 0.0f && !dl->is_spot)
             V_SetLightReach(dl->reach);
 
         // a map light, not a flash: the fog keeps it on the long history

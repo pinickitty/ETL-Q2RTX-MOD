@@ -41,11 +41,22 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #include "brdf.glsl"
 #include "q3_compose.glsl"
 
+/* No sample counts for more than eight times full light: neither in the mean nor
+   in the picture, or what the mean leaves out would come through over the rules'
+   ceiling. The rules clip at full light anyway, and one spike of thousands among
+   the 25 made the mean so bright that the clip turned the 24 others next to
+   black: dark specks five pixels wide, 2026-12-16. `full`: the limit, as the
+   texture holds the light. */
+vec3 no_spike(vec3 light, float full)
+{
+	return light * min(1.0, full / max(max(light.r, max(light.g, light.b)), 1e-6));
+}
+
 /* THE LIGHT ROUND ABOUT A PIXEL (pt_q3_compose_mean, global_ubo.h). What comes
    here is raw samples, for DLSS Ray Reconstruction to clean up after. The map's
    rules bend and clip the light (q3_compose.glsl), so they are worked out from
    the mean of the samples near by on the same surface. */
-void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_freq, inout vec3 specular)
+void mean_light(ivec2 ipos, vec3 normal, float most_lf, float most_hf, inout vec3 low_freq, inout vec3 high_freq, inout vec3 specular)
 {
 	int radius = clamp(int(global_ubo.pt_q3_compose_mean + 0.5), 0, 4);
 	float depth = texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x;
@@ -53,15 +64,6 @@ void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_fr
 	int field_left = (ipos.x >= global_ubo.pt_field_offset) ? global_ubo.pt_field_offset : 0;
 	int field_right = field_left + global_ubo.pt_field_offset;
 	float sum_w = 1.0;
-	/* (No sample counts for more than eight times full light. The rules clip at full
-	   light anyway, and one spike of thousands among the 25 made the mean so bright
-	   that the clip turned the 24 others next to black: dark specks five pixels
-	   wide, 2026-12-16.) */
-	const float most = global_ubo.pt_maxlight > 0.0 ? 8.0 * global_ubo.pt_maxlight : 1e9;
-	const float most_lf = most * STORAGE_SCALE_LF / max(global_ubo.flt_scale_lf, 1e-3);
-	const float most_hf = most * STORAGE_SCALE_HF / max(global_ubo.flt_scale_hf, 1e-3);
-	low_freq *= min(1.0, most_lf / max(max(low_freq.r, max(low_freq.g, low_freq.b)), 1e-6));
-	high_freq *= min(1.0, most_hf / max(max(high_freq.r, max(high_freq.g, high_freq.b)), 1e-6));
 	for (int y = -radius; y <= radius; y++)
 	{
 		for (int x = -radius; x <= radius; x++)
@@ -76,8 +78,8 @@ void mean_light(ivec2 ipos, vec3 normal, inout vec3 low_freq, inout vec3 high_fr
 				continue;
 			vec3 lf = texelFetch(TEX_PT_COLOR_LF_SH, p, 0).rgb;
 			vec3 hf = unpackRGBE(texelFetch(TEX_PT_COLOR_HF, p, 0).x);
-			low_freq += w * lf * min(1.0, most_lf / max(max(lf.r, max(lf.g, lf.b)), 1e-6));
-			high_freq += w * hf * min(1.0, most_hf / max(max(hf.r, max(hf.g, hf.b)), 1e-6));
+			low_freq += w * no_spike(lf, most_lf);
+			high_freq += w * no_spike(hf, most_hf);
 			specular += w * unpackRGBE(texelFetch(TEX_PT_COLOR_SPEC, p, 0).x);
 			sum_w += w;
 		}
@@ -123,9 +125,18 @@ main()
 	vec3 throughput = texelFetch(TEX_PT_THROUGHPUT, ipos, 0).rgb;
 	
 	// (only an idTech 3 map's rules need the mean: pt_maxlight, pt_minlight and the fog)
+	const bool rules = global_ubo.pt_q3_compose_mean > 0 && (global_ubo.pt_maxlight > 0.0 || global_ubo.pt_minlight > 0.0);
+	const float most = (rules && global_ubo.pt_maxlight > 0.0) ? 8.0 * global_ubo.pt_maxlight : 1e9;
+	const float most_lf = most * STORAGE_SCALE_LF / max(global_ubo.flt_scale_lf, 1e-3);
+	const float most_hf = most * STORAGE_SCALE_HF / max(global_ubo.flt_scale_hf, 1e-3);
+	if (rules)
+	{
+		low_freq = no_spike(low_freq, most_lf);
+		high_freq = no_spike(high_freq, most_hf);
+	}
 	vec3 mean_lf = low_freq, mean_hf = high_freq, mean_spec = specular;
-	if (global_ubo.pt_q3_compose_mean > 0 && (global_ubo.pt_maxlight > 0.0 || global_ubo.pt_minlight > 0.0))
-		mean_light(ipos, normal, mean_lf, mean_hf, mean_spec);
+	if (rules)
+		mean_light(ipos, normal, most_lf, most_hf, mean_lf, mean_hf, mean_spec);
 
 	low_freq /= STORAGE_SCALE_LF;
 	high_freq /= STORAGE_SCALE_HF;

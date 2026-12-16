@@ -4410,7 +4410,8 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 				light->positions[4] = max(dlight->inside, 0.f);
 				// its reach, 0 = none (dlight_t.reach; shader light_sampling.h
 				// sphere_light_reach)
-				light->positions[5] = max(dlight->reach, 0.f);
+				// (below 0: none, but no nearer than q3map2 takes it)
+				light->positions[5] = dlight->reach;
 				hash.model = 0xFE;
 				break;
 			case DLIGHT_SPOT:
@@ -12633,7 +12634,8 @@ static byte *q3_sky_faces(const char *shader_name, const char *const suf[6], int
 	bool flat = false;
 	byte flat_rgba[4] = { 153, 153, 153, 255 };
 	if (!have_box && !num_layers) {
-		if (sh->sky_light <= 0.f) {
+		// (an Enemy Territory sky that states none has it from the light grid)
+		if (sh->sky_light <= 0.f && vkpt_q3_compose_curve() <= 0.f) {
 			q3_sky_unload_all(box, layers, 0);
 			Com_WPrintf("Quake III sky shader %s: no far box or cloud layer to show\n", shader_name);
 			return NULL;

@@ -18,7 +18,10 @@ LightContributionToSample), checked against what seven released maps hold:
 - with a target a spot light, 1 / distance^2 x cosine, whatever its flags;
 - else spawnflag 1 the same without a cone;
 - else linear: 0.9375 x light - fade x distance, with no cosine unless flag 2;
-- "_color" over its largest part; light 300 where none is given.
+- "_color" over its largest part, black is white; light 300 where none is given;
+- a light in a brush is nudged by two units a few ways, and one that still ends
+  in a brush is thrown away (light_ydnar.c SetupEnvelopes). What is left is then
+  moved to open space here, or a ray tracer would lose it behind its own brush.
 Needs nothing but Python 3.
 """
 import collections
@@ -77,6 +80,7 @@ class Solid:
         contents = [x[2] for x in read(1, "<64sii")]
         planes, sides, brushes = read(2, "<4f"), read(9, "<ii"), read(8, "<3i")
         first, num = struct.unpack_from("<ii", d, lump[7][0] + 32)      # the world's own
+        self.planes, self.nodes, self.leafs = planes, read(3, "<9i"), read(4, "<12i")
         self.boxes = []
         for f, n, sh in brushes[first:first + num]:
             if n < 4 or not contents[sh] & SOLID or contents[sh] & TRANSLUCENT:
@@ -84,9 +88,32 @@ class Solid:
             p = [planes[sides[f + k][0]] for k in range(n)]
             self.boxes.append(p)        # q3map2 writes the six of its box first: the test ends early
 
-    def __call__(self, o):
+    def __call__(self, o, near=0.0):
         x, y, z = o
-        return any(all(a * x + b * y + c * z - w <= 0.0 for a, b, c, w in p) for p in self.boxes)
+        return any(all(a * x + b * y + c * z - w <= near for a, b, c, w in p) for p in self.boxes)
+
+    def shut(self, o):
+        """as the compiler asks it: outside every part of the map, or in a brush"""
+        n = 0
+        while n >= 0:
+            p, front, back = self.nodes[n][:3]
+            a, b, c, w = self.planes[p]
+            n = front if a * o[0] + b * o[1] + c * o[2] - w >= 0.0 else back
+        return self.leafs[-1 - n][0] < 0 or self(o, 0.125)
+
+    def nudged(self, o):
+        """where the compiler has a light put at o; None: it throws it away"""
+        if not self.shut(o):
+            return o
+        shut = True
+        for x in (0, 0, 2, -2):
+            for y in (0, 0, 2, -2):
+                for z in (0, 0, 2, -2):         # (each step from where the last good one left it: as it is there)
+                    to = [o[0] + x, o[1] + y, o[2] + z]
+                    shut = self.shut(to)
+                    if not shut:
+                        o = to
+        return None if shut else o
 
 
 def lights(entities, inside, leave_out, count):
@@ -102,9 +129,11 @@ def lights(entities, inside, leave_out, count):
             continue
         flags = int(number(e, "spawnflags"))
         light = (number(e, "_light", "light") or 300.0) * (number(e, "scale") or 1.0)
-        color = vector(e["_color"]) if "_color" in e else [1.0, 1.0, 1.0]
+        color = vector(e["_color"]) if "_color" in e else None
+        if not color or max(color) <= 0:
+            color = [1.0, 1.0, 1.0]
         why = ("for players and models only" if name.startswith("lightjunior") else "no-grid" if flags & 16
-               else "left out by hand" if i in leave_out else "dark" if light <= 0 or not color or max(color) <= 0 else None)
+               else "left out by hand" if i in leave_out else "dark" if light <= 0 else None)
         if why:
             count[why] += 1
             continue
@@ -126,6 +155,11 @@ def lights(entities, inside, leave_out, count):
                 count["too weak"] += 1
                 continue
             tail = "L %.6g %.4g %d" % (0.9375 * light, number(e, "fade") or 1.0, flags >> 1 & 1)
+        o = inside.nudged(o)
+        if not o:
+            count["thrown away by the compiler"] += 1
+            print("   entity %d: in a brush, thrown away by the compiler" % i)
+            continue
         if inside(o):
             move = next((m for m in near if not inside([a + b for a, b in zip(o, m)])), None)
             if not move:
@@ -146,6 +180,7 @@ def main(game, name, source, out, *skip):
     count = collections.Counter()
     got = list(lights(map_entities(source), Solid(bsp[0].read(bsp[1])), {int(s) for s in skip}, count))
     os.makedirs(out, exist_ok=True)
+    name = name.lower()         # (the game looks for it so)
     path = os.path.join(out, name + ".lights")
     with open(path, "w", newline="\n") as f:
         f.write("// %s: the map's own lights (tools/et/et_map_lights.py). Its maker's work: not to be passed on.\n"

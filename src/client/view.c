@@ -311,7 +311,7 @@ void V_SetLightReach(float reach)
 	if (r_numdlights <= 0)
 		return;
 
-	r_dlights[r_numdlights - 1].reach = max(reach, 0.f);
+	r_dlights[r_numdlights - 1].reach = reach;
 }
 
 // whether the game's trigger_flashlight state says the light is on

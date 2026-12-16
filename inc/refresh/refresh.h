@@ -339,6 +339,7 @@ typedef struct dlight_s {
     // CL_ETGridLamps; shader light_sampling.h sphere_light_reach). Its
     // brightness is then the inverse-square light's that it equals at two
     // thirds of its reach, where the two are nearest.
+    // Below 0: no reach, but within 16 units as bright as at 16, as q3map2 has it.
     float   reach;
 } dlight_t;
 

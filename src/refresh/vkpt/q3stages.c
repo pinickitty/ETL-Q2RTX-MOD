@@ -2833,6 +2833,9 @@ static float q3_sky_units(void)
 static float q3_outdoor_gain(void)
 {
     const float measured = cvar_pt_q3_outdoor ? cvar_pt_q3_outdoor->value : 0.f;
+    // (a sky that states no light has the bake's measure for its units already, q3_sky_units)
+    if (!q3_sky.has_sun && q3_sky.sky_light <= 0.f)
+        return 1.f;
     if (measured <= 0.f || q3_light_curve() <= 0.f || !cvar_pt_q3_outdoor_match || cvar_pt_q3_outdoor_match->value <= 0.f)
         return 1.f;
 
@@ -3821,10 +3824,10 @@ bool vkpt_q3_exposure(float *lo, float *hi)
 
     const float level = max(0.f, cvar_pt_q3_exposure->value);
     const float sun_scale = max(0.f, cvar_pt_q3_sun_scale->value);
-    // (with the game's light rules on - an Enemy Territory map - whatever its sky's
-    // script says: left to adapt, bremen_final, whose says nothing, was shown at
-    // twice the game's brightness)
-    if (level <= 0.f || sun_scale <= 0.f || (!q3_sky.has_sun && q3_sky.sky_light <= 0.f && q3_light_curve() <= 0.f))
+    // (a sky whose script states no light counts where the map's light grid has it,
+    // q3_sky_units: left to adapt, bremen_final was shown at twice the game's
+    // brightness. With no grid either there is nothing to expose for: it adapts)
+    if (level <= 0.f || sun_scale <= 0.f || (!q3_sky.has_sun && q3_sky.sky_light <= 0.f && q3_sky_units() <= 0.f))
         return false;
 
     const float mid = level * 0.18f * Q3_FULL_LIGHT * sun_scale / M_PI;

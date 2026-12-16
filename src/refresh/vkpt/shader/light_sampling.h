@@ -87,7 +87,9 @@ spotlight_falloff(mat3 positions, float emission_profile, float cosTheta, float 
 		// root of the cosine, which the emission of every light here is multiplied
 		// by (light_lists.h sample_lights, restir.h) and q3map2's is not.
 		const float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-		return clamp(dist * (positions[1].y * cosTheta - sinTheta) / 32.0, 0.0, 1.0) / sqrt(max(cosTheta, 0.01));
+		// (and it takes no light as nearer than 16 units)
+		return clamp(dist * (positions[1].y * cosTheta - sinTheta) / 32.0, 0.0, 1.0) / sqrt(max(cosTheta, 0.01))
+			* min(1.0, dist * dist / 256.0);
 	}
 
 	if (emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE)
@@ -319,6 +321,8 @@ float
 sphere_light_reach(mat3 positions, float dist)
 {
 	float reach = positions[1].z;
+	if (reach < 0.0)
+		return min(1.0, dist * dist / 256.0);   // q3map2 takes no light as nearer than 16 units
 	if (!(reach > 0.0))
 		return 1.0;
 	float x = dist / reach;

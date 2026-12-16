@@ -863,6 +863,10 @@ vec3 getClusterLightInscatter(uint cluster_idx, vec3 p, vec3 sky_p, float rand01
 				emit_profile = spotlight_falloff(light.positions,
 				                                     light.spot_emission_profile,
 				                                     cos_theta, length(d));
+				// (that profile is over the root of the cosine, which the
+				// other samplers multiply by and this sum does not)
+				if (light.spot_emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_Q3MAP)
+					emit_profile *= sqrt(max(cos_theta, 0.0));
 
 				// outside the cone entirely - no ray, no further work
 				if (emit_profile <= 0.0)

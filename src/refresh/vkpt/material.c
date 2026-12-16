@@ -3059,6 +3059,7 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	   instance's, as they do everywhere else here. */
 	mat->q3_program = base->q3_program;
 	mat->q3_additive = base->q3_additive;
+	mat->q3_unlit = base->q3_unlit;
 	mat->q3_cutout = base->q3_cutout;
 	if (base->q3_program && MAT_IndexOf(mat) >= 0)
 	{
