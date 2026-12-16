@@ -469,6 +469,8 @@ static bool env_stage_moves(const q3stage_t *st)
     return false;
 }
 
+static float q3_light_curve(void);
+
 static bool name_has_any(const char *name, const char *const *words)
 {
     for (int i = 0; words[i]; i++)
@@ -497,6 +499,20 @@ static bool shine_is_metal(const q3shader_t *q3)
         return true;
     if (name_has_any(q3->name, metal))
         return true;
+    /* (On an Enemy Territory map the reflection map's name does not outweigh what
+       the surface says it is: venice's library has a polished wooden floor and a
+       marble one under "envmap_gold_c1", and as metal, which has no colour of its
+       own, they were black in a dim room - 7 where the game shows 37.) */
+    if (q3_light_curve() > 0.f) {
+        static const char *const other[] = {
+            "wood", "parquet", "marble", "tile", "stone", "brick", "plaster", "carpet", NULL
+        };
+        if (name_has_any(q3->name, other))
+            return false;
+        for (int i = 0; i < q3->num_stages; i++)
+            if (!q3->stages[i].env_map && !q3->stages[i].lightmap && name_has_any(q3->stages[i].map, other))
+                return false;
+    }
     for (int i = 0; i < q3->num_stages; i++) {
         const q3stage_t *st = &q3->stages[i];
         if (st->env_map && !st->lightmap && name_has_any(st->map, metal))
