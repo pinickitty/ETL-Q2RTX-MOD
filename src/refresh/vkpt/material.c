@@ -436,6 +436,15 @@ static const char* q1_episode_key(const char* name)
 	return (slash && slash[1]) ? slash + 1 : NULL;
 }
 
+/* Whether materials of (type) look in the map's own definitions first: its walls
+   - and on an Enemy Territory map the models too, whose definitions are in the
+   same et.mat (load_map_materials). A model kept from another ET map has them
+   already: that file is the same for all of them. */
+static bool takes_map_definition(imagetype_t type)
+{
+	return type == IT_WALL || (type == IT_SKIN && FS_ETMode());
+}
+
 static pbr_material_t* find_global_definition(const char* name)
 {
 	pbr_material_t* matdef = find_material_sorted(name, r_global_materials, num_global_materials);
@@ -2113,7 +2122,7 @@ static bool mat_text_write(const mat_text_t* t, const char* path)
 static pbr_material_t* live_material_definition(const pbr_material_t* mat)
 {
 	pbr_material_t* matdef = NULL;
-	if (mat->image_type == IT_WALL)
+	if (takes_map_definition(mat->image_type))
 		matdef = find_material_sorted(mat->name, r_map_materials, num_map_materials);
 	if (!matdef)
 		matdef = find_global_definition(mat->name);
@@ -5329,7 +5338,7 @@ pbr_material_t* MAT_Find(const char* name, imagetype_t type, imageflags_t flags)
 
 	pbr_material_t* matdef = find_global_definition(mat_name_no_ext);
 
-	if (type == IT_WALL)
+	if (takes_map_definition(type))
 	{
 		pbr_material_t* map_mat = find_material_sorted(mat_name_no_ext, r_map_materials, num_map_materials);
 
@@ -6930,7 +6939,7 @@ static void material_command_reload(void)
 		// a wall takes its map's override in preference to the global table,
 		// the same order MAT_Find uses
 		const pbr_material_t* matdef = NULL;
-		if (mat->image_type == IT_WALL)
+		if (takes_map_definition(mat->image_type))
 			matdef = find_material_sorted(mat->name, r_map_materials, num_map_materials);
 		if (!matdef)
 			matdef = find_global_definition(mat->name);

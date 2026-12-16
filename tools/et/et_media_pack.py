@@ -7,7 +7,7 @@ Reads the pk3s only and needs nothing but Python 3:
     python -I et_media_pack.py classify <game folder> <out folder>
 
 2. THE PACK, from that list. A normal map and a roughness map for each picture a
-map's solid surfaces are drawn from, and et.mat, which hands them to the engine
+solid surface of a map or a model is drawn from, and et.mat, which hands them to the engine
 (refresh/vkpt/material.c ET_MATERIAL_FILE). Needs numpy and Pillow:
 
     python et_media_pack.py build <game folder> <out folder>
@@ -170,15 +170,15 @@ class Shader:
             self.stages.insert(0, (self.images[0], "", ""))
 
 
-def read_packs(game):
-    """files by lower-case name, the later pack winning, as the engine mounts them"""
+def read_packs(game, ours=()):
+    """files by lower-case name, the later pack winning, as the engine mounts them; (ours): our .pkz too"""
     files, packs = {}, []
     for sub in ("etmain", "legacy"):
         d = os.path.join(game, sub)
         if not os.path.isdir(d):
             continue
-        for f in sorted(os.listdir(d), key=str.lower):
-            if f.lower().endswith(".pk3"):
+        for f in sorted(os.listdir(d), key=lambda f: (f in ours, f.lower())):
+            if f.lower().endswith(".pk3") or f in ours:
                 z = zipfile.ZipFile(os.path.join(d, f))
                 packs.append(z)
                 for n in z.namelist():
@@ -395,20 +395,25 @@ def classify(game, outdir):
 
 # HOW A MATERIAL SHINES: the mean slope of its bumps, its roughness, how far the
 # roughness follows the picture (dark cracks rougher), its specular share.
-# First values, by kind; NOT YET SEEN in the game. Nothing is made metallic:
-# ET's pictures have their light painted in, and a metal shows no diffuse
-# light, so a metallic wall would go dark where the game shows it lit.
+# Set by eye on 4K pictures of the 16 maps (2026-12-16): at twice these slopes
+# cliffs looked like leather and snow like foam, and shinier steel beams went
+# pale against a dark sky. Nothing is made metallic: ET's pictures have their
+# light painted in, and a metal shows no diffuse light, so a metallic wall
+# would go dark where the game shows it lit.
 LOOK = {
-    "metal": (.20, .45, .20, .24), "wood": (.20, .70, .15, .14), "rock": (.30, .88, .10, .10),
-    "brick": (.28, .88, .10, .10), "concrete": (.18, .82, .10, .10), "plaster": (.12, .88, .08, .08),
-    "tile": (.14, .40, .15, .20), "masonry": (.22, .85, .10, .10), "gravel": (.35, .92, .06, .08),
-    "dirt": (.25, .95, .05, .06), "sand": (.15, .95, .05, .06), "snow": (.12, .75, .10, .12),
-    "grass": (.25, .95, .05, .06), "roof": (.26, .78, .12, .12), "carpet": (.12, 1.0, .0, .02),
-    "cloth": (.12, .95, .05, .04), "paper": (.05, .70, .05, .10),
+    "metal": (.11, .60, .15, .12), "wood": (.13, .75, .12, .10), "rock": (.16, .90, .08, .08),
+    "brick": (.17, .88, .08, .08), "concrete": (.09, .84, .08, .08), "plaster": (.06, .88, .06, .06),
+    "tile": (.09, .50, .12, .16), "masonry": (.13, .86, .08, .08), "gravel": (.20, .92, .05, .06),
+    "dirt": (.14, .95, .04, .05), "sand": (.08, .95, .04, .05), "snow": (.05, .80, .06, .08),
+    "grass": (.14, .95, .04, .05), "roof": (.16, .80, .10, .10), "carpet": (.07, 1.0, .0, .02),
+    "cloth": (.07, .95, .04, .04), "paper": (.03, .75, .04, .08), "skin": (.04, .60, .06, .10),
 }
 LAYER = ("", "blend", "gl_src_alpha gl_one_minus_src_alpha")
 FILTER = ("filter", "gl_dst_color gl_zero", "gl_zero gl_src_color")
 PACK = "q2rtx_et_media.pkz"
+UPSCALED = "q2rtx_et_2x.pkz"     # et_upscale.py's, when there is one: the maps are made from it
+MAX_SIDE = 1024         # the maps' longest side: a 4x upscaled picture's own size would be 5 GB of them
+WORKERS = 4
 MAX_STAGES = 8          # shader/constants.h Q3P_MAX_STAGES
 
 
@@ -426,11 +431,18 @@ def make_maps(im, material):
     blur = lambda s: np.real(np.fft.ifft2(f * np.exp(-2 * np.pi ** 2 * s * s * r2)))     # wraps, as a tile does
     up = max(w, h) / 256        # a bump is as wide on an upscaled picture as on the one it came from
     fine = l - blur(12 * up)
-    height = (.6 * fine + .4 * (blur(1.5 * up) - blur(24 * up))) * 6 * up
+    # (the finest grain is left out: in ET's jpgs it is the compression's, and as
+    # bumps it was a weave over every flat wall)
+    height = .6 * (blur(.7 * up) - blur(12 * up)) + .4 * (blur(1.5 * up) - blur(24 * up))
+    # ... and a speck is no pit: what stands far out of the rest is held back
+    lim = max(2 * float(height.std()), 1e-4)
+    height = np.tanh(height / lim) * lim * 6 * up
     # (the wrapped differences; y runs DOWN the picture, as in Quake II RTX's own maps)
     nx, ny = (np.roll(height, 1, 1) - np.roll(height, -1, 1)) / 2, (np.roll(height, 1, 0) - np.roll(height, -1, 0)) / 2
     # to the material's slope, but a flat picture is not blown up into bumps
-    k = min(slope / max(float(np.hypot(nx, ny).mean()), 1e-6), 2.0)
+    k = min(slope / max(float(np.hypot(nx, ny).mean()), 1e-6), 1.5)
+    steep = np.hypot(nx, ny) * k
+    k = k * np.tanh(steep / (4 * slope)) * 4 * slope / np.maximum(steep, 1e-6)
     n = np.dstack([nx * k, ny * k, np.ones_like(nx)])
     n /= np.linalg.norm(n, axis=2, keepdims=True)
     ro = np.clip(rough - spread * np.clip(fine / max(float(fine.std()), 1e-3) / 2, -1, 1), .3, 1)
@@ -439,14 +451,33 @@ def make_maps(im, material):
     return Image.fromarray(np.clip(rgba + .5, 0, 255).astype(np.uint8)), Image.fromarray((ro * 255 + .5).astype(np.uint8))
 
 
-def build(game, outdir):
+def job(work):
+    """one picture's two maps as PNG files, in a process of its own"""
     import io
     from PIL import Image
-    files, _ = read_packs(game)
+    pack, name, material, names = work
+    with zipfile.ZipFile(pack) as z:
+        im = Image.open(io.BytesIO(z.read(name))).convert("RGB")
+    k = max(1, -(-max(im.size) // MAX_SIDE))
+    if k > 1 and min(im.size) // k >= 8:
+        im = im.reduce(k)
+    out = []
+    for n, m in zip(names, make_maps(im, material)):
+        b = io.BytesIO()
+        m.save(b, "PNG")
+        out.append((n, b.getvalue()))
+    return out
+
+
+def build(game, outdir):
+    import io
+    import multiprocessing
+    from PIL import Image
+    files, _ = read_packs(game, (UPSCALED,))
     shaders = read_shaders(files)
     with open(os.path.join(outdir, "et_materials.csv"), encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if r["maps"] != "0"]
-    made, lines, skipped, area, done = {}, [], collections.Counter(), 0, 0
+        rows = list(csv.DictReader(f))
+    made, jobs, lines, skipped, area, done = {}, [], [], collections.Counter(), 0, 0
 
     def maps_of(pic, material):
         """the names of a picture's two maps, made the first time"""
@@ -457,11 +488,12 @@ def build(game, outdir):
         made[pic] = None
         if got and len(out) + 10 < 64:      # MAX_QPATH
             try:
-                im = Image.open(io.BytesIO(got[0].read(got[1]))).convert("RGB")
+                size = Image.open(io.BytesIO(got[0].read(got[1]))).size
             except OSError:
                 return None
-            if min(im.size) >= 8:
-                made[pic] = (out + "_n.png", out + "_rough.png", make_maps(im, material))
+            if min(size) >= 8:
+                made[pic] = (out + "_n.png", out + "_rough.png")
+                jobs.append((got[0].filename, got[1], material, made[pic]))
         return made[pic]
 
     for r in sorted(rows, key=lambda r: r["name"]):
@@ -474,6 +506,11 @@ def build(game, outdir):
             skipped["glows"] += 1
             continue
         stages = sh.stages if sh else [(r["name"], "", "")]
+        if any(st[2] == "env" or (st[0] and "envmap" in st[0]) for st in stages):
+            # a reflection map: the engine makes it a shine of its own
+            # (pt_q3_env_shine), and our roughness took radar's puddles away
+            skipped["shines already"] += 1
+            continue
         pics = [st for st in stages if st[0] and st[2] != "env" and "envmap" not in st[0]]
         if sh and (sh.animated or len([st for st in stages if st[0]]) > 1):
             # drawn stage by stage (q3stages.c vkpt_q3_wants_program): a map for each layer
@@ -508,12 +545,12 @@ def build(game, outdir):
         z.writestr(zipfile.ZipInfo("et.mat"), "# Enemy Territory's surfaces: made by tools/et/et_media_pack.py, do not edit.\n"
                    "# Made from ET's own art: for your own use, not to be passed on.\n" + "\n".join(lines) + "\n")
         n = 0
-        for got in made.values():
-            for name, im in zip(got[:2], got[2]) if got else ():
-                b = io.BytesIO()
-                im.save(b, "PNG")
-                z.writestr(zipfile.ZipInfo(name), b.getvalue())
-                n += 1
+        # (a few finished pictures wait at a time, not all of them)
+        with multiprocessing.Pool(WORKERS) as pool:
+            for two in pool.imap(job, jobs, chunksize=1):
+                for name, data in two:
+                    z.writestr(zipfile.ZipInfo(name), data)
+                    n += 1
     os.replace(path + ".new", path)
     print("%s: %d materials, %d maps, %.0f MB; %.1f%% of the map area" % (
         path, sum(l.endswith(":") for l in lines), n, os.path.getsize(path) / 1e6, 100 * done / max(area, 1)))
