@@ -66,7 +66,8 @@ from eG's release package, which is not published yet. Joining an eG server need
 downloads that from the server.
 
 ET: Legacy's own mod should work too, with `+set etl_fs_game legacy`. It needs `legacy/qagame_mp_x64.dll`
-from the ET: Legacy 2.86.2 install beside `legacy_v2.86.2.pk3`. This has not been tested yet.
+from the ET: Legacy 2.86.2 install beside `legacy_v2.86.2.pk3` (`legacy/qagame.mp.x86_64.so` on Linux). It
+has been run with bots by the headless test host on Linux, not yet played in the game.
 
 ## Bots: Omni-Bot (`etlengine/etlhome/omni-bot/`)
 

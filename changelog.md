@@ -25,6 +25,13 @@
   * Online: `etl_connect` / `etl_password` join a server; q2rtx follows the server's map
   * Fair play: the map's render settings are held online and in games without cheats (`etl_fair_play`)
   * Follows ET's game to the next map of its campaign or rotation
+  * No more doubled frames on screens faster than 125 Hz: ET's engine is started with `com_maxfps 500`
+    (at 144 Hz about 19 frames a second were shown twice)
+  * With DLSS Ray Reconstruction the maps' light rules and whole-map fog are applied too (they were in the
+    A-SVGF denoiser's shader only, so it was darker and fog was missing). Not yet checked in a picture
+
+**Linux:** the ET engine builds as `etlengine.so` and runs in the headless test host with bots. The
+path-traced picture on Linux is untested.
 
 **Packaging:** `setup/package_etl.py` makes a zip of this project's files for ET play in `dist/`, never any
 game data.

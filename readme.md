@@ -730,7 +730,7 @@ ET's cvars as in the stock client, since ET's client game enforces them inside
 | cvar | default | what it does |
 |---|---|---|
 | `etl_game` | 0 | 1 = play ET's game on an ET map; 0 = show the map only |
-| `etl_fs_game` | `legacy_eg` | the ET mod folder (`legacy` = ET: Legacy's own mod, not yet tested here) |
+| `etl_fs_game` | `legacy_eg` | the ET mod folder (`legacy` = ET: Legacy's own mod: run with bots without a picture on Linux, not yet played) |
 | `etl_bots` | 6 | Omni-Bot players in a local game |
 | `etl_devmap` | 1 | 1 = a local game is a `devmap` (cheats), 0 = `map` |
 | `etl_connect`, `etl_password` | | join this server (host:port) instead of a local game |
@@ -784,6 +784,14 @@ the command line and what it adds. It needs an ET: Legacy 2.86.2 source tree
 result to `etlengine/etlengine.dll`. q2rtx.exe itself builds as usual and needs
 nothing of ET's to build. Without `etlengine.dll`, `etl_game 1` prints that the
 engine cannot be loaded, and the maps are shown only.
+
+**On Linux** (December 2026) the same two builds work: q2rtx with CMake and
+GCC 14, and `etlengine.so` from ET: Legacy's tag `v2.86.2` with Ninja (the
+commands are in `src/etl/etlengine.cmake`). Tested so far without a picture
+only: `etlhost`, the headless test host, ran ET: Legacy's own mod (`legacy`)
+with Omni-Bot. The path-traced picture on Linux has not been tested; it needs
+the NVIDIA driver's ray tracing, which in a container means the "compute"
+driver capability as well as "graphics".
 
 `setup/package_etl.py` packs this project's own files for ET play into a zip
 in `dist/`, with no game data: its `README-FIRST.txt` says what to add.
