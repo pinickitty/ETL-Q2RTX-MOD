@@ -330,6 +330,7 @@ static float pair_power(const light_poly_t *light, float luminance, const vec3_t
 			float to_axis = acosf(max(-1.f, min(1.f, DotProduct(axis, dir))));
 			float half_width = (light->spot_emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE)
 				? light->positions[4]
+				: (light->spot_emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_Q3MAP) ? atanf(light->positions[4])
 				: acosf(max(-1.f, min(1.f, light->positions[4])));
 			if (to_axis - asinf(min(sin_a, 1.f)) > half_width)
 				return 0.f;

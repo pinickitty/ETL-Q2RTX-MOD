@@ -579,6 +579,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define DYNLIGHT_SPOT_EMISSION_PROFILE_FALLOFF              0
 // spotlight emission profile given by an 1D texture, indexed by the cosine of the angle from the axis
 #define DYNLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE   1
+// q3map2's spot cone: positions[1].y units wide for each unit along the axis, soft
+// over the last 32 units inside its edge whatever the distance (light.c "handle spotlights")
+#define DYNLIGHT_SPOT_EMISSION_PROFILE_Q3MAP                2
 
 //
 // Camera projections - the value of the pt_projection cvar, mirrored into

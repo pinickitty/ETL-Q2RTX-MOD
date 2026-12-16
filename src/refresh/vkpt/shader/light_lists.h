@@ -147,7 +147,7 @@ projected_spotlight_area(mat3 positions, float emission_profile, vec3 p, vec3 n,
 	float brdf = mix(1.0, specular, phong_weight);
 
 	float cosTheta = dot(-L, positions[2]); // cosine of angle to spot direction
-	float falloff = spotlight_falloff(positions, emission_profile, cosTheta);
+	float falloff = spotlight_falloff(positions, emission_profile, cosTheta, dist);
 
 	float irradiance = 2 * falloff * square(rdist);
 

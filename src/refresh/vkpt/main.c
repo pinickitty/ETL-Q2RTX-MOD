@@ -4433,6 +4433,11 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 					light->positions[4] = dlight->spot.total_width;
 					light->positions[5] = (float)dlight->spot.texture;
 					break;
+				case DLIGHT_SPOT_EMISSION_PROFILE_Q3MAP:
+					// how wide the cone is for each unit along its axis
+					light->positions[4] = dlight->spot.total_width;
+					light->positions[5] = 0.f;
+					break;
 				}
 				hash.model = 0xFD;
 				break;

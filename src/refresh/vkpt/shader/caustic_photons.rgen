@@ -162,7 +162,7 @@ main()
 		direction = photon_sample_cone(axis, cos_max);
 		vec3 spot_axis = normalize(light.positions[2]);
 		float cos_theta = dot(direction, spot_axis);
-		float falloff = spotlight_falloff(light.positions, light.spot_emission_profile, cos_theta);
+		float falloff = spotlight_falloff(light.positions, light.spot_emission_profile, cos_theta, dist);
 		mat3 onb = construct_ONB_frisvad(spot_axis);
 		vec2 disk = sample_disk(vec2(photon_rand(), photon_rand()));
 		origin = light_center + (onb[0] * disk.x + onb[2] * disk.y) * light_radius;

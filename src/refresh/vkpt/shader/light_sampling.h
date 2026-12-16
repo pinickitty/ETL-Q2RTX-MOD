@@ -74,10 +74,22 @@ project_triangle(mat3 positions, vec3 p)
 
 // Emission of a spot light at an angle from its axis, given as the cosine of that
 // angle. positions[1].yz carry the profile's parameters and mean different things
-// per profile - see add_dlights(), which writes them.
+// per profile - see add_dlights(), which writes them. `dist`: how far from the light.
 float
-spotlight_falloff(mat3 positions, float emission_profile, float cosTheta)
+spotlight_falloff(mat3 positions, float emission_profile, float cosTheta, float dist)
 {
+	if (emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_Q3MAP)
+	{
+		if (cosTheta <= 0)
+			return 0;
+
+		// The point is dist x cos along the axis and dist x sin off it. Over the
+		// root of the cosine, which the emission of every light here is multiplied
+		// by (light_lists.h sample_lights, restir.h) and q3map2's is not.
+		const float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+		return clamp(dist * (positions[1].y * cosTheta - sinTheta) / 32.0, 0.0, 1.0) / sqrt(max(cosTheta, 0.01));
+	}
+
 	if (emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE)
 	{
 		if (cosTheta < 0)
@@ -379,7 +391,20 @@ sample_projected_spotlight(vec3 p, mat3 positions, float emission_profile, vec2 
 	// Direction from emission point to surface, in a basis where +Y is the spot direction
 	vec3 L_l = -L * onb;
 	float cosTheta = L_l.y; // cosine of angle to spot direction
-	float falloff = spotlight_falloff(positions, emission_profile, cosTheta);
+	float falloff;
+	/* q3map2's cone by the light's middle, as it was weighed when it was picked
+	   (light_lists.h projected_spotlight_area). By the point drawn on its disk the
+	   rim moves: a place where the cone ends, weighed at next to nothing, was lit
+	   by a point that still reached it, and that light over that weight is a spike
+	   of thousands (pirates' lamps, 2026-12-16). */
+	if (emission_profile == DYNLIGHT_SPOT_EMISSION_PROFILE_Q3MAP)
+	{
+		vec3 mid = p - light_center;
+		float mid_dist = max(length(mid), 1e-3);
+		falloff = spotlight_falloff(positions, emission_profile, dot(mid, positions[2]) / mid_dist, mid_dist);
+	}
+	else
+		falloff = spotlight_falloff(positions, emission_profile, cosTheta, dist);
 
 	float projected_area = 2 * falloff * ls_square(rdist);
 	projected_area = min(projected_area, 2 * M_PI); //max solid angle

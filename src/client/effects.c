@@ -149,7 +149,9 @@ DLIGHT MANAGEMENT
 ==============================================================
 */
 
-static cdlight_t       cl_dlights[MAX_DLIGHTS];
+// (its own number: the map's lights, which MAX_DLIGHTS has room for, are not kept here)
+#define MAX_CL_DLIGHTS  512
+static cdlight_t       cl_dlights[MAX_CL_DLIGHTS];
 
 static void CL_ClearDlights(void)
 {
@@ -169,7 +171,7 @@ cdlight_t *CL_AllocDlight(int key)
 // first look for an exact key match
     if (key) {
         dl = cl_dlights;
-        for (i = 0; i < MAX_DLIGHTS; i++, dl++) {
+        for (i = 0; i < MAX_CL_DLIGHTS; i++, dl++) {
             if (dl->key == key) {
                 memset(dl, 0, sizeof(*dl));
                 dl->key = key;
@@ -180,7 +182,7 @@ cdlight_t *CL_AllocDlight(int key)
 
 // then look for anything else
     dl = cl_dlights;
-    for (i = 0; i < MAX_DLIGHTS; i++, dl++) {
+    for (i = 0; i < MAX_CL_DLIGHTS; i++, dl++) {
         if (dl->die < cl.time) {
             memset(dl, 0, sizeof(*dl));
             dl->key = key;
@@ -205,7 +207,7 @@ void CL_AddDLights(void)
     cdlight_t   *dl;
 
     dl = cl_dlights;
-    for (i = 0; i < MAX_DLIGHTS; i++, dl++) {
+    for (i = 0; i < MAX_CL_DLIGHTS; i++, dl++) {
         float scale = 1.0f;
 
         if (dl->die < cl.time)

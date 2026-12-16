@@ -587,6 +587,110 @@ static cvar_t   *cl_et_grid_lamp_min;
 static et_grid_lamp_t   et_grid_lamps[ET_GRID_LAMPS_MAX];
 static int              et_num_grid_lamps;
 
+/*
+THE MAP'S OWN LIGHTS (2026-12-16; cl_et_map_lights, 1 = on, read as a map loads).
+
+Enemy Territory's compiler takes the "light" entities out of a map, and the
+lamps above are guessed back from its light grid: 37 of goldrush's 916, 18 of
+57 on erdenberg_ga, none of 145 on etl_beach. Where the map's source is known
+its lights can be had as they are: maps/<map>.lights, a line a light, made from
+the .map file (not in this repository: a map's lights are its maker's). They
+then stand in the guessed lamps' place, and no corona makes a lamp.
+
+    x y z  r g b  L <units> <fade> <angle>      linear: units - fade x distance
+    x y z  r g b  Q <strength>                  strength / distance^2 x cosine
+    x y z  r g b  S <strength> dx dy dz k D     the same, in q3map2's cone
+
+In the compiler's units (64 = full light here, 255 in its files), with q3map2's
+constants in them already: units 0.9375 x "light", strength 7500 x "light", k =
+("radius" + 16) / D, D the distance to the target. Checked against the light
+grids of seven released maps: 0.99 of what they hold, over 1450 points.
+
+How bright: a sphere light of radius r gives 0.8 x colour x r^2 / distance^2
+here (light_sampling.h: the solid angle over pi; light_lists.h: the mean root
+of the cosine, 0.8) and a spot light 2 x colour / distance^2. The guessed lamps
+above are worked out with pi for that 0.8, a quarter of what is meant; they
+were tuned by eye as they are and are left alone.
+Not done: a linear light has no cosine unless <angle> is 1; here it always has.
+*/
+#define ET_MAP_LIGHTS_MAX   1536    // leaves room for flashes and placed lights under MAX_DLIGHTS
+
+typedef struct {
+    vec3_t  origin, color, dir;
+    float   strength, reach, cone;
+} et_map_light_t;
+
+static cvar_t           *cl_et_map_lights;
+static et_map_light_t   *et_map_lights;
+static int              et_num_map_lights;
+
+static void CL_ETLoadMapLights(void)
+{
+    char *buf, path[MAX_QPATH];
+    int count = 1, bad = 0, kinds[3] = { 0 };
+
+    Z_Free(et_map_lights);
+    et_map_lights = NULL;
+    et_num_map_lights = 0;
+    if (!cl.bsp || !cl.bsp->et || cl_et_map_lights->integer <= 0)
+        return;
+    if (Q_concat(path, sizeof(path), "maps/", cl.mapname, ".lights") >= sizeof(path))
+        return;
+    FS_LoadFile(path, (void **)&buf);
+    if (!buf)
+        return;
+    for (const char *s = buf; *s; s++)
+        count += *s == '\n';
+    count = min(count, ET_MAP_LIGHTS_MAX);
+    et_map_lights = Z_Mallocz(sizeof(*et_map_lights) * count);
+
+    for (char *s = buf, *next; s && *s; s = next) {
+        et_map_light_t l;
+        float a[6] = { 0 };
+        char kind = 0;
+
+        next = strchr(s, '\n');
+        if (next)
+            *next++ = 0;
+        memset(&l, 0, sizeof(l));
+        const int n = sscanf(s, "%f %f %f %f %f %f %c %f %f %f %f %f %f", &l.origin[0], &l.origin[1], &l.origin[2],
+                             &l.color[0], &l.color[1], &l.color[2], &kind, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
+        if (n <= 0)
+            continue;       // a comment, a blank line
+        bool fine = n >= 8 && a[0] > 0.0f && a[0] < 1e12f;
+        for (int i = 0; i < 3; i++)
+            fine = fine && fabsf(l.origin[i]) < 131072.0f && l.color[i] >= 0.0f && l.color[i] <= 1.0f;
+        if (fine && kind == 'L' && n >= 9 && a[1] > 0.0f) {
+            // (strength: what the shader's line of this reach makes units - fade x distance of - dlight_t.reach)
+            l.reach = min(a[0] / a[1], 16384.0f);
+            l.strength = a[1] * l.reach * l.reach * l.reach * (4.0f / 27.0f);
+            kinds[0]++;
+        } else if (fine && kind == 'Q') {
+            l.strength = a[0];
+            kinds[1]++;
+        } else if (fine && kind == 'S' && n >= 12 && a[4] > 0.0f && a[4] < 1e6f) {
+            VectorSet(l.dir, a[1], a[2], a[3]);
+            fine = VectorNormalize(l.dir) > 0.0f;
+            l.strength = a[0];
+            l.cone = a[4];
+            kinds[2] += fine;
+        } else {
+            fine = false;
+        }
+        if (!fine || et_num_map_lights >= count) {
+            bad++;
+            continue;
+        }
+        et_map_lights[et_num_map_lights++] = l;
+    }
+    FS_FreeFile(buf);
+    if (et_num_map_lights)
+        Com_Printf("Enemy Territory map: its own lights from %s, %d (%d linear, %d inverse square, %d spots), in place of those "
+                   "guessed from the light grid\n", path, et_num_map_lights, kinds[0], kinds[1], kinds[2]);
+    if (bad)
+        Com_WPrintf("%s: %d lines not read\n", path, bad);
+}
+
 // the grid's point there; NULL outside the grid or in solid (all 0)
 static const byte *et_grid_at(const bsp_t *bsp, int x, int y, int z)
 {
@@ -1330,8 +1434,6 @@ static void CL_ETGridLamps(void)
         return;
     CL_ETGridFill(bsp);
     CL_ETBakeFill(bsp);
-    if (cl_et_grid_lamps->integer <= 0)
-        return;
 
     const int *nb = bsp->q3_lightgrid_bounds;
     const float *org = bsp->q3_lightgrid_origin, *size = bsp->q3_lightgrid_size;
@@ -1497,6 +1599,10 @@ static void CL_ETGridLamps(void)
     }
     Cvar_Set("pt_q3_outdoor_sun", va("%d", sun_units));
     Cvar_Set("pt_q3_outdoor_sky", va("%d", sky_units));
+
+    // (the measures above stand whoever makes the lamps)
+    if (cl_et_grid_lamps->integer <= 0 || et_num_map_lights)
+        return;
 
     et_grid_lamp_t *found = Z_Mallocz(sizeof(*found) * ET_GRID_LAMPS_FOUND);
     int num = 0, peaks = 0, apart = 0, sky = 0;
@@ -1759,8 +1865,9 @@ void CL_LoadDynamicLights(void)
         return;
 
     // an Enemy Territory map's lamps, found again in its light grid
+    CL_ETLoadMapLights();
     CL_ETGridLamps();
-    num_lights = et_num_grid_lamps;
+    num_lights = et_num_grid_lamps + et_num_map_lights;
     et_coronas_lit = 0;
     et_num_coronas = 0;
     et_corona_image = 0;
@@ -1827,6 +1934,8 @@ void CL_LoadDynamicLights(void)
                from their limbo cameras (2026-12-09). So a corona with no grid
                lamp within cl_et_corona_near units lights as it did before there
                were grid lamps; 0 = none does when the grid found any. */
+            if (corona && et_num_map_lights)
+                continue;       // a flare only: its lamp is among the map's own lights
             if (corona && et_num_grid_lamps) {
                 const float near_d = cl_et_corona_near->value;
                 bool have = near_d <= 0.0f;
@@ -1996,8 +2105,40 @@ void CL_LoadDynamicLights(void)
         }
     }
 
+    // the map's own lights (THE MAP'S OWN LIGHTS)
+    if (et_num_map_lights) {
+        float sun_scale = Cvar_VariableValue("pt_q3_sun_scale");
+
+        if (sun_scale <= 0.0f)
+            sun_scale = 0.05f;
+        sun_scale /= max(cl_dynamic_light_scale->value, 0.01f);
+        for (int i = 0; i < et_num_map_lights; i++) {
+            const et_map_light_t *l = &et_map_lights[i];
+            cdynamiclight_t *dl = &cl_dynamiclights[cl_num_dynamiclights++];
+
+            VectorCopy(l->origin, dl->origin);
+            VectorCopy(l->origin, dl->spawn_origin);
+            VectorCopy(l->color, dl->color);
+            et_colour_as_light(dl->color);
+            dl->switch_index = -1;
+            dl->vol_scale = LIGHT_VOLUMETRIC_SCALE_UNSET;
+            dl->emitter_radius = 1.0f;
+            dl->reach = l->reach;
+            if (l->cone > 0.0f) {
+                dl->is_spot = true;
+                dl->q3_cone = l->cone;
+                dl->cone_angle = RAD2DEG(2.0f * atanf(l->cone));    // (for the light editor)
+                VectorCopy(l->dir, dl->direction);
+                VectorCopy(l->dir, dl->spawn_direction);
+                dl->intensity = l->strength * sun_scale * (25.0f / 2.0f);
+            } else {
+                dl->intensity = l->strength * sun_scale * (25.0f / 0.8f);
+            }
+        }
+    }
+
     if (cl.bsp->et)
-        Com_Printf("Enemy Territory map: %d lamps in all (the grid's, dlights, %d coronas with no grid lamp near)%s\n", cl_num_dynamiclights, et_coronas_lit,
+        Com_Printf("Enemy Territory map: %d lamps in all (the map's own or the grid's, dlights, %d coronas with no grid lamp near)%s\n", cl_num_dynamiclights, et_coronas_lit,
                    cl_dynamic_lights->integer ? "" : " (dormant: cl_dynamic_lights is 0)");
     Com_DPrintf("%s: %d dynamic_light (%d switchable, %d off at spawn, %d unresolved targets)\n",
                 cl.mapname, cl_num_dynamiclights, num_switchable, skipped_off, unresolved);
@@ -2096,7 +2237,9 @@ void CL_AddDynamicLightsToScene(void)
         if (intensity <= 0.0f)
             continue;
 
-        if (dl->is_spot) {
+        if (dl->is_spot && dl->q3_cone > 0.0f) {
+            V_AddSpotLightQ3(dl->origin, dl->direction, intensity, color[0], color[1], color[2], dl->q3_cone);
+        } else if (dl->is_spot) {
             float cone = dl->cone_angle > 0.0f ? dl->cone_angle : cl_dynamic_light_cone->value;
             float half = max(1.0f, cone * 0.5f);
 
@@ -2204,6 +2347,8 @@ void CL_InitDynamicLights(void)
     cl_et_corona_far = Cvar_Get("cl_et_corona_far", "1536", 0);
     // its lamps found again in the light grid (CL_ETGridLamps)
     cl_et_grid_lamps = Cvar_Get("cl_et_grid_lamps", "1", CVAR_ARCHIVE);
+    // its own lights, where maps/<map>.lights has them (THE MAP'S OWN LIGHTS); 0 = the grid's lamps
+    cl_et_map_lights = Cvar_Get("cl_et_map_lights", "1", CVAR_ARCHIVE);
     cl_et_grid_lamp_scale = Cvar_Get("cl_et_grid_lamp_scale", "1", CVAR_ARCHIVE);
     cl_et_grid_lamp_min = Cvar_Get("cl_et_grid_lamp_min", "24", CVAR_ARCHIVE);
 

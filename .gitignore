@@ -76,3 +76,5 @@ dist/
 # the ET engine's headless test host (src/etl/host), copied beside etlengine.so on Linux
 etlengine/etlhost
 __pycache__/
+# a map's lights, made from its source: its maker's, not ours to give away
+*.lights

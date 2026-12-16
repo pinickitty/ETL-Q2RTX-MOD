@@ -862,7 +862,7 @@ vec3 getClusterLightInscatter(uint cluster_idx, vec3 p, vec3 sky_p, float rand01
 
 				emit_profile = spotlight_falloff(light.positions,
 				                                     light.spot_emission_profile,
-				                                     cos_theta);
+				                                     cos_theta, length(d));
 
 				// outside the cone entirely - no ray, no further work
 				if (emit_profile <= 0.0)
@@ -1278,7 +1278,7 @@ float volume_light_estimate(LightPolygon light, vec3 p, vec3 view_dir, float g)
 		if (light_type == DYNLIGHT_SPOT)
 		{
 			emit_profile = spotlight_falloff(light.positions, light.spot_emission_profile,
-			                                 dot(normalize(p - lp), light.positions[2]));
+			                                 dot(normalize(p - lp), light.positions[2]), length(p - lp));
 			if (emit_profile <= 0.0)
 				return 0.0;
 		}

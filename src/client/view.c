@@ -209,6 +209,16 @@ void V_AddSpotLight(const vec3_t org, const vec3_t dir, float intensity, float r
     dl->spot.cos_falloff_start = cosf(DEG2RAD(falloff_angle));
 }
 
+void V_AddSpotLightQ3(const vec3_t org, const vec3_t dir, float intensity, float r, float g, float b, float k)
+{
+    dlight_t *dl = add_spot_light_common(org, dir, intensity, r, g, b);
+    if(!dl)
+        return;
+
+    dl->spot.emission_profile = DLIGHT_SPOT_EMISSION_PROFILE_Q3MAP;
+    dl->spot.total_width = k;
+}
+
 void V_AddSpotLightTexEmission(const vec3_t org, const vec3_t dir, float intensity, float r, float g, float b, float width_angle, qhandle_t emission_tex)
 {
     dlight_t *dl = add_spot_light_common(org, dir, intensity, r, g, b);

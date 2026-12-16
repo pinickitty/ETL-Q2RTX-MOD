@@ -29,7 +29,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // Quake 1 map lit from its own light entities (lightedit.c LE_Q1EntityLights),
 // so the budget is twice that: a rocket's light must not push a map light out
 // for the frames it flies, which would blink it.
-#define MAX_DLIGHTS     512
+// 2048 since 2026-12-16: an Enemy Territory map lit from its own light entities
+// (client dynamiclights.c THE MAP'S OWN LIGHTS) has up to 916 (goldrush), and
+// what came after them - every flash, every placed light - was dropped.
+#define MAX_DLIGHTS     2048
 
 #define MAX_ENTITIES    8192    // == MAX_PACKET_ENTITIES * 2
 #define MAX_PARTICLES   1000000
@@ -247,7 +250,9 @@ typedef enum dlight_type_e
 typedef enum dlight_spot_emission_profile_e
 {
     DLIGHT_SPOT_EMISSION_PROFILE_FALLOFF = 0,
-    DLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE
+    DLIGHT_SPOT_EMISSION_PROFILE_AXIS_ANGLE_TEXTURE,
+    // q3map2's cone, soft over its last 32 units at any distance (V_AddSpotLightQ3)
+    DLIGHT_SPOT_EMISSION_PROFILE_Q3MAP
 } dlight_spot_emission_profile;
 
 // "no explicit volumetric scale", i.e. fall back to the per-class cvar default
