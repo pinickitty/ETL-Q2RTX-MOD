@@ -2563,11 +2563,17 @@ void MAT_ChangeMap(const char* map_name)
 
 			if (mat->registration_sequence && mat->image_type == IT_WALL)
 			{
-				// remove the material from the hash table
+				/* Out of the hash table, so that its name makes a new material
+				   with the new definitions - but not wiped: a model kept
+				   from the last map may still draw with it (a crate that is
+				   part of one map and a model on it). MOD_Reference_RTX then
+				   marked the wiped slot as used and MAT_FreeUnused crashed
+				   on its empty list entry (2026-12-16, the sixth Enemy
+				   Territory map of a session, once et.mat gave every one of
+				   them definitions). What nothing draws with any more,
+				   MAT_FreeUnused frees at the end of this registration. */
 				List_Remove(&mat->entry);
-
-				// invalidate the material entry
-				MAT_Reset(mat);
+				List_Init(&mat->entry);
 			}
 		}
 	}

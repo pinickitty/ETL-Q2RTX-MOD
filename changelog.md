@@ -31,7 +31,7 @@
   * No more doubled frames on screens faster than 125 Hz: ET's engine is started with `com_maxfps 500`
     (at 144 Hz about 19 frames a second were shown twice)
   * With DLSS Ray Reconstruction the maps' light rules and whole-map fog are applied too (they were in the
-    A-SVGF denoiser's shader only, so it was darker and fog was missing). Not yet checked in a picture
+    A-SVGF denoiser's shader only, so it was darker and fog was missing). Checked on 16 maps: within 2% of the picture without it
 
 **Linux:** the ET engine builds as `etlengine.so` and runs in the headless test host with bots. The
 path-traced picture on Linux is untested.

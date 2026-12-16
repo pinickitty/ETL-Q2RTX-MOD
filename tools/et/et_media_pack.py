@@ -399,12 +399,12 @@ def classify(game, outdir):
 # ET's pictures have their light painted in, and a metal shows no diffuse
 # light, so a metallic wall would go dark where the game shows it lit.
 LOOK = {
-    "metal": (.20, .45, .20, .6), "wood": (.20, .70, .15, .35), "rock": (.30, .88, .10, .25),
-    "brick": (.28, .88, .10, .25), "concrete": (.18, .82, .10, .25), "plaster": (.12, .88, .08, .2),
-    "tile": (.14, .40, .15, .5), "masonry": (.22, .85, .10, .25), "gravel": (.35, .92, .06, .2),
-    "dirt": (.25, .95, .05, .15), "sand": (.15, .95, .05, .15), "snow": (.12, .75, .10, .3),
-    "grass": (.25, .95, .05, .15), "roof": (.26, .78, .12, .3), "carpet": (.12, 1.0, .0, .05),
-    "cloth": (.12, .95, .05, .1), "paper": (.05, .70, .05, .25),
+    "metal": (.20, .45, .20, .24), "wood": (.20, .70, .15, .14), "rock": (.30, .88, .10, .10),
+    "brick": (.28, .88, .10, .10), "concrete": (.18, .82, .10, .10), "plaster": (.12, .88, .08, .08),
+    "tile": (.14, .40, .15, .20), "masonry": (.22, .85, .10, .10), "gravel": (.35, .92, .06, .08),
+    "dirt": (.25, .95, .05, .06), "sand": (.15, .95, .05, .06), "snow": (.12, .75, .10, .12),
+    "grass": (.25, .95, .05, .06), "roof": (.26, .78, .12, .12), "carpet": (.12, 1.0, .0, .02),
+    "cloth": (.12, .95, .05, .04), "paper": (.05, .70, .05, .10),
 }
 LAYER = ("", "blend", "gl_src_alpha gl_one_minus_src_alpha")
 FILTER = ("filter", "gl_dst_color gl_zero", "gl_zero gl_src_color")
