@@ -2812,6 +2812,13 @@ float vkpt_q3_compose_curve(void)
 // says (and the suns that are not the brightest: they cast no shadow here)
 static float q3_sky_units(void)
 {
+    /* (A sky whose script says nothing of its light, neither a sun nor
+       q3map_skylight - bremen_final's, lit with options of its compile: what
+       the bake has on the open ground is then the sky's, all of it.) */
+    if (q3_light_curve() > 0.f && !q3_sky.has_sun && q3_sky.sky_light <= 0.f && cvar_pt_q3_outdoor_sky
+        && cvar_pt_q3_outdoor_sky->value > 0.f)
+        return max(cvar_pt_q3_outdoor_sky->value - max(Cvar_VariableValue("pt_q3_outdoor_flood"), 0.f), 1.f)
+            * max(0.f, cvar_pt_q3_skylight->value);
     return 0.68f * q3_sky.sky_light * max(0.f, cvar_pt_q3_skylight->value) + q3_sky.sun_others;
 }
 
@@ -3808,7 +3815,10 @@ bool vkpt_q3_exposure(float *lo, float *hi)
 
     const float level = max(0.f, cvar_pt_q3_exposure->value);
     const float sun_scale = max(0.f, cvar_pt_q3_sun_scale->value);
-    if (level <= 0.f || sun_scale <= 0.f || (!q3_sky.has_sun && q3_sky.sky_light <= 0.f))
+    // (with the game's light rules on - an Enemy Territory map - whatever its sky's
+    // script says: left to adapt, bremen_final, whose says nothing, was shown at
+    // twice the game's brightness)
+    if (level <= 0.f || sun_scale <= 0.f || (!q3_sky.has_sun && q3_sky.sky_light <= 0.f && q3_light_curve() <= 0.f))
         return false;
 
     const float mid = level * 0.18f * Q3_FULL_LIGHT * sun_scale / M_PI;

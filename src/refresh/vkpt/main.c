@@ -13017,7 +13017,9 @@ R_SetSky_RTX(const char *name, float rotate, int autorotate, const vec3_t axis)
 	sky_autorotate = autorotate;
 	VectorNormalize2(axis, sky_axis);
 
-	int avg_color[3] = { 0 };
+	// (64 bits: a bright sky of six 2048 x 2048 faces is past 2^31 in all, and
+	// bremen_final's came out below zero, so as no light at all)
+	int64_t avg_color[3] = { 0 };
 	int w_prev = 1, h_prev = 1;
 	// a Quake III sky whose clouds the GPU draws: the cube map it is given
 	byte *q3_box = NULL;
