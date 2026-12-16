@@ -2078,19 +2078,26 @@ static byte *compress_row(const byte *in, int rowbytes, byte *out)
 
 static int build_vis(q3load_t *L)
 {
-    if (L->vislen < 8)
-        return Q_ERR_SUCCESS;   // not vised: everything sees everything
-
-    int numclusters = LittleLong(((const int32_t *)L->vis)[0]);
-    int clusterbytes = LittleLong(((const int32_t *)L->vis)[1]);
+    /* NOT VISED: EVERYTHING SEES EVERYTHING (2026-12-16). A map whose compile
+       left the visibility out (carentan_b1 has none, nor light) was refused by
+       the path tracers, whose light lists go by cluster. Its leaves are numbered
+       all the same, so it gets the visibility it would have had: all of it. */
+    const bool novis = L->vislen < 8;
+    int numclusters = 0;
+    if (novis)
+        for (int i = 0; i < L->numleafs; i++)
+            numclusters = max(numclusters, (int)LittleLong(L->leafs[i].cluster) + 1);
+    else
+        numclusters = LittleLong(((const int32_t *)L->vis)[0]);
     int rowsize = (numclusters + 7) >> 3;
+    int clusterbytes = novis ? rowsize : (int)LittleLong(((const int32_t *)L->vis)[1]);
 
     if (numclusters <= 0)
         return Q_ERR_SUCCESS;
     // the client keeps PVS rows in VIS_MAX_BYTES buffers
     if (numclusters > MAX_MAP_LEAFS || clusterbytes < rowsize)
         return Q_ERR_TOO_MANY;
-    if (8 + (int64_t)numclusters * clusterbytes > L->vislen)
+    if (!novis && 8 + (int64_t)numclusters * clusterbytes > L->vislen)
         return Q_ERR_TOO_FEW;
 
     const byte *rows = L->vis + 8;
@@ -2098,7 +2105,14 @@ static int build_vis(q3load_t *L)
     uint64_t *pvs = Z_Mallocz(sizeof(uint64_t) * longs * numclusters);
     uint64_t *phs = Z_Malloc(sizeof(uint64_t) * longs);
 
+    if (novis)
+        Com_WPrintf("The map has no visibility (its compile left it out): every part of it sees every other.\n");
     for (int i = 0; i < numclusters; i++) {
+        if (novis) {
+            for (int j = 0; j < numclusters; j++)
+                Q_SetBit((byte *)(pvs + longs * i), j);
+            continue;
+        }
         memcpy(pvs + longs * i, rows + (size_t)clusterbytes * i, rowsize);
         Q_SetBit((byte *)(pvs + longs * i), i);     // a cluster always sees itself
     }

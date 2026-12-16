@@ -13346,8 +13346,10 @@ vkpt_begin_registration(const char *name)
 		Com_Error(ERR_DROP, "%s: couldn't load %s: %s", __func__, bsp_path, Q_ErrorString(ret));
 	}
 	if (!bsp->vis) {
-		Hunk_Free(&bsp->hunk);
-		Z_Free(bsp);
+		// (the client and the server hold it too: given back, not freed under them -
+		// it stayed in the list of loaded maps, and a later map given the same
+		// memory made that list a ring: the sixth map of a session hung, 2026-12-16)
+		BSP_Free(bsp);
 		Com_Error(ERR_DROP, "BSP not vis'd; this is required for Q2RTX.");
 	}
 	bsp_world_model = bsp;
