@@ -788,6 +788,9 @@ static void etl_axis_to_angles(const float axis[3][3], vec3_t angles)
     angles[ROLL] = RAD2DEG(atan2f(l[2], u[2]));
 }
 
+// (etl.models: what is kept for a model that did not load)
+#define ETL_NO_MODEL    INT_MIN
+
 // ET's model (and skin) as one of ours; 0 for none
 static qhandle_t etl_model(const ete_entity_t *e)
 {
@@ -819,10 +822,15 @@ static qhandle_t etl_model(const ete_entity_t *e)
         return h;
     }
 
+    /* (A brush model's handle is below 0 - ~ its number, refresh.h - so a model
+       that did not load is kept as ETL_NO_MODEL, not as -1: until 2026-12-17
+       every one of ET's brush objects - the flak guns, doors, windows, the
+       bridges - was taken for one that did not load from its second frame on,
+       and drawn only in its first: erdenberg_ga's East Flak88 was not there.) */
     if (e->model < ETL_MODEL_CACHE) {
         slot = &etl.models[e->model];
         if (*slot)
-            return *slot > 0 ? *slot : 0;
+            return *slot != ETL_NO_MODEL ? *slot : 0;
     }
     if (e->model_type == ETE_MODEL_MDM && e->num_bones > 0 && etl_num_joints >= e->num_bones)
         R_ETSetMDMPose(name, (const float (*)[12])etl_joints[etl_num_joints - e->num_bones], e->num_bones);
@@ -838,7 +846,7 @@ static qhandle_t etl_model(const ete_entity_t *e)
     if (!h)
         h = R_RegisterModel(name);
     if (slot)
-        *slot = h ? h : -1;
+        *slot = h ? h : ETL_NO_MODEL;
     if (etl_show->integer > 1)
         Com_Printf("ET: model %s -> %s\n", name, h ? "drawn" : "not drawn");
     return h;
