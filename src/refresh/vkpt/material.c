@@ -3484,6 +3484,21 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   and the game draws them at full detail: so does the mask. */
 	mat->mask_full_detail = q3->nomipmaps && mat->image_mask != NULL;
 
+	/* FAR FOLIAGE FADES AND GOES (2026-12-17; shader/masked_test.h
+	   q3_foliage_fade, pt_q3_foliage_cull). The shader's distanceCull, for its
+	   cut-out: the game thins its foliage out with distance and then drops it
+	   (radar's and etl_beach's grass, models/foliage/grassfoliage1-3, 480 to
+	   1792 units). Kept for any face of the material, read only for the ones
+	   that are the map's foliage (TEXTURE_FLAG_ET_FOLIAGE): the game culls
+	   nothing else by it, and etl_braundorf's trees (models/foliages/
+	   branch_small02, distanceCull 3200 4000) are misc_models. It is the
+	   cut-out test that fades it, so only a cut-out's faces ever read it - all
+	   the game's foliage shaders are alphaFunc GE128. */
+	if (q3->distance_cull[1] > q3->distance_cull[0])
+		VectorCopy(q3->distance_cull, mat->distance_cull);
+	else
+		VectorClear(mat->distance_cull);
+
 	/* AN ALPHA SHADOW (2026-12-10; map_et_alpha_shadow, 0 = off - NOT
 	   VERIFIED, see HANDOVER.md item 7). An Enemy
 	   Territory pane drawn by its stages (bsp_q3.c A PANE BY ITS STAGES) whose

@@ -113,6 +113,60 @@ bool pt_mask_at(float t)
 	return true;
 }
 
+/* FAR FOLIAGE FADES AND GOES (pt_q3_foliage_cull; Enemy Territory, 2026-12-17).
+   An Enemy Territory map's foliage - one small mesh placed on the ground
+   hundreds of times by q3map2: radar's and etl_beach's grass
+   (models/foliage/grassfoliage1-3), etl_braundorf's, etl_base's and
+   etl_supply's undergrowth (models/foliages/foliage01-06) - is thinned out with
+   distance by the game and then dropped, by its shader's "distanceCull <inner>
+   <outer> <threshold>" (RB_SurfaceFoliage, tr_surface.c). A tuft's distance
+   ALONG THE VIEW, times the horizontal field of view over 90 degrees, is z;
+   fade = (outer - z) / (outer - inner). Under the threshold the tuft is not
+   drawn at all. Over it the fade is the tuft's vertex alpha, which the stage
+   (alphaGen vertex, alphaFunc GE128) tests times the picture's own alpha - so
+   the half-clear ends of the blades go first, and by a fade of 0.6 a fifth of
+   grassfoliage1's solid texels are gone. Every odd place counts 1.25 times as
+   far, and every fourth 1.25 times that again, so they do not all go at one
+   distance. Ours drew every tuft at every distance: 4099 in radar's first
+   view (v0) where the game draws 70, all faded; etl_beach's hill grass to the
+   top where the game's is bare past about 1150 units (review_day plants,
+   findings 95 and 66).
+
+   Only a face that IS the map's foliage (TEXTURE_FLAG_ET_FOLIAGE, bsp_q3.c
+   build_foliage): the game culls nothing else by it, and etl_braundorf's trees
+   (branch_small02, distanceCull 3200 4000) and etl_frostbite's weeds are
+   misc_models wearing such shaders. Measured from the CAMERA for every ray -
+   the eye's, a shadow's, a bounce's, the fog's - not from where the ray left,
+   so a tuft that is gone casts no shadow and a tuft that shows is the same
+   tuft to every ray. From the hit, not the place's origin: a tuft is about 30
+   units, the fade's span 800 to 1800.
+   The share of the tuft the game draws there: 1 or more whole, 0 not at all. */
+float q3_foliage_fade(Triangle triangle, vec2 bary)
+{
+	if (!Q3_SHADERS || global_ubo.pt_q3_foliage_cull <= 0.0 || (triangle.texture_flags & TEXTURE_FLAG_ET_FOLIAGE) == 0u)
+		return 1.0;
+
+	const uint row = (triangle.material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS;
+	const vec2 range = unpackHalf2x16(light_buffer.material_table[row + 14]);  // inner, outer
+	if (range.y <= range.x)
+		return 1.0;     // the shader has no distanceCull
+
+	const vec3 hit = triangle.positions * vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+	// P[0][0] is 1 / tan(half the horizontal field of view): the game's fovScale
+	const float fov_scale = atan(1.0 / max(abs(global_ubo.P[0][0]), 1e-3)) * (360.0 / M_PI / 90.0);
+	float z = dot(hit - global_ubo.cam_pos.xyz, normalize(global_ubo.invV[2].xyz)) * fov_scale;
+	// the game's spread: odd places 1.25 times as far, the fourth 1.5625 (none
+	// on a moving shader's model, q3deform.c FOLIAGE THAT WAVES)
+	const uint place = (triangle.texture_flags >> TEXTURE_FLAG_ET_FOLIAGE_SPREAD_SHIFT) & 3u;
+	if ((place & 1u) != 0u)
+		z *= (place == 3u) ? 1.5625 : 1.25;
+	z /= global_ubo.pt_q3_foliage_cull;
+
+	const float fade = (range.y - z) / (range.y - range.x);
+	const float threshold = unpackHalf2x16(light_buffer.material_table[row + 15]).x;
+	return (fade < threshold) ? 0.0 : max(fade, 0.0);
+}
+
 bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint instanceCustomIndex, vec2 bary)
 {
 	int model_index;
@@ -158,6 +212,11 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 		}
 	}
 
+	// a far foliage tuft the game no longer draws (FAR FOLIAGE FADES AND GOES)
+	const float foliage_fade = q3_foliage_fade(triangle, bary);
+	if (foliage_fade <= 0.0)
+		return false;
+
 	MaterialInfo minfo = get_material_info(triangle.material_id);
 
 	if (minfo.mask_texture == 0)
@@ -198,7 +257,16 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 
 	vec4 mask_value = global_textureLod(minfo.mask_texture, tex_coord, mask_lod);
 
-	return mask_value.x >= 0.5;
+	/* ... and while it fades, the picture's own alpha times the fade, as the
+	   game's alphaFunc GE128 tested it: the mask is that alpha already cut at a
+	   half, so it cannot thin. The same mip, the same place (the mask is a
+	   copy of the picture). A picture with no alpha reads 1: then the tuft
+	   stays whole to a fade of a half and goes there. */
+	if (mask_value.x < 0.5)
+		return false;
+	if (foliage_fade < 1.0 && minfo.base_texture != 0u)
+		return global_textureLod(minfo.base_texture, tex_coord, mask_lod).a * foliage_fade >= 0.5;
+	return true;
 }
 
 #endif // MASKED_TEST_H

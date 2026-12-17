@@ -330,6 +330,20 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define TEXTURE_FLAG_D3_LIGHT_BITS   (TEXTURE_FLAG_D3_LIGHT | TEXTURE_FLAG_D3_TINT | ((MAX_D3_LIGHTS - 1) << TEXTURE_FLAG_D3_LIGHT_SHIFT))
 #define MAX_D3_LIGHTS                2048       // bsp.h BSP_D3_MAX_LIVE_LIGHTS
 
+// AN ENEMY TERRITORY FOLIAGE TUFT (bsp_q3.c build_foliage, mface_t.q3_foliage;
+// bsp_mesh.c create_poly): one of the map's foliage meshes, placed on the
+// ground, which the game fades and drops with distance by its shader's
+// distanceCull (shader/masked_test.h q3_foliage_fade). Nothing else is culled
+// by it: etl_braundorf's trees and etl_frostbite's weeds are misc_models
+// wearing such shaders. Per face - a material is the same on both - so here
+// and not in material_id. Bits 25-26 are the low two bits of the place's
+// number, which push every other tuft a little farther, as the game's do; a
+// moving foliage shader's model (q3deform.c) has the flag on its instance
+// alone, without them. Bits 24-26 are free on every face: the Doom 3 eye's
+// bits stop at 23, its light's at 18.
+#define TEXTURE_FLAG_ET_FOLIAGE              0x01000000
+#define TEXTURE_FLAG_ET_FOLIAGE_SPREAD_SHIFT 25
+
 // Scroll rate in texture widths per second, for the N64 scroll flags above.
 // Matches GL_ScrollSpeed() in the rerelease-derived q2repro renderer, which
 // uses 1.6 for plain SURF_FLOWING, 0.5 for SURF_FLOWING on a warped surface,

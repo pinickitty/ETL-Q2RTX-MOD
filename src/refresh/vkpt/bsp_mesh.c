@@ -274,6 +274,13 @@ create_poly(
 	if (bsp->d3 && surf->d3light > 0 && surf->d3light <= MAX_D3_LIGHTS)
 		texture_flags |= TEXTURE_FLAG_D3_LIGHT | ((uint32_t)(surf->d3light - 1) << TEXTURE_FLAG_D3_LIGHT_SHIFT);
 	
+	// an Enemy Territory foliage tuft, which fades and goes with distance as the
+	// game's does, and its place's number for the game's spread (masked_test.h
+	// q3_foliage_fade)
+	if (bsp->et && surf->q3_foliage)
+		texture_flags |= TEXTURE_FLAG_ET_FOLIAGE
+			| ((uint32_t)((surf->q3_foliage - 1) & 3) << TEXTURE_FLAG_ET_FOLIAGE_SPREAD_SHIFT);
+
 	for (int i = 0; i < surf->numsurfedges; i++) {
 		msurfedge_t *src_surfedge = surf->firstsurfedge + i;
 		medge_t     *src_edge     = src_surfedge->edge;

@@ -79,7 +79,13 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 /* Raised from 13 for Quake 1's alternate frame set (2026-11-25): its first
    material + 1 in the low half of word 13 (animate_material); the top half is
    the next knob's. */
-#define MATERIAL_UINTS          14
+/* Raised from 14 for Enemy Territory's distanceCull (2026-12-17; material.h
+   distance_cull, masked_test.h q3_foliage_fade): inner and outer as halves in
+   word 14, the threshold as a half in the low half of word 15. Two words: three
+   numbers are more than one word holds as halves, and word 13's last spare
+   bits are the next flag's. Word 15's top half is the next knob's. 64 KB more
+   of the table a frame. */
+#define MATERIAL_UINTS          16
 
 /* ModelInstance.frame on a Quake 1 brush entity: the world's animation step,
    with this bit when the entity's frame is not 0 - draw the other frame set

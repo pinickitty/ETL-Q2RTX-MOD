@@ -94,6 +94,7 @@ typedef struct {
 	const pbr_material_t    *material;
 	const q3shader_t        *shader;
 	int                     cluster;
+	uint32_t                texture_flags;  // the face's, as collect_surfaces made them (TEXTURE_FLAG_ET_FOLIAGE)
 } deform_tri_t;
 
 static deform_tri_t *s_tris = NULL;
@@ -112,6 +113,9 @@ typedef struct {
 	// model's light_polys points at
 	light_poly_t            *lights;
 	int                     num_lights;
+	// TEXTURE_FLAG_ET_FOLIAGE when every face it took is an Enemy Territory
+	// foliage tuft (build_model), for its instances (vkpt_q3_deform_texture_flags)
+	uint32_t                texture_flags;
 } deform_model_t;
 
 static deform_model_t s_models[DEFORM_MAX_MODELS];
@@ -377,6 +381,7 @@ void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *
 		t->material = material;
 		t->shader = q3;
 		t->cluster = p->cluster;
+		t->texture_flags = p->texture_flags;
 	}
 }
 
@@ -764,8 +769,23 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 	dm->lights = NULL;
 	dm->num_lights = 0;
 
-	Com_DPrintf("q3deform: %s: %d triangles, %d meshes, %d frames over %.2f s, %.1f MB\n",
-		q3->name, num_tris, num_meshes, frames, period, per_frame * frames / (1024.0 * 1024.0));
+	/* FOLIAGE THAT WAVES. A model's triangles carry no flags of their own
+	   (vertex_buffer.c writes 0), so an Enemy Territory foliage tuft's
+	   (TEXTURE_FLAG_ET_FOLIAGE, bsp_mesh.c) goes on the model's instances,
+	   when every face it took is one - and every face of a foliage shader is:
+	   etl_braundorf's, etl_base's and etl_supply's undergrowth
+	   (models/foliages/foliage01-06, deformVertexes wave 15) is these models.
+	   The places' numbers are not kept: they would split each cluster's mesh
+	   in four, past DEFORM_MAX_MESHES on a map like etl_braundorf. So every
+	   tuft of one lasts as far as the game's even places do; the game drops
+	   its odd places sooner. */
+	dm->texture_flags = TEXTURE_FLAG_ET_FOLIAGE;
+	for (int i = 0; i < num_tris; i++)
+		dm->texture_flags &= s_tris[tri_index[i]].texture_flags;
+
+	Com_DPrintf("q3deform: %s: %d triangles, %d meshes, %d frames over %.2f s, %.1f MB%s\n",
+		q3->name, num_tris, num_meshes, frames, period, per_frame * frames / (1024.0 * 1024.0),
+		dm->texture_flags ? ", foliage" : "");
 	goto done;
 
 fail:
@@ -964,4 +984,15 @@ bool vkpt_q3_deform_mesh_cluster(const model_t *model, const maliasmesh_t *mesh,
 		return true;
 	}
 	return false;
+}
+
+uint32_t vkpt_q3_deform_texture_flags(const model_t *model)
+{
+	for (int i = 0; i < s_num_models; i++)
+	{
+		const deform_model_t *dm = s_models + i;
+		if (dm->model == model && model_alive(dm))
+			return dm->texture_flags;
+	}
+	return 0;
 }

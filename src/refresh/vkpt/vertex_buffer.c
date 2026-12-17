@@ -2251,6 +2251,21 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 
+		// an Enemy Territory shader's distanceCull (material.h distance_cull):
+		// inner and outer as halves in word 14, the threshold in the low half of
+		// word 15. Read only for a face that is the map's foliage, by the cut-out
+		// test (masked_test.h q3_foliage_fade); a cleared row reads as none.
+		// Held inside what a half holds (65504), so a mapper's huge number is far,
+		// not infinite.
+		if (material->distance_cull[1] > material->distance_cull[0])
+		{
+			const float inner = max(-65000.f, min(material->distance_cull[0], 65000.f));
+			const float outer = max(inner + 1.f, min(material->distance_cull[1], 65000.f));
+			mat_data[14] = floatToHalf(inner);
+			mat_data[14] |= (uint32_t)floatToHalf(outer) << 16;
+			mat_data[15] = floatToHalf(max(-65000.f, min(material->distance_cull[2], 65000.f)));
+		}
+
 		// Stored as value+1, so the cleared row of an unregistered material
 		// (memset above) reads back as "the material said nothing" rather than
 		// as guide field 0. MAT_DLSS_GUIDE_FIELD has already rejected anything

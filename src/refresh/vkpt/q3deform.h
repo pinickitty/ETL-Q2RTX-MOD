@@ -63,4 +63,9 @@ const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entit
 // for any other model.
 bool vkpt_q3_deform_mesh_cluster(const model_t *model, const maliasmesh_t *mesh, int *cluster);
 
+// The TEXTURE_FLAG_* every triangle of one of these models has, which its
+// instances carry (main.c fill_model_instance): TEXTURE_FLAG_ET_FOLIAGE for an
+// Enemy Territory foliage shader that waves. 0 for any other model.
+uint32_t vkpt_q3_deform_texture_flags(const model_t *model);
+
 #endif // VKPT_Q3DEFORM_H

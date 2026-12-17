@@ -1353,6 +1353,14 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             }
         } else if (!Q_stricmp(tok, "polygonoffset")) {
             s->polygon_offset = true;
+        } else if (!Q_stricmp(tok, "distancecull")) {
+            // Enemy Territory (its tr_shader.c): "distanceCull <inner> <outer>
+            // <threshold>", read as the game reads it - a number left out is
+            // 0, and the whole is dropped unless outer is past inner
+            for (int i = 0; i < 3; i++)
+                s->distance_cull[i] = parse_float(&text);
+            if (s->distance_cull[1] - s->distance_cull[0] <= 0.f)
+                VectorClear(s->distance_cull);
         } else if (!Q_stricmp(tok, "skyparms")) {
             tok = q3_parse(&text, false);
             if (strcmp(tok, "-"))
@@ -1557,6 +1565,9 @@ static void Q3Shader_Print_f(void)
                        s->et_fog[i].color[0], s->et_fog[i].color[1], s->et_fog[i].color[2], s->et_fog[i].value);
     if (s->polygon_offset)
         Com_Printf("  polygonOffset\n");
+    if (s->distance_cull[1] > s->distance_cull[0])
+        Com_Printf("  distanceCull %g %g %g (its foliage only)\n",
+                   s->distance_cull[0], s->distance_cull[1], s->distance_cull[2]);
     for (int i = 0; i < s->num_stages; i++) {
         const q3stage_t *st = &s->stages[i];
         Com_Printf("  stage %d: %s  blend %s%s%s%s%s  scroll %g %g  scale %g %g\n", i, st->map,

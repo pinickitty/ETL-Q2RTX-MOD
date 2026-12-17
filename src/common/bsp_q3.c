@@ -128,6 +128,7 @@ typedef struct {
 typedef struct {
     q3vtx_t v[3];
     int     shader;
+    byte    foliage;    // 1 + its place's number & 3 for a foliage mesh's (build_foliage), else 0: mface_t.q3_foliage
 } q3tri_t;
 
 // one collision brush made from a facet of a curve
@@ -1115,6 +1116,7 @@ static void build_patch(q3load_t *L, int surfnum)
                 tri->v[1] = *b;
                 tri->v[2] = *cc;
                 tri->shader = shader;
+                tri->foliage = 0;
             }
         }
     }
@@ -1599,6 +1601,7 @@ static int build_trisurf(q3load_t *L, int surfnum)
         tri->v[1] = *b;
         tri->v[2] = *c;
         tri->shader = shader;
+        tri->foliage = 0;
     }
     range->numtris = L->tris.count - range->firsttri;
     return Q_ERR_SUCCESS;
@@ -1609,6 +1612,17 @@ Enemy Territory's foliage (Q3_MST_FOLIAGE, bsp3.h): the mesh once for every
 place it stands at, as plain triangles. Enemy Territory fades these out with
 distance to save drawing them; here they are part of the world like any other
 surface, so they are lit and cast shadows.
+
+They fade and go here too now (2026-12-17). Enemy Territory does it by their
+shader's distanceCull (RB_SurfaceFoliage), and the maps were made for that:
+radar's slope and etl_beach's hill are bare in the game past 500 to 1150 units,
+where ours had every tuft out to the skyline - 4099 in radar's first view (v0)
+against the game's 70 (review_day plants, findings 95 and 66). So each
+triangle keeps that it is foliage, and the low two bits of its place's number:
+the game counts every odd place 1.25 times as far, and every fourth 1.25 times
+that again, so they do not all go at one distance. The path tracer's cut-out
+test does the rest (mface_t.q3_foliage, vkpt shader/masked_test.h
+q3_foliage_fade, pt_q3_foliage_cull).
 */
 static int build_foliage(q3load_t *L, int surfnum)
 {
@@ -1664,6 +1678,7 @@ static int build_foliage(q3load_t *L, int surfnum)
             tri->v[1] = *b;
             tri->v[2] = *c;
             tri->shader = shader;
+            tri->foliage = (byte)(1 + (n & 3));     // the game's place number, as it walks them (srf->instances)
         }
     }
     range->numtris = L->tris.count - range->firsttri;
@@ -1740,6 +1755,7 @@ static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
         tri->v[1] = p->v[i];
         tri->v[2] = p->v[i + 1];
         tri->shader = shader;
+        tri->foliage = 0;       // clip_world_to_leaves sets it, from the triangle these are pieces of
     }
 }
 
@@ -1852,7 +1868,11 @@ static void clip_world_to_leaves(q3load_t *L)
         for (int t = first; t < first + num; t++) {
             const q3tri_t *tri = &ARRAY_AT(L->tris, q3tri_t, t);
             if (world) {
+                const int from = out.count;
                 buried += clip_tri_to_leaves(L, tri, &out, &stack, &pieces);
+                // the pieces of a foliage tuft are foliage, and of its place (q3tri_t.foliage)
+                for (int k = from; k < out.count; k++)
+                    ARRAY_AT(out, q3tri_t, k).foliage = tri->foliage;
             } else {
                 *(q3tri_t *)array_push(&out) = *tri;
             }
@@ -3179,6 +3199,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
             out->styles[k] = 255;
         out->numstyles = 0;
         out->texinfo = bsp->texinfo + tri->shader;
+        out->q3_foliage = tri->foliage;
         out->uv_mapped = true;
         triangle_uv_axis(tri, out->uv_axis);
         out->firstbasis = i * 3;

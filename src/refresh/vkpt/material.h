@@ -88,6 +88,11 @@ typedef struct pbr_material_s {
 	// Decided per pixel by the shaders (alpha_glass_solid, path_tracer_rgen.h);
 	// apply_q3_shader sets it for an alpha-tested Quake III glass shader.
 	bool alpha_glass;
+	// an Enemy Territory cut-out's distanceCull - inner, outer, threshold - from
+	// its shader (apply_q3_shader): words 14 and 15 of its row. The faces that
+	// are the map's foliage fade and go with distance by it (TEXTURE_FLAG_ET_FOLIAGE,
+	// shader/masked_test.h q3_foliage_fade). All 0 for none.
+	float distance_cull[3];
 	// its mask is read at full detail at any distance (MATERIAL_W13_MASK_FULL_DETAIL):
 	// a cut-out whose shader says "nomipmaps", a lattice or a net (apply_q3_shader)
 	bool mask_full_detail;

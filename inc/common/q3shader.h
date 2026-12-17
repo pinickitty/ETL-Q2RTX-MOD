@@ -263,6 +263,14 @@ typedef struct q3shader_s {
     // sky's, and under water. Kept, not drawn yet. A value above 1 is the
     // distance at which the fog is solid, anything else a density.
     q3etfog_t   et_fog[Q3ETFOG_COUNT];
+    // distanceCull "<inner> <outer> <threshold>": how far off the map's
+    // foliage (q3map2's, placed on the ground hundreds of times) is drawn. The
+    // game draws a tuft whole out to inner, fades it to nothing at outer, and
+    // drops it once the fade is under the threshold - its foliage only
+    // (RB_SurfaceFoliage), never a misc_model wearing the same shader. All 0
+    // when not stated or when outer is not past inner, as the game keeps it.
+    // (vkpt shader/masked_test.h q3_foliage_fade)
+    float       distance_cull[3];
     bool        polygon_offset;     // polygonOffset: a decal lying on a wall
 
     bool        deform_autosprite;  // autosprite / autosprite2

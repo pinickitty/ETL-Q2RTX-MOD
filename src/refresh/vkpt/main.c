@@ -4319,6 +4319,9 @@ static void fill_model_instance(ModelInstance* instance, const entity_t* entity,
 	// the invisibility powerup: water all over (compute_mesh_material_flags)
 	if (entity->flags & RF_CLOAK)
 		instance->texture_flags |= TEXTURE_FLAG_CLOAK;
+	// a moving Quake III surface's own: an Enemy Territory foliage shader that
+	// waves still fades and goes with distance (q3deform.c FOLIAGE THAT WAVES)
+	instance->texture_flags |= vkpt_q3_deform_texture_flags(model);
 	instance->instance_pad0 = instance->instance_pad1 = instance->instance_pad2 = 0;
 	instance->melt_z0 = instance->melt_height = 0.f;
 	instance->fade_material = 0;

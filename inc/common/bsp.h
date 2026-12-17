@@ -127,6 +127,13 @@ typedef struct mface_s {
     // now (LIVE LIGHTS, refdef_t.d3_lights)
     uint16_t        d3light;
 
+    // an Enemy Territory map's (bsp_q3.c build_foliage): 1 + the low two bits
+    // of its place's number when the face is one of the map's foliage meshes
+    // placed on the ground, 0 for every other face. The game fades and drops
+    // foliage, and only foliage, by its shader's distanceCull, every other
+    // place a little nearer (vkpt shader/masked_test.h q3_foliage_fade).
+    byte            q3_foliage;
+
     // BSPX DECOUPLED_LM, which is where the rerelease's maps keep all their
     // lighting: the lightmap's own size, and u = DotProduct(point, lm_axis[0])
     // + lm_axis[0][3] in luxels, one sample at each whole u from 0 to
