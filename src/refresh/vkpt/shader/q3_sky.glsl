@@ -63,12 +63,63 @@ vec3 q1_sky_srgb_to_linear(vec3 c)
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
 
+/* The dome's s and t where the ray `d` (of length 1) meets it, before a
+   layer's tcMods: Quake III's sphere, or with a negative cloud height Quake 1's
+   squashed one (above). */
+vec2 q3_sky_dome_st(vec3 d, float h)
+{
+	const float R = 4096.0;
+	if (h < 0.0)
+		return d.xy * (6.0 * 63.0 / 128.0) / length(vec3(d.xy, 3.0 * d.z));
+	float p = -d.z * R + sqrt(d.z * d.z * R * R + 2.0 * R * h + h * h);
+	vec3 v = normalize(d * p + vec3(0, 0, R));
+	return vec2(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
+}
+
+/*
+THE LAYERS AT THE MIP A PIXEL CALLS FOR (2026-12-17, pt_q3_sky_lod).
+
+The layers were read at full detail, whatever a pixel spans of them.
+etl_beach's sky is one layer: its 2048 star picture (nightsky.tga) tiled 16
+times over a dome only 200 units high (tcMod scale 16). At 1280 x 960 and the
+game's field of view a pixel spans about 2 of its texels straight up, 3 to 5
+at 45 degrees and 15 to 50 at the horizon - so a star, a texel or two, was
+either hit, a full-bright pixel, or missed: a crisp point that twinkled as the
+view turned. The game mipmaps the layer as it does any wall picture, and shows
+a dim soft dot where the star is.
+
+So the sky as SEEN - the eye's rays (primary_rays.rgen) and those through
+glass or off water (reflect_refract.rgen, with the eye's pixel: a flat pane or
+calm water hands the footprint on as it is) - is read with gradients: the
+dome's s and t for the ray, and for two rays a pixel's angle away from it at
+right angles, each through the layer's tcMods. That is the footprint a wall's
+texture is read with, and the sampler's 16x anisotropic filter resolves it,
+so near the horizon, where the dome is stretched one way, the picture is
+averaged along the stretch and kept sharp across it. A mip is the average of
+its picture, so the sky keeps its mean brightness; and its light is not
+touched at all: every lighting lookup (env_map) passes a pixel angle of 0 and
+reads full detail as before.
+
+pt_q3_sky_lod scales the footprint: 1 = the pixel's, 0 = full detail always
+(the old look). pt_texture_lod_bias moves it as it moves every surface's -
+finer under DLSS's lower resolution, finer as photo mode adds up frames. And
+no coarser than mip pt_q3_sky_lod_most: within about ten degrees of the
+horizon etl_beach's stars would go to mip 4, an even grey; held at 3 they stay
+faint dots there. Cloud layers never reach it - the ET maps' (scale 1 to 5,
+pictures of 256 to 1024) are read at mip 0 to 1 all over the sky, as before
+or nearly; the star layer etl_frostbite, etl_adlernest, goldrush and pirates
+share (nightsky1, scale 10) at 1 overhead to 3 at the horizon. The game's
+r_picmip 1, one mip coarser still, is a player's setting and is not copied.
+*/
+
 /* q1_fog: a Quake 1 sky's fog as its rerelease draws it (global_ubo.h
    q1_sky_fog) - the drawn colours go a = "_skyfog" of the way to the fog's
    colour, in the same gamma-encoded values the layers blend in, which is
    QuakeSpasm's r_skyfog overlay. e1m7: 0.85 of the way to its purple fog. Only
-   the sky as SEEN passes it (env_map_seen); the light paths pass vec4(0). */
-vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog)
+   the sky as SEEN passes it (env_map_seen); the light paths pass vec4(0).
+   pixel_angle: the angle one pixel spans along this ray, in radians (above);
+   0 = the layers at full detail, as the light paths read them. */
+vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_angle)
 {
 	if (!Q3_SHADERS)    // spec_q3 0 (global_ubo.h)
 		return farbox;
@@ -76,20 +127,27 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog)
 	if (num_layers <= 0)
 		return farbox;
 
-	const float R = 4096.0;
 	float h = global_ubo.q3_sky_cloud_height;
 	vec3 d = normalize(direction);
-	vec2 st;
-	if (h < 0.0)
+	vec2 st = q3_sky_dome_st(d, h);
+
+	// THE FOOTPRINT (pt_q3_sky_lod, above): how far s and t move over one
+	// pixel, along two ways across the ray at right angles - taken a whole
+	// pixel apart and scaled after, so a tiny scale (photo mode's) loses no
+	// precision in the difference
+	float scale = pixel_angle > 0.0 ? global_ubo.pt_q3_sky_lod : 0.0;
+	if (scale > 0.0 && global_ubo.pt_texture_lod_bias != 0.0)
+		scale *= exp2(global_ubo.pt_texture_lod_bias);
+	const bool footprint = scale > 0.0;
+	vec2 st_x = vec2(0.0), st_y = vec2(0.0);
+	if (footprint)
 	{
-		st = d.xy * (6.0 * 63.0 / 128.0) / length(vec3(d.xy, 3.0 * d.z));
+		vec3 across = normalize(cross(d, abs(d.z) < 0.999 ? vec3(0, 0, 1) : vec3(1, 0, 0)));
+		vec3 up = cross(across, d);
+		st_x = (q3_sky_dome_st(normalize(d + pixel_angle * across), h) - st) * scale;
+		st_y = (q3_sky_dome_st(normalize(d + pixel_angle * up), h) - st) * scale;
 	}
-	else
-	{
-		float p = -d.z * R + sqrt(d.z * d.z * R * R + 2.0 * R * h + h * h);
-		vec3 v = normalize(d * p + vec3(0, 0, R));
-		st = vec2(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
-	}
+	const float most_lod = max(global_ubo.pt_q3_sky_lod_most, 0.0);
 
 	vec4 dst = vec4(farbox, 1.0);
 	for (int l = 0; l < num_layers; l++)
@@ -102,7 +160,30 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog)
 
 		vec2 uv = vec2(m.x * st.x + m.y * st.y + k.x,
 		               m.z * st.x + m.w * st.y + k.y);
-		vec4 src = global_textureLod(image, uv, 0.0);
+		vec4 src;
+		if (footprint)
+		{
+			// the footprint through the layer's tcMods (their linear part: a
+			// scroll moves it and does not stretch it)
+			vec2 uv_x = vec2(m.x * st_x.x + m.y * st_x.y, m.z * st_x.x + m.w * st_x.y);
+			vec2 uv_y = vec2(m.x * st_y.x + m.y * st_y.y, m.z * st_y.x + m.w * st_y.y);
+			// no coarser than pt_q3_sky_lod_most: the mip the 16x anisotropic
+			// filter takes from these (as global_textureGrad reckons it on
+			// D3D12), and over it the whole footprint shrunk to that mip, its
+			// shape kept
+			vec2 size = vec2(global_textureSize(image, 0));
+			float texels_x = length(uv_x * size), texels_y = length(uv_y * size);
+			float lod = log2(max(max(min(texels_x, texels_y), max(texels_x, texels_y) * (1.0 / 16.0)), 1e-8));
+			if (lod > most_lod)
+			{
+				float shrink = exp2(most_lod - lod);
+				uv_x *= shrink;
+				uv_y *= shrink;
+			}
+			src = global_textureGrad(image, uv, uv_x, uv_y);
+		}
+		else
+			src = global_textureLod(image, uv, 0.0);
 		/* A CLOUD IMAGE THAT COMES DECODED (2026-12-09, Q3_SKY_LAYER_SRGB). The
 		   layers blend in the picture's own numbers (above), but an image the
 		   cache already holds as sRGB - a map surface loaded it first, or a
@@ -183,10 +264,11 @@ vec3 q3_sky_sun_picture(vec3 direction, vec3 sky)
 	return clamp(src * sf + dst * df, vec4(0), vec4(1)).rgb;
 }
 
-// the sky with no fog: its light (flow_ambient), and every non-Quake 1 sky
+// the sky with no fog: its light (flow_ambient), and every non-Quake 1 sky -
+// at full detail, as light is read
 vec3 q3_sky_clouds(vec3 direction, vec3 farbox)
 {
-	return q3_sky_clouds_fogged(direction, farbox, vec4(0.0));
+	return q3_sky_clouds_fogged(direction, farbox, vec4(0.0), 0.0);
 }
 
 /*

@@ -120,9 +120,12 @@ struct Ray {
 };
 
 /* The sky in a direction. q1_fog: a Quake 1 sky's rerelease fog (q3_sky.glsl
-   q3_sky_clouds_fogged) - the sky as drawn takes it, its light does not. */
+   q3_sky_clouds_fogged) - the sky as drawn takes it, its light does not.
+   pixel_angle: the angle one pixel spans along this ray, for the mip a Quake
+   III sky's cloud layers are read at (q3_sky.glsl THE LAYERS AT THE MIP A
+   PIXEL CALLS FOR, pt_q3_sky_lod); 0 = full detail, as its light is read. */
 vec3
-env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen)
+env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen, float pixel_angle)
 {
 	// the cloud layers' own (main.c q3_sky_turn_box turns a far box only)
 	const vec3 world_direction = direction;
@@ -144,7 +147,7 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen)
 		envmap = textureLod(TEX_ENVMAP, direction.xzy, 0).rgb;
 		// a Quake III sky's cloud layers, over its far box
 		if (Q3_SHADERS && global_ubo.q3_sky_num_layers > 0)
-			envmap = q3_sky_clouds_fogged(world_direction, envmap, q1_fog);
+			envmap = q3_sky_clouds_fogged(world_direction, envmap, q1_fog, pixel_angle);
 		// an Enemy Territory sky's sun or moon picture, where it is seen
 		if (seen)
 			envmap = q3_sky_sun_picture(world_direction, envmap);
@@ -174,12 +177,14 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen)
 }
 
 /* The sky in a direction, as DRAWN: the primary and reflected/refracted rays
-   that see it (they apply pt_sky_brightness), with a Quake 1 sky's fog. Every
+   that see it (they apply pt_sky_brightness), with a Quake 1 sky's fog, and
+   its cloud layers at the mip of the pixel's footprint (pixel_angle, the
+   angle between the pixel's ray and its neighbours'; 0 = full detail). Every
    lighting lookup goes through env_map, below. */
 vec3
-env_map_seen(vec3 direction, bool remove_sun)
+env_map_seen(vec3 direction, bool remove_sun, float pixel_angle)
 {
-	return env_map_sky(direction, remove_sun, global_ubo.q1_sky_fog, true);
+	return env_map_sky(direction, remove_sun, global_ubo.q1_sky_fog, true, pixel_angle);
 }
 
 /* The sky in a direction as LIGHT - sky lights, bounces, ReSTIR, SHaRC: as
@@ -189,7 +194,7 @@ env_map_seen(vec3 direction, bool remove_sun)
 vec3
 env_map(vec3 direction, bool remove_sun)
 {
-	vec3 light = env_map_sky(direction, remove_sun, vec4(0.0), false) * global_ubo.q1_sky_light_tint.rgb;
+	vec3 light = env_map_sky(direction, remove_sun, vec4(0.0), false, 0.0) * global_ubo.q1_sky_light_tint.rgb;
 	/* AN ENEMY TERRITORY SKY'S LIGHT AS AN EVEN DOME (2026-12-09, q3_sky_even,
 	   pt_q3_sky_even). The game's compiler lit a map with its sky as a dome
 	   of equal lights, one colour from every direction - not with the sky's

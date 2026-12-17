@@ -1195,7 +1195,12 @@ main()
 
 		// Also when the ray hit nothing at all (upstream f6dfa332) - escaping the map
 		// used to leave a black reflection instead of the environment.
-		vec3 env = env_map_seen(direction, false);
+		// Its cloud layers at the mip of the eye's pixel (pt_q3_sky_lod; the angle
+		// primary_rays.rgen stored, as the LOD of a surface seen here is found,
+		// below): a flat pane or calm water hands the footprint on as it is, a
+		// curved or rippled one spreads it more, which is not counted.
+		const float sky_pixel_angle = global_ubo.pt_q3_sky_lod > 0.0 ? texelFetch(TEX_PT_BOUNCE_THROUGHPUT, ipos, 0).a : 0.0;
+		vec3 env = env_map_seen(direction, false, sky_pixel_angle);
 		// seen sky, in a reflection - same treatment as the primary ray,
 		// including pt_sky_brightness being a MAP SKYBOX control only. A
 		// reflection of the physical sky has to match the sky itself or
