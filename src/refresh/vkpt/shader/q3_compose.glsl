@@ -46,12 +46,14 @@ float q3_game_light(float a, float share)
    global_ubo.h): the share of the fog's number over the picture's, for what
    lies `depth` along the view's own axis - that depth over the fog's far
    distance (fog.c: density.w is 1 / that distance, density.y 1 = the sky is
-   left clear, 2 = the sky too). `sky`: what is there is the sky.
+   left clear, 2 = the sky too, 3 = the sky as the game fogs it, q3_whole_map_fog
+   below). `sky`: what is there is the sky; `sky_d`: there, for 3, the depth of
+   the game's sky box over the fog's distance (q3_whole_map_fog works it out).
    `lin`: the same depth over the far distance as it is, in a straight line
    and without the steps below, 1 at the far distance and past it - the game
    fades a blended or added card by that, and draws nothing past it
    (q3_compose_fog_effects, below). */
-float q3_whole_map_fog_at(float depth, bool sky, out vec3 color, out float lin)
+float q3_whole_map_fog_at(float depth, bool sky, float sky_d, out vec3 color, out float lin)
 {
 	float f = 0.0;
 	color = vec3(0.0);
@@ -72,8 +74,9 @@ float q3_whole_map_fog_at(float depth, bool sky, out vec3 color, out float lin)
 		   from there, and the last tenth up to all of it. Measured in the game's
 		   lightmap-only pictures of railgun and radar: 0.04 of fog at 0.07 of the
 		   distance, 0.09 at 0.12, 0.34 at 0.37.) */
-		float d = depth * global_ubo.fog_volumes[i].density.w;
-		float s = sky ? 1.0 : (d >= 0.96875) ? 1.0
+		float d = (sky && global_ubo.fog_volumes[i].density.y == 3.0) ? sky_d
+			: depth * global_ubo.fog_volumes[i].density.w;
+		float s = (sky && global_ubo.fog_volumes[i].density.y == 2.0) ? 1.0 : (d >= 0.96875) ? 1.0
 			: (d > 0.90625) ? mix(0.8685, 1.0, (d - 0.90625) / 0.0625) : max(0.9926 * (d - 0.03125), 0.0);
 		if (s > f)
 		{
@@ -89,8 +92,26 @@ float q3_whole_map_fog_at(float depth, bool sky, out vec3 color, out float lin)
 float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
 {
 	float lin;
-	return q3_whole_map_fog_at(dist * abs(dot(dir, normalize(global_ubo.invV[2].xyz))),
-		dist >= float(PRIMARY_RAY_T_MAX) - 1.0, color, lin);
+	float along = abs(dot(dir, normalize(global_ubo.invV[2].xyz)));
+	/* THE SKY AS THE GAME FOGS IT (density.y 3, 2026-12-17; bsp_q3.c
+	   et_fog_over_sky says which maps). The game draws a fogged sky's clouds
+	   on a box round the eye whose half-size is the fog's distance over 1.75
+	   (tr_sky.c MakeSkyVec: the view's far distance, held to the fog's), and
+	   lays the fog over them by the box's depth along the view like any other
+	   surface's - and so over the far box behind them too, as its pass blends
+	   over what is already on the screen: the whole sky pixel here, as composed
+	   (radar has no far box anyway). The ray meets the box at 1 / (1.75 x the
+	   direction's largest component) of the fog's distance, and the depth is
+	   that along the view's own axis - 0.57 straight along a world axis, 0.81
+	   at 45 degrees, at the middle of the screen. The same steps above make
+	   that a share: radar's clouds, lightning and fog mask show about half
+	   through its night fog, as in the game, where the whole fog hid them. 2
+	   stays the whole fog: a sky that draws nothing of its own (railgun) is
+	   the fog's colour in the game. (The box's floor, straight down, the game
+	   draws neither clouds nor fog on; nobody looks down into a sky.) */
+	float sky_d = along / (1.75 * max(max(abs(dir.x), abs(dir.y)), max(abs(dir.z), 1e-4)));
+	return q3_whole_map_fog_at(dist * along,
+		dist >= float(PRIMARY_RAY_T_MAX) - 1.0, sky_d, color, lin);
 }
 
 /* One facing's picture of an Enemy Territory map's lightmap bake (q3_bake_*,
@@ -600,7 +621,7 @@ vec4 q3_compose_fog_effects(vec4 effects, float depth)
 
 	vec3 fog_color;
 	float fog_lin;
-	float fog_f = q3_whole_map_fog_at(depth, false, fog_color, fog_lin);
+	float fog_f = q3_whole_map_fog_at(depth, false, 0.0, fog_color, fog_lin);
 	// (no fog over the whole map here: as it was, to the bit)
 	if (fog_lin <= 0.0)
 		return effects;

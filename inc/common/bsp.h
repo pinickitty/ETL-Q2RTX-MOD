@@ -85,7 +85,8 @@ typedef struct {
     vec3_t      color;
     float       distance;       // how far in it turns opaque
     int         sky;            // 0: a brush. An Enemy Territory map's fog over the
-                                // whole map (bsp_q3.c): 1 = not over the sky, 2 = the sky too
+                                // whole map (bsp_q3.c): 1 = not over the sky, 2 = the sky too,
+                                // 3 = over the sky as the game fogs its sky box (et_fog_over_sky)
 } mfogvolume_t;
 
 typedef struct {

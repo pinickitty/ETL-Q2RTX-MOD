@@ -339,8 +339,10 @@ void vkpt_fog_upload(ShaderFogVolume* dst)
 		Vector4Set(dst->density, q3_fade, 0.f, 0.f, q3_thickness * 3.f / max(v->distance, 1.f));
 		/* An Enemy Territory map's fog over the whole map (bsp_q3.c
 		   build_fog_volumes): no top to fade from, its colour as light
-		   (pt_fog_q3_level draws it as it is, not as a hue), and whether it
-		   covers the sky in density.y (fog_q3.glsl q3_fog_transmittance). */
+		   (pt_fog_q3_level draws it as it is, not as a hue), and how it lies
+		   over the sky in density.y (bsp_q3.c et_fog_over_sky): 1 not at all,
+		   2 all of it, 3 by the depth of the game's sky box (q3_compose.glsl
+		   q3_whole_map_fog, fog_q3.glsl q3_fog_transmittance). */
 		if (v->sky) {
 			/* and LINEAR in distance, not Quake III's square root: the game's
 			   fog texture is "270 * s * t" (ydnar's, tr_image.c

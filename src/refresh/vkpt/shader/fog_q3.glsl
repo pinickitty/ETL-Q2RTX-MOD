@@ -195,16 +195,26 @@ float q3_fog_transmittance(vec3 origin, vec3 dir, float dist, out vec3 color)
 		if (global_ubo.fog_volumes[i].is_active != 2u)
 			continue;
 		// an Enemy Territory map's fog over the whole map (fog.c): the sky
-		// shows clear of it unless the map says otherwise (density.y 2)
+		// shows clear of it unless the map says otherwise (density.y 2, 3)
 		if (global_ubo.fog_volumes[i].density.y == 1.0 && dist >= float(PRIMARY_RAY_T_MAX) - 1.0)
 			continue;
 		if (q3_fog_skip_whole_map && global_ubo.fog_volumes[i].density.y != 0.0)
 			continue;
+		/* ... and density.y 3 fogs the sky only as far out as the game's sky box
+		   (q3_compose.glsl q3_whole_map_fog, bsp_q3.c et_fog_over_sky): a leg that
+		   ends in the sky - through glass, in a mirror - runs out to that box,
+		   0.57 of the fog's distance along a world axis and more toward the box's
+		   corners, not past the whole fog. (The game's box is round the eye; this
+		   leg's starts at the glass or the mirror, which is near enough.) */
+		float leg = dist;
+		if (global_ubo.fog_volumes[i].density.y == 3.0 && dist >= float(PRIMARY_RAY_T_MAX) - 1.0)
+			leg = 1.0 / (1.75 * global_ubo.fog_volumes[i].density.w
+			             * max(max(abs(dir.x), abs(dir.y)), max(abs(dir.z), 1e-4)));
 		vec3 t1 = (global_ubo.fog_volumes[i].mins - origin) * inv_dir;
 		vec3 t2 = (global_ubo.fog_volumes[i].maxs - origin) * inv_dir;
 		vec3 tmin = min(t1, t2), tmax = max(t1, t2);
 		float t_in  = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
-		float t_out = min(min(min(tmax.x, tmax.y), tmax.z), dist);
+		float t_out = min(min(min(tmax.x, tmax.y), tmax.z), leg);
 		if (t_out > t_in)
 		{
 			float f   = global_ubo.fog_volumes[i].density.x;

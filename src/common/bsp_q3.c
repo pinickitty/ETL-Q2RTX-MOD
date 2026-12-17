@@ -1915,6 +1915,117 @@ static int brush_q3_contents(const q3load_t *L, int bn)
 }
 
 /*
+HOW AN ENEMY TERRITORY MAP's FOG OVER THE WHOLE MAP LIES OVER ITS SKY (2026-12-17,
+map_et_fog_sky; mfogvolume_t.sky): 1 = not at all, 2 = all of it, 3 = as the
+game fogs its sky box. `fognum` is the fog's index in the fog lump, `distance`
+its fogparms distance. `how` is told the reason, for the console.
+
+WHICH SKIES THE GAME FOGS. Not the ones whose worldspawn says "fogclip" -
+ET: Legacy never reads that key - but the ones whose sky surfaces carry the
+fog: the compiler gives every surface the fog it lies in (fogNum, -1 for
+none), and a sky surface that has this one is drawn with the fog's own pass
+laid over it (tr_shade.c RB_StageIteratorGeneric, RB_FogPass). radar, railgun
+and oasis have their skies fogged; battery, et_village, etl_bergen and
+etl_warbell have the same kind of fog over the map but skies with -1, and the
+game shows their clouds clear, as they have always shown here.
+
+AND HOW MUCH. A fogged sky is not all fog in the game. Its clouds are drawn on
+a box round the eye (tr_sky.c MakeSkyVec, FillCloudBox) whose half-size is the
+view's far distance over 1.75, and the far distance is held to the fog's own
+(tr_main.c R_SetFarClip). The fog pass lays the fog over that box by its depth
+along the view, as over any wall - and over the far box behind the clouds too,
+as it blends over what is already on the screen (the clouds' box is built
+whatever the stages are, tr_sky.c R_BuildCloudData). Looking along a world
+axis the box is 0.57 of the fog's distance away, 0.54 of the fog over the sky;
+at 45 degrees it is 0.81 and 0.77; mostly less toward the screen's edges, where
+the depth along the view is shorter than the way out to the box. About half of
+radar's clouds, its lightning and its fog mask show through its night fog.
+Covered whole here, as "fogclip" had it, radar's sky was one flat field of the
+fog's colour, where the game shows faint clouds moving (review 2026-12-17,
+finding 97: the top of radar's first view, 0.8 of a level of spread here
+against 1.3 to 2.0). The share itself is worked where the picture is composed
+(q3_compose.glsl q3_whole_map_fog), and through glass and mirrors
+(fog_q3.glsl).
+
+TWO SKIES KEEP OTHERWISE:
+- one that draws nothing of its own, no far box and no picture stage (railgun's
+  "skyparms - 200 -"): the game shows its clear colour there, which is the
+  fog's colour (tr_backend.c RB_BeginDrawingView), and fogs that, so it is all
+  fog. Here such a sky is a flat stand-in (main.c q3_sky_faces, a grey in the
+  hue of its sun), which must not show through: 2, covered whole, as before.
+- a fog deeper than the whole map, corner to corner (oasis: 20480 units over a
+  map of 16349): then the far distance is never held to the fog's, and the box
+  is only as big as the farthest corner of what is in view - which only the
+  game's own walk of the map knows. The share is small then, a fifth to a
+  third, and changes with the view. Left clear: 1, as it was.
+
+map_et_fog_sky 0 = the rule before: "fogclip" in the worldspawn covers the sky
+whole, nothing else touches it. Read when the map loads.
+*/
+static int et_fog_over_sky(const q3load_t *L, int fognum, float distance, char *how, size_t how_size)
+{
+    bool fogged = false, draws = false;
+
+    how[0] = 0;
+    if (!Cvar_Get("map_et_fog_sky", "1", 0)->integer) {
+        // "fogclip" in the worldspawn, the first entity
+        for (int k = 0; k + 9 < L->entlen && L->entities[k] != '}'; k++) {
+            if (!memcmp(L->entities + k, "\"fogclip\"", 9)) {
+                Q_snprintf(how, how_size, ", the sky too (\"fogclip\", map_et_fog_sky 0)");
+                return 2;
+            }
+        }
+        return 1;
+    }
+
+    // every sky shader that one of this fog's surfaces is drawn with
+    for (int sn = 0; sn < L->numshaders; sn++) {
+        if (!(LittleLong(L->shaders[sn].surfaceFlags) & Q3_SURF_SKY))
+            continue;
+        int s;
+        for (s = 0; s < L->numsurfaces; s++)
+            if (LittleLong(L->surfaces[s].shaderNum) == sn && LittleLong(L->surfaces[s].fogNum) == fognum)
+                break;
+        if (s == L->numsurfaces)
+            continue;
+        fogged = true;
+
+        char name[sizeof(L->shaders[sn].shader) + 1];
+        memcpy(name, L->shaders[sn].shader, sizeof(L->shaders[sn].shader));
+        name[sizeof(L->shaders[sn].shader)] = 0;
+        const q3shader_t *sh = Q3Shader_Find(name);
+        if (!sh)
+            continue;
+        // (a far box, or a stage with a picture: what main.c q3_sky_faces draws)
+        if (sh->sky_farbox[0])
+            draws = true;
+        for (int k = 0; k < sh->num_stages; k++) {
+            const q3stage_t *st = &sh->stages[k];
+            if (st->map[0] && !st->lightmap && !st->white && !st->video)
+                draws = true;
+        }
+    }
+    if (!fogged)
+        return 1;
+    if (!draws) {
+        Q_snprintf(how, how_size, ", the sky too (it draws nothing of its own)");
+        return 2;
+    }
+
+    vec3_t size;
+    for (int k = 0; k < 3; k++)
+        size[k] = LittleFloat(L->models[0].maxs[k]) - LittleFloat(L->models[0].mins[k]);
+    if (distance >= VectorLength(size)) {
+        Q_snprintf(how, how_size, ", the sky left clear (fogged in the game only as deep as the view, "
+                   "and the fog is deeper than the map's %.0f units)", VectorLength(size));
+        return 1;
+    }
+    Q_snprintf(how, how_size, ", over the sky as the game fogs its sky box (%.0f units out along an axis)",
+               distance / 1.75f);
+    return 3;
+}
+
+/*
 Quake III's fog volumes: a brush whose shader says "fogparms ( r g b ) d".
 Every one in the retail maps is an axis-aligned box, so the box is what the
 renderer gets (vkpt fog.c turns it into a block of real fog in the volumetric
@@ -1950,11 +2061,11 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
            whatever the light, opaque at its distance - radar's night is that
            fog (0.09 0.10 0.13 at 3192 units), railgun's white-out too. It is a
            fog brush as big as the map here, drawn in its own colour
-           (pt_fog_q3_level, baseq2/maps/et.cfg). The sky is left clear of it,
-           as the game leaves it (battery's clouds show), unless the map clips
-           its far view to the fog ("fogclip": radar, railgun - nothing is
-           drawn past it, the sky neither). map_et_fog 0 = none of it (the
-           client's lit distance fog instead, mapfog.c cl_et_fog). */
+           (pt_fog_q3_level, baseq2/maps/et.cfg). The sky is left clear of it
+           where the game leaves it clear (battery's clouds show), and fogged
+           where and as much as the game fogs it (et_fog_over_sky, above).
+           map_et_fog 0 = none of it (the client's lit distance fog instead,
+           mapfog.c cl_et_fog). */
         if (bn == -1 && LittleLong(L->header->version) == ET_BSPVERSION) {
             memcpy(name, fog->shader, sizeof(fog->shader));
             name[sizeof(fog->shader)] = 0;
@@ -1964,19 +2075,15 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
                 continue;
             if (out) {
                 mfogvolume_t *v = &out[count];
-                bool clip = false;
+                char how[192];
 
-                // "fogclip" in the worldspawn, the first entity
-                for (int k = 0; k + 9 < L->entlen && L->entities[k] != '}'; k++)
-                    if (!memcmp(L->entities + k, "\"fogclip\"", 9))
-                        clip = true;
                 VectorSet(v->mins, -131072, -131072, -131072);
                 VectorSet(v->maxs, 131072, 131072, 131072);
                 VectorCopy(gsh->fog_color, v->color);
                 v->distance = gsh->fog_distance;
-                v->sky = clip ? 2 : 1;
+                v->sky = et_fog_over_sky(L, i, v->distance, how, sizeof(how));
                 Com_Printf("Enemy Territory map fog: %s over the whole map, colour %.2f %.2f %.2f, opaque at %.0f units%s\n",
-                           name, v->color[0], v->color[1], v->color[2], v->distance, clip ? ", the sky too" : "");
+                           name, v->color[0], v->color[1], v->color[2], v->distance, how);
             }
             count++;
             continue;
