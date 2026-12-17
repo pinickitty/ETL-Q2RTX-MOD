@@ -350,7 +350,13 @@ bool BSP_Q3_GlassByStages(const q3shader_t *sh)
         return false;
     if (sh->diffuse_stage < 0 || sh->stages[sh->diffuse_stage].blend != Q3BLEND_BLEND)
         return false;
-    if (!Q_stristr(sh->name, "glass"))
+    /* (and a window: railgun's cabin windows, textures/miltary_wall/window_m03,
+       "implicitBlend" - green glass with a wooden cross painted on, the cross
+       at alpha 255. Drawn see-through by a flat two thirds, as a blended
+       shader with one image and no program is, the cross went with the glass:
+       pictures/rg1_cmp railgun view 1, 2026-12-17. A window decal
+       (polygonOffset) stays A DECAL BY ITS STAGES.) */
+    if (!Q_stristr(sh->name, "glass") && !(Q_stristr(sh->name, "window") && !sh->polygon_offset))
         return false;
     return Cvar_Get("map_et_glass_stages", "1", 0)->integer != 0;
 }
