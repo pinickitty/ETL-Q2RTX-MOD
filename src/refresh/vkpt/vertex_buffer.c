@@ -2192,7 +2192,8 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 
 	for (int nmat = 0; nmat < MAX_PBR_MATERIALS; nmat++)
 	{
-		pbr_material_t const* material = r_materials + nmat;
+		// (as ET's remaps draw it: material.c ET's REMAPS ON THE MAP'S OWN SURFACES)
+		pbr_material_t const* material = MAT_DrawnAs(nmat);
 		bool uses_q3 = false;
 
 		uint32_t* mat_data = material_table + nmat * MATERIAL_UINTS;

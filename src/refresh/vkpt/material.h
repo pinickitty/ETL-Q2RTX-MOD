@@ -300,6 +300,13 @@ void MAT_Shutdown(void);
 // resets all previously loaded wall materials and loads a map-specific material file
 void MAT_ChangeMap(const char* map_name);
 
+// ET's shader remaps on the map's own surfaces (R_ETWorldRemaps): each live
+// material named for a remapped shader is drawn as the one it is remapped to
+void MAT_ETWorldRemaps(int count, const char* const* from, const char* const* to);
+// the material whose values the material table's row (index) is filled from:
+// its own, or the one ET's remaps draw it as
+const pbr_material_t* MAT_DrawnAs(int index);
+
 // finds or loads a material by name, which must have no extension
 // all available textures will be initialized in the returned material
 pbr_material_t* MAT_Find(const char* name, imagetype_t type, imageflags_t flags);

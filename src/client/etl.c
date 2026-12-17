@@ -221,7 +221,8 @@ static void etl_clear_models(void)
    goldrush's tank turret for its damaged one). When they change, the models
    are asked for again: an MD3 or MDC through R_ETSkinnedModel, which makes
    it a model of its own with its surfaces' shaders swapped (refresh/models.c
-   MOD_ETRemapShader). The world's surfaces are not swapped. */
+   MOD_ETRemapShader). The world's surfaces are swapped by the renderer's
+   material table (R_ETWorldRemaps; vkpt material.c MAT_ETWorldRemaps). */
 static void etl_take_remaps(const ete_scene_t *scene)
 {
     const char *from[256], *to[256];

@@ -446,6 +446,10 @@ bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
 // the .skin a model registered through R_ETSkinnedModel draws with, or NULL
 const char *MOD_ETSkinFile(const char *model_name);
 bool MOD_ETRemapShader(const char *model_name, char *name, size_t size);
+// ET's remaps as they stand, for the map's own surfaces: the renderer that
+// can swap a surface's material sets it (vkpt: MAT_ETWorldRemaps), called by
+// R_ETShaderRemaps whenever the game's remaps change, (count) 0 for none
+extern void (*R_ETWorldRemaps)(int count, const char *const *from, const char *const *to);
 
 // GL and software: skin a skeletal model (model->iqmData) on the CPU for one
 // entity. Writes num_vertexes positions and normals, model space, from

@@ -13755,6 +13755,7 @@ void R_RegisterFunctionsRTX()
 	IMG_ReadGrabbedView = IMG_ReadGrabbedView_RTX;
 	MOD_LoadMD2 = MOD_LoadMD2_RTX;
 	MOD_LoadMD3 = MOD_LoadMD3_RTX;
+	R_ETWorldRemaps = MAT_ETWorldRemaps;
 	MOD_LoadIQM = MOD_LoadIQM_RTX;
 	MOD_LoadMD5 = MOD_LoadMD5_RTX;
 	MOD_LoadD3Mesh = MOD_LoadD3Mesh_RTX;

@@ -441,7 +441,8 @@ static int et_num_skinned;
    those remaps, and the MD3 loader swaps its surfaces' shaders by them
    (MOD_ETRemapShader). Models with none of them stay as they are, and a
    remap that comes back (the tank stops, moves again) finds its model made.
-   World surfaces are not swapped. */
+   World surfaces are swapped by the renderer (R_ETWorldRemaps: vkpt
+   material.c ET's REMAPS ON THE MAP'S OWN SURFACES). */
 #define ET_REMAPS_MAX   256
 static struct {
     char from[MAX_QPATH];
@@ -462,7 +463,18 @@ void R_ETShaderRemaps(int count, const char *const *from, const char *const *to)
         if (Q_stricmp(et_remaps[et_num_remaps].from, et_remaps[et_num_remaps].to))
             et_num_remaps++;    // a shader put back as itself is no remap
     }
+
+    if (R_ETWorldRemaps) {
+        const char *f[ET_REMAPS_MAX], *t[ET_REMAPS_MAX];
+        for (int i = 0; i < et_num_remaps; i++) {
+            f[i] = et_remaps[i].from;
+            t[i] = et_remaps[i].to;
+        }
+        R_ETWorldRemaps(et_num_remaps, f, t);
+    }
 }
+
+void (*R_ETWorldRemaps)(int count, const char *const *from, const char *const *to);
 
 /* The shaders a model's surfaces are drawn with (its MD3 or MDC's own, then
    its skin's), without extensions, read once per model and skin. */

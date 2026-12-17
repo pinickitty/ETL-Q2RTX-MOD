@@ -2524,8 +2524,13 @@ static uint32_t load_map_materials(const char* file_name)
 	return count;
 }
 
+static void et_world_remaps_clear(void);
+
 void MAT_ChangeMap(const char* map_name)
 {
+	// a new world: its materials are not the ones the game's remaps named
+	et_world_remaps_clear();
+
 	/* THE SAME MAP RELOADING IS NOT A MAP CHANGE. Every CL_PrepRefresh rebuilds
 	   the world and lands here - including the one 'mat <attr>' triggers for
 	   RELOAD_MAP attributes (is_light, kind, curved_water) so the light list and
@@ -5877,6 +5882,85 @@ mat_model_pick_t mat_model_pick;
 static pbr_material_t* find_live_material(const char* name)
 {
 	return find_material(name, Com_HashString(name, RMATERIALS_HASH), r_materials, MAX_PBR_MATERIALS);
+}
+
+/* ET's REMAPS ON THE MAP'S OWN SURFACES (2026-12-17). A map script swaps a
+   shader on the world as on its models ("remapshader textures/etl_base/
+   radar_walls textures/etl_base/radar_walls_yellow", remapshaderflush) - and
+   the game's renderer draws every surface of the first as the second from then
+   on. Models had it (refresh/models.c MOD_ETRemapShader); the world did not, so
+   etl_base's office block stayed the brown it is built with where the game
+   shows it yellow (pictures/rg1_cmp, etl_base views 0, 1, 3). Done the same
+   way: the material table row of every live material named for the first
+   shader (an instance of it - name#hash - too) is filled from the second's
+   (vertex_buffer.c, MAT_DrawnAs), the geometry left as it is. So only between
+   materials the geometry was sorted for alike: the same kind, both cut out or
+   neither (a lamp that becomes glass would need its BLAS made again); others
+   are left, with a developer message. A surface that starts to glow shows it,
+   but casts no light: the map's lights were gathered at its load. */
+static int et_drawn_as[MAX_PBR_MATERIALS];  // the material index + 1 it is drawn as, 0: itself
+
+static void et_world_remaps_clear(void)
+{
+	memset(et_drawn_as, 0, sizeof(et_drawn_as));
+}
+
+// (name) is (shader), or an instance of it: <shader>#<hash>
+static bool named_for_shader(const char* name, const char* shader)
+{
+	const size_t n = strlen(shader);
+	return !Q_strncasecmp(name, shader, n) && (name[n] == 0 || name[n] == '#');
+}
+
+void MAT_ETWorldRemaps(int count, const char* const* from, const char* const* to)
+{
+	et_world_remaps_clear();
+	for (int i = 0; i < count; i++)
+	{
+		// anything drawn with the first at all? (most remaps are a model's)
+		bool used = false;
+		for (int k = 0; k < MAX_PBR_MATERIALS && !used; k++)
+			used = r_materials[k].registration_sequence && named_for_shader(r_materials[k].name, from[i]);
+		if (!used)
+			continue;
+
+		char lower[MAT_NAME_MAX];
+		Q_strlcpy(lower, to[i], sizeof(lower));
+		Q_strlwr(lower);
+		const pbr_material_t* target = find_live_material(lower);
+		if (!target || !target->registration_sequence)
+		{
+			// named as bsp_mesh_register_textures names a world surface's
+			char name[MAX_QPATH + 8];
+			Q_concat(name, sizeof(name), to[i], ".wal");
+			target = MAT_Find(name, IT_WALL, IF_NONE);
+		}
+		if (!target)
+			continue;
+		const int target_index = (int)(target - r_materials);
+
+		for (int k = 0; k < MAX_PBR_MATERIALS; k++)
+		{
+			const pbr_material_t* m = r_materials + k;
+			if (!m->registration_sequence || k == target_index || !named_for_shader(m->name, from[i]))
+				continue;
+			if ((m->flags & MATERIAL_KIND_MASK) != (target->flags & MATERIAL_KIND_MASK) ||
+				MAT_IsMasked(m->flags) != MAT_IsMasked(target->flags))
+			{
+				Com_DPrintf("ET remap %s -> %s: not on the map's surfaces (another kind of material)\n", m->name, target->name);
+				continue;
+			}
+			et_drawn_as[k] = target_index + 1;
+		}
+	}
+}
+
+const pbr_material_t* MAT_DrawnAs(int index)
+{
+	const int as = et_drawn_as[index];
+	if (as && r_materials[as - 1].registration_sequence)
+		return r_materials + as - 1;
+	return r_materials + index;
 }
 
 // the split_faces (name) has now: its live material's, else (def)'s
