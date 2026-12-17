@@ -178,6 +178,9 @@ float q3_own_light_at(ivec2 ipos)
 		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom2.y).y);
 	if (max(w.x, max(w.y, w.z)) > Q3_OWN_LIGHT_BELOW)
 		return -1.0;
+	// (from -4 down it is a foliage tuft's own light, a colour and not a share: q3_tuft_light below)
+	if (min(w.x, min(w.y, w.z)) < Q3_OWN_LIGHT_BASE - 1.5)
+		return -1.0;
 	vec3 bary;
 	bary.yz = texelFetch(TEX_PT_VISBUF_BARY_A, ipos, 0).xy;
 	bary.x = 1.0 - bary.y - bary.z;
@@ -185,6 +188,35 @@ float q3_own_light_at(ivec2 ipos)
 	bary = max(bary, vec3(0.0));
 	bary /= max(bary.x + bary.y + bary.z, 1e-4);
 	return clamp(Q3_OWN_LIGHT_BASE - dot(w, bary), 0.0, 1.0);
+}
+
+/* A TUFT'S OWN LIGHT (bsp_q3.c; map_et_tuft_light): whether what the eye sees
+   here is a tuft of an Enemy Territory map's foliage, and its light - 0..1 of
+   full light in each channel, as the bake keeps a lightmap's. A tuft is world
+   geometry (IMG_PT_VISBUF_PRIM_A: no instance, then its primitive) and its
+   triangle carries the light in its corners' custom_w, from -4 down to -7: a
+   channel to a corner, -(4 + channel + share x 254 / 256) (bsp_mesh.c). Every
+   other use of that half is above -4, and must stay there. */
+bool q3_tuft_light(ivec2 ipos, out vec3 light)
+{
+	light = vec3(0.0);
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	// (~0u twice: a pixel the Quake III programs' first pass left to the second, primary_rays.rgen PROGRAM_PIXEL)
+	if (vis.x != ~0u || vis.y == ~0u)
+		return false;
+	if (unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom0.y).y > -4.0)
+		return false;
+	const vec3 w = -vec3(unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom0.y).y,
+		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom1.y).y,
+		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom2.y).y);
+	for (int k = 0; k < 3; k++)
+	{
+		const float channel = floor(w[k]);
+		if (channel < 4.0 || channel > 6.0)
+			return false;
+		light[int(channel) - 4] = round((w[k] - channel) * 256.0) / 254.0;
+	}
+	return true;
 }
 
 /* The light of a surface (`lit`: both channels, each x its flt_scale) under the
@@ -427,6 +459,34 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					most_peak = own_peak * global_ubo.pt_q3_own_light_most + q3_flash_leave(at - normal * fill_in, normal);
 					most_t = 1.0;
 				}
+			}
+		}
+		/* ... BUT A TUFT OF FOLIAGE HAS A LIGHT OF ITS OWN (bsp_q3.c A TUFT'S OWN
+		   LIGHT, q3_tuft_light above): the light the compiler stored at its
+		   foot, which the game shows on every blade of it. That is its least
+		   light and its most, by the same rules as the lightmaps' - their scale,
+		   the game's curve, the share over, a gun's flash let through - in
+		   place of the lightmaps' read by place and facing. A blade's normal
+		   lies nearly flat, and read the ground's picture (the one facing up)
+		   with a twentieth to an eighth of its weight, none once turned to face
+		   down: etl_beach's and radar's tufts were black where the game's are
+		   the ground's tone. No edge: one light holds over the whole tuft. */
+		vec3 tuft;
+		if (global_ubo.q3_bake_origin.w > 0.0 && q3_tuft_light(ipos, tuft))
+		{
+			vec3 baked = tuft * global_ubo.q3_bake_origin.w * global_ubo.pt_maxlight;
+			float baked_peak = max(baked.r, max(baked.g, baked.b));
+			if (global_ubo.pt_light_curve > 0.0 && baked_peak > 0.0)
+				baked = pow(baked / baked_peak, vec3(q3_game_power(hue_a, baked_peak / global_ubo.pt_maxlight))) * baked_peak;
+			least = (global_ubo.q3_bake_cell.w > 0.5) ? baked : max(amb + fill, baked);
+			// (whatever most the rules above found here was another surface's, or another rule's)
+			most_peak = -1.0;
+			most_t = 0.0;
+			if (global_ubo.q3_bake_images_b.z > 0.0)
+			{
+				most_peak = baked_peak * global_ubo.q3_bake_images_b.z + global_ubo.q3_bake_images_b.w * global_ubo.pt_maxlight
+					+ q3_flash_leave(at - normal * fill_in, normal);
+				most_t = 1.0;
 			}
 		}
 		// the added light is added; the bake's light is the least there is over it

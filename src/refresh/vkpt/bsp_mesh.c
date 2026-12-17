@@ -242,7 +242,13 @@ create_poly(
 	   bsp_q3.c A CUT-OUT'S OWN LIGHT), the light the game shows at the corner as
 	   Q3_OWN_LIGHT_BASE minus it (constants.h), which q3_compose.glsl reads back
 	   through the visibility buffer. Its shader never reads the corners' alpha
-	   and a decal has a lightmap, so it takes the place of both. */
+	   and a decal has a lightmap, so it takes the place of both.
+	   From -4 down to -7: a foliage tuft's own light (bsp->corner_tuft, bsp_q3.c A TUFT'S
+	   OWN LIGHT), one channel to a corner, -(4 + channel + share x 254 / 256):
+	   the same over the whole triangle, so whichever way round the corners
+	   end up (the fan below, a back) each still says which channel it is.
+	   q3_compose.glsl q3_tuft_light reads it; a tuft's corners carry no alpha
+	   the game uses (it gives every vertex of a tuft the tuft's colour). */
 	float corner_fade[MAX_FACE_VERTS];
 	mtexinfo_t *texinfo = surf->texinfo;
 
@@ -322,6 +328,8 @@ create_poly(
 			corner_fade[i] = bsp->corner_light[surf->firstbasis + i] * (1.0f / 255) - 1.0f;
 		if (bsp->corner_own && bsp->corner_own[surf->firstbasis + i])
 			corner_fade[i] = (float)Q3_OWN_LIGHT_BASE - (bsp->corner_own[surf->firstbasis + i] - 1) * (1.0f / 254);
+		if (bsp->corner_tuft && i < 3 && bsp->corner_tuft[surf->firstbasis + i])
+			corner_fade[i] = -(4.0f + i + (bsp->corner_tuft[surf->firstbasis + i] - 1) * (1.0f / 256));
 		
 #if DUMP_WORLD_MESH_TO_OBJ
 		if (obj_dump_file)

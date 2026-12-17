@@ -124,6 +124,7 @@ typedef struct {
     float   alpha;      // the drawvert's colour alpha, 0..1: alphaGen vertex
     float   light;      // how much of the light under it shows, 0..1 (A DECAL'S OWN LIGHT)
     float   own;        // 1 + the light the game shows here (0..1); 0 = none (A CUT-OUT'S OWN LIGHT)
+    byte    tuft[3];    // a foliage tuft's own light, 1 + 0..254 a channel; 0 = none (A TUFT'S OWN LIGHT)
 } q3vtx_t;
 
 typedef struct {
@@ -187,6 +188,7 @@ typedef struct {
 #if USE_REF
     q3array_t               tris;           // q3tri_t
     int                     numfoliage;     // Enemy Territory: places a foliage mesh stands at
+    int                     numtufts;       // ... of them lit by their own light (A TUFT'S OWN LIGHT)
     float                   *vertlight;     // per drawvert (A DECAL'S OWN LIGHT), or NULL
     float                   *vertown;       // per drawvert, as q3vtx_t.own (A CUT-OUT'S OWN LIGHT), or NULL
 #endif
@@ -1184,6 +1186,7 @@ static void vertex_from_draw(const q3drawvert_t *dv, q3vtx_t *out)
     out->alpha = dv->color[3] * (1.0f / 255);
     out->light = 1.0f;
     out->own = 0.0f;
+    memset(out->tuft, 0, sizeof(out->tuft));
 }
 
 /*
@@ -1730,6 +1733,58 @@ static int build_trisurf(q3load_t *L, int surfnum)
 }
 
 /*
+A TUFT'S OWN LIGHT (2026-12-17; map_et_tuft_light, 1 = on, Enemy Territory
+maps only; 0 = lit by the trace and the bake as any surface, as before).
+
+The game lights a tuft of its foliage with one colour: the light the compiler
+stored at the tuft's foot, the colour of the drawvert that places it
+(tr_bsp.c ParseFoliage, four times over by R_ColorShiftLightingBytes), which
+tr_surface.c RB_SurfaceFoliage gives every vertex of the tuft. Its shaders draw
+by it (models/foliage/grassfoliage1-3: rgbGen exactVertex), so both sides of
+every blade show the ground's light - on etl_beach 0.69 of full light, where
+the ground's lightmap right under the tufts has 0.65. Here a blade was lit by
+the trace along its own normals, which lie nearly flat (z 0.22 to 0.36, the
+ground's 0.86 to 0.95): from the side away from the moon and the sky it got
+almost nothing, the lightmaps' fill light - read by the way a surface faces -
+gave it little more, and grassfoliage's own picture is near black (32 34 17).
+etl_beach's slope had black tufts where the game's are the ground's tone, its
+darkest pixels (the 2nd percentile) 16 to the game's 28; radar's slope 21 to
+its 30.
+
+So each corner of a tuft carries the tuft's light, as the bake keeps a
+lightmap's (client dynamiclights.c: four times the number, a brighter one
+clipped to full by its brightest channel), and q3_compose.glsl makes it the
+least light and the most that the tuft shows, in place of the lightmaps' by
+place and facing: the game's flat tuft in the ground's tone, its colour and
+all. The trace's shadows on it no longer show (they do not in the game); a
+gun's flash still lights it (q3_flash). Only where the shader draws by the
+vertex colour - rgbGen vertex or exactVertex, or no script, or Enemy
+Territory's implicit one (LIGHTMAP_BY_VERTEX: exactVertex) - for that is what
+the game does with it; lightingDiffuse is the light grid's, as a model's. It
+goes to the renderer in bsp->corner_tuft, and from there in the triangles'
+custom_w (bsp_mesh.c).
+*/
+static bool tuft_by_vertex_light(const q3shader_t *sh)
+{
+    if (!sh || sh->implicit)
+        return true;
+    if (sh->diffuse_stage < 0)
+        return false;
+    const q3stage_t *st = &sh->stages[sh->diffuse_stage];
+    return st->rgbgen == Q3RGB_LIGHTING && !st->rgbgen_diffuse;
+}
+
+// a tuft's light, 1 + 0..254 a channel
+static void tuft_light(const byte *c, byte *out)
+{
+    const int peak = max(c[0], max(c[1], c[2]));
+    const float scale = (peak > 64 ? 64.0f / peak : 1.0f) / 64.0f;
+
+    for (int k = 0; k < 3; k++)
+        out[k] = (byte)(1 + Q_rint(min(c[k] * scale, 1.0f) * 254));
+}
+
+/*
 Enemy Territory's foliage (Q3_MST_FOLIAGE, bsp3.h): the mesh once for every
 place it stands at, as plain triangles. Enemy Territory fades these out with
 distance to save drawing them; here they are part of the world like any other
@@ -1767,6 +1822,7 @@ static int build_foliage(q3load_t *L, int surfnum)
        rings (models/foliage/raincircle*, a ring that widens and fades, added
        to the ground it lies on). As a light of the path tracer's each was a
        patch of white blocks on the ground. Not drawn. */
+    bool own = false;
     {
         char name[sizeof(L->shaders[shader].shader) + 1];
         const q3shader_t *sh;
@@ -1776,13 +1832,19 @@ static int build_foliage(q3load_t *L, int surfnum)
         sh = Q3Shader_Find(name);
         if (sh && sh->additive)
             return Q_ERR_SUCCESS;
+        // (A TUFT'S OWN LIGHT, above)
+        own = LittleLong(L->header->version) == ET_BSPVERSION && tuft_by_vertex_light(sh) &&
+              Cvar_Get("map_et_tuft_light", "1", 0)->integer;
     }
 
     const bool keep = keep_winding();
     range->firsttri = L->tris.count;
     for (int n = 0; n < ninst; n++) {
         const float *origin = L->verts[fv + nv + n].xyz;
+        byte tuft[3] = { 0, 0, 0 };
 
+        if (own)
+            tuft_light(L->verts[fv + nv + n].color, tuft);
         for (int i = 0; i < ni; i += 3) {
             q3vtx_t v[3];
             for (int k = 0; k < 3; k++) {
@@ -1791,6 +1853,7 @@ static int build_foliage(q3load_t *L, int surfnum)
                     return Q_ERR_BAD_INDEX;
                 vertex_from_draw(&L->verts[fv + idx], &v[k]);
                 VectorAdd(v[k].xyz, origin, v[k].xyz);
+                memcpy(v[k].tuft, tuft, sizeof(tuft));
             }
             const q3vtx_t *a = &v[0], *b = &v[1], *c = &v[2];
             if (keep ? !face_triangle(v) : !orient_triangle(&a, &b, &c))
@@ -1805,6 +1868,8 @@ static int build_foliage(q3load_t *L, int surfnum)
     }
     range->numtris = L->tris.count - range->firsttri;
     L->numfoliage += ninst;
+    if (own)
+        L->numtufts += ninst;
     return Q_ERR_SUCCESS;
 }
 
@@ -1863,6 +1928,8 @@ static void lerp_vertex(const q3vtx_t *a, const q3vtx_t *b, float da, float db, 
     out->light = a->light + f * (b->light - a->light);
     // (one face's corners all have their own light or none: A CUT-OUT'S OWN LIGHT)
     out->own = a->own + f * (b->own - a->own);
+    // (one light over a whole tuft: the same at both ends)
+    memcpy(out->tuft, a->tuft, sizeof(out->tuft));
 }
 
 static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
@@ -3000,7 +3067,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     memsize += HUNK_SIZE(numfaces * 3, msurfedge_t);
     memsize += HUNK_SIZE(numfaces * 3 * 2, vec3_t);
     memsize += HUNK_SIZE(numfaces * 3, mbasis_t);
-    memsize += HUNK_SIZE(numfaces * 3, byte) * 2;
+    memsize += HUNK_SIZE(numfaces * 3, byte) * 4;   // corner_alpha, corner_light, corner_own, corner_tuft
     numfogvolumes = build_fog_volumes(&L, NULL);
     memsize += HUNK_SIZE(max(numfogvolumes, 1), mfogvolume_t);
 #endif
@@ -3011,8 +3078,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     bsp->et = LittleLong(L.header->version) == ET_BSPVERSION;
 #if USE_REF
     if (bsp->et)
-        Com_Printf("Enemy Territory map: %d surfaces, %d triangles, %d foliage meshes placed\n",
-                    L.numsurfaces, numfaces, L.numfoliage);
+        Com_Printf("Enemy Territory map: %d surfaces, %d triangles, %d foliage meshes placed%s\n",
+                    L.numsurfaces, numfaces, L.numfoliage,
+                    L.numtufts ? va(", %d by their own light", L.numtufts) : "");
 #endif
 
     //
@@ -3295,6 +3363,8 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     bsp->corner_alpha = ALLOC(max(numfaces * 3, 1));
     bsp->corner_light = L.vertlight ? ALLOC(max(numfaces * 3, 1)) : NULL;
     bsp->corner_own = L.vertown ? ALLOC(max(numfaces * 3, 1)) : NULL;
+    // ... and a foliage tuft's own light: corner k of a face, channel k of it (A TUFT'S OWN LIGHT)
+    bsp->corner_tuft = L.numtufts ? ALLOC(max(numfaces * 3, 1)) : NULL;
 
     bsp->numfaces = numfaces;
     bsp->faces = ALLOC(sizeof(mface_t) * max(numfaces, 1));
@@ -3363,6 +3433,8 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
                 bsp->corner_light[s] = (byte)Q_rint(min(max(tri->v[k].light, 0.0f), 1.0f) * 255);
             if (bsp->corner_own)
                 bsp->corner_own[s] = tri->v[k].own < 0.5f ? 0 : (byte)(1 + Q_rint(min(max(tri->v[k].own - 1.0f, 0.0f), 1.0f) * 254));
+            if (bsp->corner_tuft)
+                bsp->corner_tuft[s] = tri->v[k].tuft[k];
         }
     }
 

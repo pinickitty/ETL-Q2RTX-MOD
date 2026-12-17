@@ -424,6 +424,10 @@ typedef struct bsp_s {
     // LIGHT): 0 = none, 1..255 = 0..1 of full light. Indexed the same. NULL:
     // no face has one.
     byte            *corner_own;
+    // ... and an Enemy Territory foliage tuft's own light (bsp_q3.c A TUFT'S
+    // OWN LIGHT), indexed the same: corner k of a face holds channel k of it,
+    // 1 + 0..254 = none..full light; 0 = not a tuft. NULL: no tufts.
+    byte            *corner_tuft;
 
     // Quake III fog brushes (bsp_q3.c) - a box of the map's own coloured fog
     int             numfogvolumes;

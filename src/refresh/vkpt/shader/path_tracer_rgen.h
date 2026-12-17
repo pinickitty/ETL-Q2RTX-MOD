@@ -3125,7 +3125,8 @@ get_material(
 		   taken off the number too. (Not a cut-out's own light, held lower in the
 		   same half - constants.h Q3_OWN_LIGHT_BASE - which read here as a share of
 		   none would turn the cut-out black: that one is the least and the most of
-		   the surface's light, q3_compose.glsl.) */
+		   the surface's light, q3_compose.glsl. Nor a foliage tuft's, lower still,
+		   from -4 down - bsp_mesh.c, q3_compose.glsl q3_tuft_light.) */
 		float q3_corner_w = dot(triangle.custom_w, bary);
 		float q3_vertex_light = (q3_corner_w > Q3_OWN_LIGHT_BELOW) ? 1.0 + clamp(q3_corner_w, -1.0, 0.0) : 1.0;
 		if (q3_vertex_light < 1.0 && q3_vertex_alpha >= 1.0)
