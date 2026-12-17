@@ -3767,8 +3767,12 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		   So the surface shows at 1 and the light it casts stays what it was:
 		   emissive_factor 1/R scales both, light_factor R puts the light back
 		   (copy_light: R x 1/R x R). Only while the entry states neither -
-		   'mat print' shows the two, and either one in the entry takes over. */
-		if (mat->default_radiance > 1.f
+		   'mat print' shows the two, and either one in the entry takes over.
+
+		   (On an Enemy Territory map also where it sheds LESS than 1, 2026-12-17:
+		   the glow of raid_final's windows, q3map_surfacelight 250, was drawn at a
+		   quarter of its picture, goldrush's, 300, at under a third.) */
+		if ((mat->default_radiance > 1.f || (mat->default_radiance > 0.f && BSP_Q3_IsEnemyTerritory()))
 			&& !MAT_SPECIFIED(mat, MAT_EMISSIVE_FACTOR) && !MAT_SPECIFIED(mat, MAT_LIGHT_FACTOR))
 		{
 			mat->emissive_factor = 1.f / mat->default_radiance;

@@ -456,6 +456,28 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 #undef Q3_LIGHT_TIMES
 }
 
+/* A GLOW OVER A LIT SURFACE, AS THE GAME ADDS IT (pt_q3_glow_add, global_ubo.h):
+   what there is to add to the picture, over the surface's light and its glow
+   put together as light. A lit window or a lamp's glass is three layers in the
+   game: the lightmap, the image over it, and its glow added (blendFunc GL_ONE
+   GL_ONE) - in the screen's numbers, 37 + 50 = 87, full at 255. Added as light,
+   as a path tracer does it, the same two show at 60.
+   `lit`: the surface without its glow and its shine, from a light with little
+   noise in it (the sum bends). `glow`: what the surface gives off
+   (PT_BEFORE_TRANSPARENT, alpha 0; the sky there is alpha 1 and takes no part). */
+vec3 q3_compose_glow(vec3 lit, vec4 glow)
+{
+	if (global_ubo.pt_q3_glow_add <= 0.0 || global_ubo.pt_maxlight <= 0.0 || glow.a > 0.0)
+		return vec3(0.0);
+	vec3 a = clamp(lit / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0));
+	vec3 b = clamp(glow.rgb / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0));
+	if (max(a.r, max(a.g, a.b)) <= 0.0 || max(b.r, max(b.g, b.b)) <= 0.0)
+		return vec3(0.0);
+	vec3 sum = srgb_to_linear(min(linear_to_srgb(a) + linear_to_srgb(b), vec3(1.0)));
+	// (never less than the two together, where they pass full light)
+	return max(sum - a - b, vec3(0.0)) * global_ubo.pt_maxlight * min(global_ubo.pt_q3_glow_add, 1.0);
+}
+
 /* THE MAP'S FOG, AS THE GAME BLENDS IT (pt_fog_q3_exact, global_ubo.h): over
    the finished picture, in the screen's numbers - 1 is a white wall in full
    light. Not through glass, water or a mirror (a negative depth): the fog

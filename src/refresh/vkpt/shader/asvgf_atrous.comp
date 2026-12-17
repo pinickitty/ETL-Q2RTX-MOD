@@ -417,6 +417,15 @@ main()
 		// Composite
 		vec3 final_color = composite_color(base_color.rgb, metallic, throughput, projected_lf, filtered_hf, filtered_spec, transparent);
 		vec3 color_no_transparency = composite_color_without_transparent(base_color.rgb, metallic, throughput, projected_lf, filtered_hf, filtered_spec);
+		// (the sky and what the surface gives off: pt_dlss_bt_guide)
+		vec4 opaque_overlay = global_ubo.pt_dlss_bt_guide == 1
+			? imageLoad(IMG_PT_BEFORE_TRANSPARENT, ipos) * global_ubo.flt_scale_overlay
+			: vec4(0);
+		// a glow over a lit surface, as the game adds it (q3_compose.glsl)
+		vec3 glow_more = q3_light_alone ? vec3(0.0) : q3_compose_glow(
+			composite_color_without_transparent(base_color.rgb, metallic, throughput, projected_lf, filtered_hf, vec3(0.0)),
+			opaque_overlay);
+		final_color += glow_more * clamp(1.0 - transparent.a * global_ubo.flt_scale_overlay, 0.0, 1.0);
 		final_color = q3_compose_fog(ipos, final_color, final_color);
 
 		// (to look at, pt_q3_bake_fill_only 6: how much of the scene the overlay - fog, glass, sky - hides)
@@ -444,11 +453,8 @@ main()
 		// scene's share of the light, parked in PT_BEFORE_TRANSPARENT's alpha for
 		// checkerboard_interleave.comp. This path does not put the opaque overlay (sky,
 		// emissive) back into the guide colour, so it is added for the share only.
-		vec4 opaque_overlay = global_ubo.pt_dlss_bt_guide == 1
-			? imageLoad(IMG_PT_BEFORE_TRANSPARENT, ipos) * global_ubo.flt_scale_overlay
-			: vec4(0);
 		float scene_share = dlss5_scene_share(final_color,
-			color_no_transparency * (1 - opaque_overlay.a) + opaque_overlay.rgb,
+			color_no_transparency * (1 - opaque_overlay.a) + opaque_overlay.rgb + glow_more,
 			transparent.a * global_ubo.flt_scale_overlay, opaque_overlay.a);
 
 
