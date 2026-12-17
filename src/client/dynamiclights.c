@@ -1195,7 +1195,10 @@ static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const
     vec3_t e3;
     VectorSubtract(p[2], p[1], e3);
     const float longest = max(VectorLength(e1), max(VectorLength(e2), VectorLength(e3)));
-    const int sub = max(1, min((int)ceilf(longest / b->step), 64));
+    // (a quarter of a point's step apart. Held to 64 parts, as it was until 2026-12-17, a
+    // triangle over 64 points long left points between its samples with no light known:
+    // most of battery's and etl_bergen's lit area is such triangles)
+    const int sub = max(1, (int)min(ceilf(longest / b->step), 1024.f));
     const float each = area / (float)(sub * sub);
 
     for (int i = 0; i < sub; i++)
@@ -1437,7 +1440,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         if (type == 2) {
             // a curve: its control points, as a mesh
             const int pw = et_rdi(sf + 96), ph = et_rdi(sf + 100);
-            if (pw < 2 || ph < 2 || pw * ph > nverts)
+            if (pw < 2 || ph < 2 || (int64_t)pw * ph > nverts)
                 continue;
             for (int y = 0; y + 1 < ph; y++)
                 for (int x = 0; x + 1 < pw; x++) {
@@ -1446,7 +1449,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
                     et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
                 }
         } else {
-            if (first_index < 0 || nindexes < 3 || first_index + nindexes > num_indexes)
+            if (first_index < 0 || nindexes < 3 || first_index > num_indexes - nindexes)
                 continue;
             const byte *idx = file + ofs[11] + (size_t)first_index * 4;
             for (int t = 0; t + 2 < nindexes; t += 3) {
