@@ -329,6 +329,9 @@ bool BSP_Q3_FilterSheet(const q3shader_t *sh);
 bool BSP_Q3_DecalByStages(const q3shader_t *sh);
 // A decal that only darkens what is under it, drawn as a multiply (bsp_q3.c A DARKENING DECAL).
 bool BSP_Q3_DarkDecal(const q3shader_t *sh);
+// A cut-out the game lights by its corners' colours alone, on a surface with
+// that lightmapNum (bsp_q3.c A CUT-OUT'S OWN LIGHT).
+bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum);
 
 // True if a "deformVertexes move" carries the whole surface somewhere over time
 // (the flying skull lamps bob this way).

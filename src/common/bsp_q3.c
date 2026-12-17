@@ -123,6 +123,7 @@ typedef struct {
     vec3_t  normal;
     float   alpha;      // the drawvert's colour alpha, 0..1: alphaGen vertex
     float   light;      // how much of the light under it shows, 0..1 (A DECAL'S OWN LIGHT)
+    float   own;        // 1 + the light the game shows here (0..1); 0 = none (A CUT-OUT'S OWN LIGHT)
 } q3vtx_t;
 
 typedef struct {
@@ -187,6 +188,7 @@ typedef struct {
     q3array_t               tris;           // q3tri_t
     int                     numfoliage;     // Enemy Territory: places a foliage mesh stands at
     float                   *vertlight;     // per drawvert (A DECAL'S OWN LIGHT), or NULL
+    float                   *vertown;       // per drawvert, as q3vtx_t.own (A CUT-OUT'S OWN LIGHT), or NULL
 #endif
 
     // leaf brush lists, in final leaf order
@@ -228,6 +230,7 @@ static void free_load(q3load_t *L)
     Z_Free(L->surfedgeedge);
     Z_Free(L->surfedgevert);
     Z_Free(L->vertlight);
+    Z_Free(L->vertown);
 #endif
     Z_Free(L->leaffirst);
     Z_Free(L->leafcount);
@@ -502,6 +505,36 @@ bool BSP_Q3_DarkDecal(const q3shader_t *sh)
 {
     return sh && sh->polygon_offset && sh->dark_cutout && !sh->no_draw &&
            Cvar_Get("map_q3_decal_multiply", "1", 0)->integer != 0;
+}
+
+/* WHICH CUT-OUTS HAVE A LIGHT OF THEIR OWN (A CUT-OUT'S OWN LIGHT, below).
+   One image cut out by its alpha (implicitMask, or a colour stage with
+   alphaFunc), not blended, with the game's light on it from its corners: rgbGen
+   vertex or exactVertex, or an implicit shader on a face the compiler lit at its
+   corners (etlegacy tr_shader.c SetImplicitShaderStages: LIGHTMAP_BY_VERTEX -3
+   and LIGHTMAP_WHITEIMAGE -2 take CGEN_EXACT_VERTEX; LIGHTMAP_NONE -1 is lit as a
+   model is, by the light grid, and is left alone). Never by a surface flag:
+   "surfaceparm pointlight" is on water, glass and flames as well, whose corner
+   colours the game never shows. Not a liquid, not a sky; not one with a
+   $lightmap stage (on a face with none the game draws that stage white); not one
+   that reads its corners' alpha, which has the same place to travel in
+   (bsp_mesh.c corner_fade). */
+bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
+{
+    if (!q3_liquid_map_is_et || !sh || lightmapNum >= 0 || !sh->alpha_test || sh->translucent || sh->additive ||
+        sh->no_draw || sh->sky || sh->portal || sh->chrome || sh->fake_effect || sh->diffuse_stage < 0)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
+        return false;
+    for (int i = 0; i < sh->num_stages; i++) {
+        const q3stage_t *st = &sh->stages[i];
+        if (st->lightmap || st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+            return false;
+    }
+    const q3stage_t *colour = &sh->stages[sh->diffuse_stage];
+    if (sh->implicit == Q3IMPLICIT_MASK)
+        return lightmapNum == -3 || lightmapNum == -2;
+    return colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
 }
 
 static void translate_shaders(q3load_t *L)
@@ -815,6 +848,7 @@ static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height
             }
             VectorNormalize(out->normal);
             out->light = 1.0f;
+            out->own = 0.0f;    // (curves are not given their own light: A CUT-OUT'S OWN LIGHT)
         }
     }
 
@@ -1149,6 +1183,7 @@ static void vertex_from_draw(const q3drawvert_t *dv, q3vtx_t *out)
     VectorCopy(dv->normal, out->normal);
     out->alpha = dv->color[3] * (1.0f / 255);
     out->light = 1.0f;
+    out->own = 0.0f;
 }
 
 /*
@@ -1531,6 +1566,91 @@ static void build_decal_light(q3load_t *L, const char *mapname)
         Com_Printf("Enemy Territory map: %d decals lit by the light at their corners, %d left as their walls are\n", done, left);
 }
 
+/*
+A CUT-OUT'S OWN LIGHT (2026-12-17; map_et_own_light, read at load, 1 = kept,
+Enemy Territory maps only; the renderer shows it with pt_q3_own_light,
+shader/q3_compose.glsl).
+
+The plants, ivy, fences, trusses, grates and barbed wire in an Enemy Territory
+map mostly have no lightmap: the compiler lit them at their corners, and the
+game shows each as its picture x its corners' colour, four times over and
+clipped at full by the brightest channel (etlegacy tr_bsp.c
+R_ColorShiftLightingBytes; an implicitMask shader on such a face is
+CGEN_EXACT_VERTEX). Any q3map_vertexScale the mapper set is in those colours
+already. Here they were lit by the path tracer's light, held to the map's
+lightmaps gathered by place and facing (pt_q3_bake_fill, client dynamiclights.c
+CL_ETBakeFill) - and the lightmaps there are another surface's: most of these
+are "surfaceparm pointlight" or "nolightmap" and are not in that volume at all.
+So ivy took the light of the wall it shades, which its own shadow darkens in
+the bake (raid_final's hanging plant by the bridge, textures/raid/plant_01: 38
+of green where the game shows 64, its own light 0.56 to 0.90 of full and the
+wall behind it 0.25 to 0.41); the desert shrubs took the sand's in full sun
+under them (et_mor, bush_desert2: 131 107 70 where the game shows 89 69 43);
+and a tree's canopy, with nothing lightmapped near it, kept only the light grid
+and its own traced shadows (raid_final's tree01_leaves, near black).
+
+So each corner of such a cut-out keeps the light the game shows there, 0..1 of
+full light by its brightest channel. Not its hue: there is one half-float a
+corner to carry it in (vkpt bsp_mesh.c create_poly), and the renderer takes the
+hue from the light round about. Only flat faces and triangle models (types 1
+and 3) with no lightmap, whose shader the game lights by its corners
+(BSP_Q3_OwnLight). Opaque terrain and models lit at their corners stay as they
+were - the volume has them, with its edges of sunlight - and so do curves and
+foliage (a foliage tuft's light is its instance's colour: a step of its own).
+0 = none kept: every surface as before.
+*/
+static float own_light_of(const byte *c)
+{
+    const int peak = max(c[0], max(c[1], c[2]));
+
+    // (64 of 255 is full light, four times over: as the lightmaps are gathered, dynamiclights.c et_bake_triangle)
+    return min(peak, 64) * (1.0f / 64);
+}
+
+static void build_own_light(q3load_t *L)
+{
+    int surfaces = 0, corners = 0;
+
+    if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer)
+        return;
+    const bool list = Cvar_Get("map_et_own_light_list", "0", 0)->integer != 0;
+
+    for (int i = 0; i < L->numsurfaces; i++) {
+        const q3dsurface_t *s = &L->surfaces[i];
+        const int shader = LittleLong(s->shaderNum), type = LittleLong(s->surfaceType), n = LittleLong(s->lightmapNum);
+        const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
+        char name[sizeof(L->shaders[0].shader) + 1];
+
+        if ((type != Q3_MST_PLANAR && type != Q3_MST_TRIANGLE_SOUP) || n >= 0 || shader < 0 || shader >= L->numshaders)
+            continue;
+        if (fv < 0 || nv < 3 || fv + nv > L->numverts)
+            continue;
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        if (!BSP_Q3_OwnLight(Q3Shader_Find(name), n))
+            continue;
+
+        // (1 + the light: 0, as memory comes cleared, is none)
+        if (!L->vertown)
+            L->vertown = Z_Mallocz(sizeof(float) * L->numverts);
+        float lo = 1.0f, hi = 0.0f;
+        for (int k = 0; k < nv; k++) {
+            const float own = own_light_of(L->verts[fv + k].color);
+
+            L->vertown[fv + k] = 1.0f + own;
+            lo = min(lo, own);
+            hi = max(hi, own);
+        }
+        surfaces++;
+        corners += nv;
+        if (list)
+            Com_Printf("  own light %s at %.0f %.0f %.0f: %.2f to %.2f over %d corners\n", name,
+                       L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], lo, hi, nv);
+    }
+    if (surfaces)
+        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces, corners);
+}
+
 static int build_trisurf(q3load_t *L, int surfnum)
 {
     const q3dsurface_t *s = &L->surfaces[surfnum];
@@ -1590,6 +1710,8 @@ static int build_trisurf(q3load_t *L, int surfnum)
             vertex_from_draw(&L->verts[fv + idx], &v[k]);
             if (L->vertlight)
                 v[k].light = L->vertlight[fv + idx];
+            if (L->vertown)
+                v[k].own = L->vertown[fv + idx];
             if (lift > 0.f)
                 VectorMA(v[k].xyz, lift, v[k].normal, v[k].xyz);
         }
@@ -1739,6 +1861,8 @@ static void lerp_vertex(const q3vtx_t *a, const q3vtx_t *b, float da, float db, 
     out->st[1] = a->st[1] + f * (b->st[1] - a->st[1]);
     out->alpha = a->alpha + f * (b->alpha - a->alpha);
     out->light = a->light + f * (b->light - a->light);
+    // (one face's corners all have their own light or none: A CUT-OUT'S OWN LIGHT)
+    out->own = a->own + f * (b->own - a->own);
 }
 
 static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
@@ -2828,6 +2952,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     translate_shaders(&L);
 #if USE_REF
     build_decal_light(&L, bsp->name);
+    build_own_light(&L);
 #endif
 
     if ((ret = build_surfaces(&L)) != 0)
@@ -3169,6 +3294,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     // blends one rock into the next by it): indexed as the bases
     bsp->corner_alpha = ALLOC(max(numfaces * 3, 1));
     bsp->corner_light = L.vertlight ? ALLOC(max(numfaces * 3, 1)) : NULL;
+    bsp->corner_own = L.vertown ? ALLOC(max(numfaces * 3, 1)) : NULL;
 
     bsp->numfaces = numfaces;
     bsp->faces = ALLOC(sizeof(mface_t) * max(numfaces, 1));
@@ -3235,6 +3361,8 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
             bsp->corner_alpha[s] = (byte)Q_rint(a);
             if (bsp->corner_light)
                 bsp->corner_light[s] = (byte)Q_rint(min(max(tri->v[k].light, 0.0f), 1.0f) * 255);
+            if (bsp->corner_own)
+                bsp->corner_own[s] = tri->v[k].own < 0.5f ? 0 : (byte)(1 + Q_rint(min(max(tri->v[k].own - 1.0f, 0.0f), 1.0f) * 254));
         }
     }
 

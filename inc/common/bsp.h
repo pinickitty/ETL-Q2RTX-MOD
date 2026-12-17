@@ -419,6 +419,11 @@ typedef struct bsp_s {
     // ... and how much of the light under it a corner shows, 0..255 = all
     // (bsp_q3.c A DECAL'S OWN LIGHT), indexed the same. NULL: all of it.
     byte            *corner_light;
+    // ... and the light an Enemy Territory cut-out shows at a corner, lit by
+    // its corners and not by the path tracer's light (bsp_q3.c A CUT-OUT'S OWN
+    // LIGHT): 0 = none, 1..255 = 0..1 of full light. Indexed the same. NULL:
+    // no face has one.
+    byte            *corner_own;
 
     // Quake III fog brushes (bsp_q3.c) - a box of the map's own coloured fog
     int             numfogvolumes;

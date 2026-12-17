@@ -152,6 +152,41 @@ float q3_flash_leave(vec3 on, vec3 normal)
 	return leave;
 }
 
+/* AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (pt_q3_own_light; common bsp_q3.c A
+   CUT-OUT'S OWN LIGHT): the light the game shows on the surface the eye sees at
+   this pixel, 0..1 of full light by its brightest channel - its triangle's
+   corners' (vkpt bsp_mesh.c create_poly, constants.h Q3_OWN_LIGHT_BASE) blended
+   across it as the game blends them - or below 0 where it has none. The
+   triangle is the visibility buffer's, read again as A MODEL'S OWN LIGHT reads
+   its instance below: the world's, or a brush model's, whose triangles are the
+   world's too (a door, a breakable fence). This pass runs after the screen's
+   picture is made and has no other way back to the hit. */
+float q3_own_light_at(ivec2 ipos)
+{
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	if (vis.y == ~0u)
+		return -1.0;
+	uint prim = vis.y;
+	if (vis.x != ~0u)
+	{
+		if (vis.x >= MAX_MODEL_INSTANCES || instance_buffer.model_instances[vis.x].render_buffer_idx != VERTEX_BUFFER_WORLD)
+			return -1.0;
+		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+	}
+	const vec3 w = vec3(unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom0.y).y,
+		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom1.y).y,
+		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom2.y).y);
+	if (max(w.x, max(w.y, w.z)) > Q3_OWN_LIGHT_BELOW)
+		return -1.0;
+	vec3 bary;
+	bary.yz = texelFetch(TEX_PT_VISBUF_BARY_A, ipos, 0).xy;
+	bary.x = 1.0 - bary.y - bary.z;
+	// (held inside the triangle: the buffer's halves stray a little past its edges)
+	bary = max(bary, vec3(0.0));
+	bary /= max(bary.x + bary.y + bary.z, 1e-4);
+	return clamp(Q3_OWN_LIGHT_BASE - dot(w, bary), 0.0, 1.0);
+}
+
 /* The light of a surface (`lit`: both channels, each x its flt_scale) under the
    map's rules: the least it shows, the most, the game's curve. The result is
    given as  light x mul + add,  so that the rules can be worked out from a light
@@ -222,6 +257,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		float hard = (way_len > 0.05) ? global_ubo.q3_fill_cell.w * max(dot(normal, way / way_len), 0.0) : 0.0;
 		// (twice the compiler's units: 128 of 255 is full light)
 		vec3 fill = dir * max(facing * global_ubo.q3_fill_origin.w, hard) * (255.0 / 128.0) * global_ubo.pt_maxlight;
+		// (the hue a cut-out's own light is given, below: the grid's here, the lightmaps' where they are known)
+		vec3 own_hue = amb + fill;
 		// (their colours are in the compiler's numbers: as light, under the curve below)
 		float hue_a = max(base_color.r, max(base_color.g, base_color.b));
 		float fill_peak = max(fill.r, max(fill.g, fill.b));
@@ -268,6 +305,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	#undef Q3_BAKE_UV
 			if (had.a > 0.02)
 			{
+				own_hue = had.rgb / had.a;
 				vec3 baked = had.rgb / had.a * global_ubo.q3_bake_origin.w * global_ubo.pt_maxlight;
 				// (its colour is in the compiler's numbers, as the grid's is)
 				float baked_peak = max(baked.r, max(baked.g, baked.b));
@@ -354,6 +392,40 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					   is leave to be lit, not light.) */
 					most_peak += q3_flash_leave(on, normal);
 					most_t = smoothstep(0.02, 0.25, had.a);
+				}
+			}
+		}
+		/* ... OR, ON A CUT-OUT WITH A LIGHT OF ITS OWN, THAT (pt_q3_own_light,
+		   q3_own_light_at above; 2026-12-17). The game lights ivy, a shrub, a
+		   tree's leaves, a fence by their corners' colours alone, and the
+		   lightmaps gathered here are another surface's: the wall the ivy
+		   shades, darkened in the bake by the ivy's own shadow; the sand in full
+		   sun under a shrub; nothing at all round a canopy. So where the surface
+		   has its own light, that is the least it shows and - x
+		   pt_q3_own_light_most, with the same leave for a gun's flash - the
+		   most, in the place of the grid's and the lightmaps'. Its brightness
+		   is the game's; its hue, which the corners have no room to carry, is
+		   the lightmaps' here, or the grid's where they know nothing, under the
+		   game's curve as theirs is. (pt_q3_bake_fill_only 2 shows it with the
+		   lightmaps' light round it.) */
+		if (global_ubo.pt_q3_own_light > 0.0)
+		{
+			const float own_share = q3_own_light_at(ipos);
+			if (own_share >= 0.0)
+			{
+				const float own_hue_peak = max(own_hue.r, max(own_hue.g, own_hue.b));
+				vec3 own = ((own_hue_peak > 1e-5) ? own_hue / own_hue_peak : vec3(1.0))
+					* own_share * global_ubo.pt_q3_own_light * global_ubo.pt_maxlight;
+				const float own_peak = max(own.r, max(own.g, own.b));
+				if (global_ubo.pt_light_curve > 0.0 && own_peak > 0.0)
+					own = pow(own / own_peak, vec3(q3_game_power(hue_a, own_peak / global_ubo.pt_maxlight))) * own_peak;
+				least = own;
+				most_peak = -1.0;
+				most_t = 0.0;
+				if (global_ubo.pt_q3_own_light_most > 0.0)
+				{
+					most_peak = own_peak * global_ubo.pt_q3_own_light_most + q3_flash_leave(at - normal * fill_in, normal);
+					most_t = 1.0;
 				}
 			}
 		}

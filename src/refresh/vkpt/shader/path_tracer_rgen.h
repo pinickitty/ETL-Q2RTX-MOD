@@ -3122,8 +3122,12 @@ get_material(
 		/* An Enemy Territory decal's own light (bsp_q3.c A DECAL'S OWN LIGHT): the
 		   share of the light the game shows here, held below 0 in custom_w. The
 		   game multiplies the picture's number by its light's, so the share is
-		   taken off the number too. */
-		float q3_vertex_light = 1.0 + clamp(dot(triangle.custom_w, bary), -1.0, 0.0);
+		   taken off the number too. (Not a cut-out's own light, held lower in the
+		   same half - constants.h Q3_OWN_LIGHT_BASE - which read here as a share of
+		   none would turn the cut-out black: that one is the least and the most of
+		   the surface's light, q3_compose.glsl.) */
+		float q3_corner_w = dot(triangle.custom_w, bary);
+		float q3_vertex_light = (q3_corner_w > Q3_OWN_LIGHT_BELOW) ? 1.0 + clamp(q3_corner_w, -1.0, 0.0) : 1.0;
 		if (q3_vertex_light < 1.0 && q3_vertex_alpha >= 1.0)
 			base_color = vec3(srgb_to_linear(linear_to_srgb(base_color.r) * q3_vertex_light),
 				srgb_to_linear(linear_to_srgb(base_color.g) * q3_vertex_light),

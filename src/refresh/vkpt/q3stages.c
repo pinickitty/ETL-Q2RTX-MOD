@@ -2828,9 +2828,11 @@ static void q3_flash_upload(QVKUniformBuffer_t *ubo)
        (main.c add_dlights: colour x intensity / 25, a ball of its radius);
        the shader adds what each could give a surface, unshadowed, to the
        most that surface may show. A model's ceiling (pt_q3_model_light_most)
-       needs them too, with the lightmaps' one on or off. */
+       and a cut-out's own (pt_q3_own_light_most, q3_compose.glsl) need them
+       too, with the lightmaps' one on or off. */
     memset(ubo->q3_flash, 0, sizeof(ubo->q3_flash));
-    if ((ubo->q3_bake_images_b[2] > 0.f || Cvar_Get("pt_q3_model_light_most", "0", 0)->value > 0.f) && vkpt_refdef.fd) {
+    if ((ubo->q3_bake_images_b[2] > 0.f || Cvar_Get("pt_q3_model_light_most", "0", 0)->value > 0.f
+         || Cvar_Get("pt_q3_own_light_most", "0", 0)->value > 0.f) && vkpt_refdef.fd) {
         const refdef_t *fd = vkpt_refdef.fd;
         int   pick[8], npick = 0;
         float score[8];

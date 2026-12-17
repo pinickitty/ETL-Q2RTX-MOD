@@ -399,6 +399,18 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // any light (material.h q3_unlit: etl_beach's planes, "rgbGen identity")
 #define Q3_MODEL_LIGHT_NO_MOST       0x10000000u
 
+// AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (common bsp_q3.c, vkpt bsp_mesh.c
+// create_poly, q3_compose.glsl q3_own_light_at): the spare half of a world
+// face's corner (Triangle.custom_w) holds the light the game shows at that
+// corner, 0..1 of full light by its brightest channel, as Q3_OWN_LIGHT_BASE
+// minus it - from -2 for none to -3 for full. That is below the half's every
+// other use: 0..1 is 1 - the corner's alpha (alphaGen vertex), -1..0 a decal's
+// share of the light under it (bsp_q3.c A DECAL'S OWN LIGHT). A face has it at
+// all its corners or at none, so blended across a triangle it stays in its
+// range, and whatever is at or under Q3_OWN_LIGHT_BELOW is one.
+#define Q3_OWN_LIGHT_BASE            (-2.0)
+#define Q3_OWN_LIGHT_BELOW           (-1.5)
+
 #define CHECKERBOARD_FLAG_PRIMARY    1
 #define CHECKERBOARD_FLAG_REFLECTION 2
 #define CHECKERBOARD_FLAG_REFRACTION 4

@@ -1621,6 +1621,14 @@ static void CL_ETBakeFill(const bsp_t *bsp)
             const q3shader_t *sh = Q3Shader_Find(name);
             two_sided_shader[i] = sh && sh->cull == Q3CULL_NONE;
         }
+    /* A CUT-OUT WITH A LIGHT OF ITS OWN, LEFT OUT (cl_et_bake_own, 2026-12-17; 0 =
+       gathered as before). The renderer can light such a surface by its own
+       corners' light (common bsp_q3.c A CUT-OUT'S OWN LIGHT, pt_q3_own_light), and
+       then it needs none of this - but gathered here it is still mixed into the
+       light of what faces its way in its cell: etl_beach's leaves
+       (leaves_temperate1, 0.24 to 0.53 of full light) into the grassy rock under
+       them (0.53 to 0.86). 1 = not gathered, for trying with pt_q3_own_light 1. */
+    const bool own_out = Cvar_Get("cl_et_bake_own", "0", 0)->integer && Cvar_Get("map_et_own_light", "1", 0)->integer;
     char base[MAX_QPATH];
     Q_strlcpy(base, bsp->name, sizeof(base));
     char *dot = strrchr(base, '.');
@@ -1652,6 +1660,14 @@ static void CL_ETBakeFill(const bsp_t *bsp)
             continue;
 
         if (lm < 0) {
+            // (as bsp_q3.c chooses them: flat faces and triangle models, not curves or foliage)
+            if (own_out && (type == 1 || type == 3)) {
+                char name[65];
+                memcpy(name, file + ofs[1] + (size_t)shader * 72, 64);
+                name[64] = 0;
+                if (BSP_Q3_OwnLight(Q3Shader_Find(name), lm))
+                    continue;
+            }
             b.lm = NULL;
             if (!d)
                 corners++;

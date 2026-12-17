@@ -237,7 +237,12 @@ create_poly(
 	   other surface - is fully there.
 	   Below 0: an Enemy Territory decal's own light (bsp->corner_light, bsp_q3.c
 	   A DECAL'S OWN LIGHT), as the share of the light NOT shown, where the
-	   corner's alpha is whole - the two are never wanted together. */
+	   corner's alpha is whole - the two are never wanted together.
+	   From -2 to -3: an Enemy Territory cut-out's own light (bsp->corner_own,
+	   bsp_q3.c A CUT-OUT'S OWN LIGHT), the light the game shows at the corner as
+	   Q3_OWN_LIGHT_BASE minus it (constants.h), which q3_compose.glsl reads back
+	   through the visibility buffer. Its shader never reads the corners' alpha
+	   and a decal has a lightmap, so it takes the place of both. */
 	float corner_fade[MAX_FACE_VERTS];
 	mtexinfo_t *texinfo = surf->texinfo;
 
@@ -315,6 +320,8 @@ create_poly(
 		corner_fade[i] = bsp->corner_alpha ? 1.0f - bsp->corner_alpha[surf->firstbasis + i] * (1.0f / 255) : 0.0f;
 		if (bsp->corner_light && corner_fade[i] <= 0.0f)
 			corner_fade[i] = bsp->corner_light[surf->firstbasis + i] * (1.0f / 255) - 1.0f;
+		if (bsp->corner_own && bsp->corner_own[surf->firstbasis + i])
+			corner_fade[i] = (float)Q3_OWN_LIGHT_BASE - (bsp->corner_own[surf->firstbasis + i] - 1) * (1.0f / 254);
 		
 #if DUMP_WORLD_MESH_TO_OBJ
 		if (obj_dump_file)
@@ -1392,6 +1399,27 @@ static uint32_t *s_face_instance_hash = NULL;
    (give_lights_to_deform) instead of staying in the world's list. */
 static byte *s_deform_faces = NULL;
 
+/* A SWAYING CUT-OUT WITH ITS OWN LIGHT STAYS STILL (pt_q3_own_light_still, read
+   at map load; 1 = on). A face q3deform.c moves is drawn as a model, whose
+   triangles carry their motion where the world's carry the corners' spare half
+   (create_poly corner_fade), so a cut-out with its own light (bsp_q3.c A
+   CUT-OUT'S OWN LIGHT) would lose it there: raid_final's trees
+   (textures/plants_soc/tree01_leaves, deformVertexes wave 16 sin 0 1 0 .2) and
+   any swaying plant a map has as a model (models/mapobjects/plants_sd/catail2).
+   Such a face stays in the world, still, and keeps its light; the game sways it
+   by a unit or so. Lightmapped faces of the same shader still move. 0 = it moves
+   as before and is lit by the path tracer's light. */
+static bool own_light_stays(const bsp_t *bsp, const mface_t *surf)
+{
+	static cvar_t *still;
+
+	if (!bsp->corner_own || surf < bsp->faces || surf - bsp->faces >= bsp->numfaces)
+		return false;
+	if (!still)
+		still = Cvar_Get("pt_q3_own_light_still", "1", 0);
+	return still->integer != 0 && bsp->corner_own[surf->firstbasis] != 0;
+}
+
 /* SPLIT FACES ON WHAT IS BAKED (Matt, 2026-12-02: "I am trying to do a split
    face emissive on this desk lamp and it's not working. I did this last night
    and had no problem"). A model file's faces split off a material of their own
@@ -1909,7 +1937,8 @@ collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, 
 		/* deformVertexes: a Quake III face that moves is drawn as a model
 		   (q3deform.c). Its triangles - the front ones; the model's material is
 		   two-sided by itself - go there, and the world keeps none of them. */
-		if (model_idx < 0 && vkpt_q3_deform_wants(surf_material, material_id, surf_flags))
+		if (model_idx < 0 && vkpt_q3_deform_wants(surf_material, material_id, surf_flags)
+			&& !own_light_stays(bsp, surf))
 		{
 			const uint32_t front = face_has_back(bsp, surf_material, material_id) ? prims_in_surface / 2 : prims_in_surface;
 			vkpt_q3_deform_collect(surf_material, surface_prims, (int)front);
