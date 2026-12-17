@@ -530,6 +530,12 @@ bool q3_program_material(
 		// split in primary_rays weights it by alpha again
 		if (alpha > 0.01)
 			albedo /= alpha;
+		// The emission is NOT divided: C00 is already each layer x its own alpha,
+		// and primary_rays / reflect_refract add it on both fields of the split -
+		// x alpha on the one that stays, x (1 - alpha) on the one that goes
+		// through (summed, or averaged at split_weight 2) - so it counts once. A
+		// sheet shown as it is (q3stages.c A SEE-THROUGH SHEET AS IT IS) is all
+		// emission, its albedo 0.
 	}
 
 	albedo = clamp(albedo, vec3(0), vec3(1));

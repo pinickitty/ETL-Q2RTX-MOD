@@ -531,13 +531,60 @@ static bool shine_is_metal(const q3shader_t *q3)
    image's brightest part: the lantern was a small spot in dark glass, 129 where
    the game shows 219. With a program it was lit all the same (Q3P_PROG_IMPLICIT_LIT,
    below). Now all of it is what it gives off, and it reflects no light. Not a
-   see-through one; not a cut-out, whose mask and own test can differ at a
-   distance (black rims); not an implicit shader, which the game lights; nor
-   one with a stage whose picture the script's reader did not find, which may be
-   its light. 0 = as before. */
+   see-through one (but for the sheets below); not a cut-out, whose mask and
+   own test can differ at a distance (black rims); not an implicit shader,
+   which the game lights; nor one with a stage whose picture the script's
+   reader did not find, which may be its light. 0 = as before.
+
+   A SEE-THROUGH SHEET AS IT IS (map_et_unlit_sheets, 1; 2026-12-17). The game
+   draws a see-through sheet with no light in it the same way: each colour layer
+   blended over what is behind it in its image's own numbers. Ours lit those
+   layers by our light, so in a dim room, at night or under a ship the sheet went
+   dark and what is under it showed instead. et_mor's fountain
+   (textures/liquids_sd/siwa_water: the dark teal siwa_water.tga blended by its
+   own alpha, about 0.54, under alphaFunc GE128, three ripple pictures added over
+   it) was 73,60,59 where the game shows 81,78,78 - the teal gone, the floor's
+   purple through it. pirates' shallows (textures/pirates/ocean/shore_port, sea
+   pictures blended at 0.225 and by the corners' alpha with foam added, over
+   sea_down_port, sea.jpg at 0.5) were 86,83,77 for 104,105,100, and under the
+   hull 45,47,47 for 58,61,62. The ripples and the foam, added and never lit,
+   stood out over the dark layer as bright lines (the real-game review, findings
+   19 and 52). So an Enemy Territory sheet drawn by its stages - a liquid
+   (bsp_q3.c A LIQUID BY ITS STAGES) or a blended surface (A SURFACE BY ITS
+   STAGES) - with no light in any stage is shown as it is too: its layers are
+   what it gives off, already weighted by their own alpha (C00, q3_stages.glsl),
+   and how much of what is behind shows through is as it was, per pixel. Its
+   alphaFunc (siwa_water's GE128) is no cut-out here: a see-through program gets
+   no mask (material.c, "Alpha-tested"), so there is no rim to go black, and
+   siwa_water's alpha (132 to 142) passes it everywhere. Not an implicit one
+   (implicitBlend) either, which the game lights. The same rule changes, on the
+   24 maps: oasis's, et_village's and caen2's fountains (siwa_water,
+   siwa_water_2), pirates' other sea and horizon sheets, etl_beach's haze2,
+   etl_braundorf's _net_rock (123 faces), etl_sp_delivery's kilroy and the
+   sherman shadow cards - and, the rule not asking what wears it, a model's
+   blended skin with no light in it (the radios' blinking lamps,
+   models/mapobjects/radios_sd) - toward the game's colours, but they no longer
+   dim with our light, and a flash or a dynamic light no longer lights them.
+   One that is also a light - a glow stage makes it one (material.c EVERY GLOW
+   IS A LIGHT): siwa_water's ripples, shore_port's foam - sheds what it gives
+   off with no light (light_glow_eval's C00), so its colour layers now add to
+   the light it casts as well; a layer blended by the corners' alpha
+   (shore_port's sea.tga, alphaGen vertex) at its picture's whole alpha, as
+   light_glow_eval does not read the corners'. NOT MEASURED: that added light.
+   Read as the program is built (a map load, 'mat reload'). 0 = lit as before;
+   map_et_unlit_stages 0 = neither. */
+static bool q3_unlit_sheet(const q3shader_t *q3)
+{
+    return q3->translucent && (BSP_Q3_LiquidByStages(q3) || BSP_Q3_BlendByStages(q3)) &&
+           Cvar_Get("map_et_unlit_sheets", "1", 0)->integer != 0;
+}
+
 static bool q3_shown_as_it_is(const q3shader_t *q3)
 {
-    if (q3->implicit || q3->translucent || q3->alpha_test || !BSP_Q3_IsEnemyTerritory())
+    if (q3->implicit || !BSP_Q3_IsEnemyTerritory())
+        return false;
+    // see-through, or cut out by its own alphaFunc: only such a sheet
+    if ((q3->translucent || q3->alpha_test) && !q3_unlit_sheet(q3))
         return false;
     for (int i = 0; i < q3->num_stages; i++) {
         const q3stage_t *st = &q3->stages[i];
