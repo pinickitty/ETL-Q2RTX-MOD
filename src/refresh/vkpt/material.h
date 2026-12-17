@@ -300,6 +300,13 @@ typedef struct pbr_material_s {
 	// apply_q3_shader): masked and black, so solid where the mask keeps it -
 	// bsp_mesh.c does not turn its "see-through" faces TRANSPARENT.
 	bool q3_cutout;
+	// An Enemy Territory surface light's cast light as the map's compiler cast
+	// it (material.c THE LIGHT ITS COMPILER CAST, pt_q3_surfacelight): its light
+	// polys are the whole face, each shining q3_cast_rgb (x emissive_factor x
+	// light_factor, which are 1/R and R) instead of the program's glow
+	// (bsp_mesh.c collect_light_polys). false = the glow, as for any light.
+	bool q3_cast;
+	float q3_cast_rgb[3];
 } pbr_material_t;
 
 extern pbr_material_t r_materials[MAX_PBR_MATERIALS];

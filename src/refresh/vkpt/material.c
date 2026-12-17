@@ -165,6 +165,11 @@ void MAT_Init()
 		List_Init(r_materialsHash + i);
 	}
 
+	// (known from the start, not from the first surface light made: a map cfg's
+	// "mapcvar" sets nothing it does not know, and maps/et.cfg runs before the
+	// first map's materials are made - THE LIGHT ITS COMPILER CAST)
+	Cvar_Get("pt_q3_surfacelight", "1", 0);
+
 	load_global_materials();
 
 	IMG_D3RoughnessCvar()->changed = d3_roughness_changed;
@@ -3169,6 +3174,13 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	mat->no_shadow = base->no_shadow;
 	mat->multiply_decal = base->multiply_decal;
 	mat->decal_glow = base->decal_glow;
+	/* An Enemy Territory surface light's light as its compiler cast it (THE
+	   LIGHT ITS COMPILER CAST) - the same surface - unless the instance says how
+	   its light is made. Its emissive_factor and light_factor still scale it
+	   (copy_light), as they scale any light. */
+	mat->q3_cast = base->q3_cast && !MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE)
+		&& !MAT_SPECIFIED(mat, MAT_DEFAULT_RADIANCE) && !MAT_SPECIFIED(mat, MAT_BSP_RADIANCE);
+	memcpy(mat->q3_cast_rgb, base->q3_cast_rgb, sizeof(mat->q3_cast_rgb));
 	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
 	{
 		mat->live_picture = base->live_picture;
@@ -3381,6 +3393,167 @@ static void q3_solid_slot(pbr_material_t* mat, image_t* like, int attr, image_t*
 		return;
 	*slot = solid;
 	Q_strlcpy(filename, solid->name, MAX_IMAGE_PATH);
+}
+
+/* THE LIGHT ITS COMPILER CAST (2026-12-17, Enemy Territory; pt_q3_surfacelight;
+   the review's finding 108, et_village's wall lanterns, plan entry 22).
+
+   q3map_surfacelight has meant here what Quake II's SURF_LIGHT means: the
+   surface's own glow, as its program draws it, cast at q3map_surfacelight x
+   pt_bsp_radiance_scale. Enemy Territory's compiler, q3map2, cast something
+   else, and that is what the map's lightmaps hold:
+
+   - ITS COLOUR is not the glow's. q3map2 (shaders.c LoadShaderImages) takes
+     q3map_lightRGB; else the mean of the q3map_lightimage, or of the first
+     image a stage draws when the shader names none (q3shader.c
+     note_light_stage_image); where that file is missing, the mean of the
+     editor's image, then of a picture with the shader's own name, then of its
+     implicit map; white where there is none - every one with its brightest
+     channel made 1 (ColorNormalize), in the picture's numbers as they are.
+     et_village's lanterns (models/mapobjects/light/bel_lamp_gm, bel_lampm_gm)
+     name models/colors/amber.tga, which is in no pak, so their light is
+     bel_lamp.jpg's, 83 64 47 on average: 1 0.77 0.56. Their glow,
+     bel_lamp.blend, is grey (23 23 23), and the arch beside them was lit
+     grey. The map's lightmap there has about 1 0.75 0.55 over the light its
+     faces turned away have (et_assets/review_day/fixes/fix22_lamps.py on
+     et_village.bsp: the faces 24 to 40 units from five of its lanterns).
+
+   - ITS STRENGTH owes nothing to the picture. Each face is an area light that
+     gives a point q3map_surfacelight x formFactorValueScale 3 x areaScale 0.25
+     x the face's form factor - its projected solid angle over pi - in the
+     lightmap's units (64 = full light; light_bounce.c RadSubdivideDiffuseLight,
+     light.c PointToPolygonFormFactor, q3map2.h). On et_village's lightmaps:
+     the faces 24 to 40 units from a lantern (528 square units of it, seen as a
+     quarter of that, as a box is on the mean) have 150 to 198 in red, of
+     which this gives 107 to 134 and the light they have away from it (20 to
+     40) most of the rest; 40 to 64 units, 34 to 96, of which 26 to 48 (no
+     shadows in that sum). et_mor's sconces (sconce2, 5000), 40 to 96 units
+     off, have 1.0 to 1.3 times this over what their faces turned away have -
+     the compiler's backsplash and its bounce, below, the rest. The map's own
+     lamps (client dynamiclights.c THE MAP'S OWN LIGHTS) are in those units,
+     at pt_q3_sun_scale a unit; a polygon light here gives its radiance x its
+     solid angle x the root of its cosine (light_lists.h; 0.8 on the mean, as
+     for those lamps). So the radiance is q3map_surfacelight x 0.75 / (0.8 pi)
+     x pt_q3_sun_scale: 75 for a 5000 lantern, in its colour. It was 5000 x
+     0.001 x the glow: 0.16 for bel_lamp_gm. Over the review's 24 maps the
+     light cast was 16 times too little (models/mt_village/ff_light, sconce2:
+     bright orange glows) to thousands of times (villwin_c18, 200, and
+     tobruk's windows: dark pictures), 300 for the lanterns, 150 or so for
+     most. The colour goes through the game's curve as the map's lamps' does
+     (client et_colour_as_light).
+
+   - IT COMES FROM THE WHOLE FACE alike, not from where the glow is: the light
+     polys are the whole face (bsp_mesh.c collect_light_polys). The program
+     still draws the surface as it did - only the light cast is the
+     compiler's, and it is as steady as the lightmap: a flame still flickers
+     as drawn, its light on the walls does not.
+
+   What the map shows of it is still mostly its lightmap: Enemy Territory's
+   rules (baseq2/maps/et.cfg pt_q3_bake_fill, _most) hold a surface's light
+   between its bake's least and most, gathered on a grid 21 to 108 units fine
+   (client CL_ETBakeFill; et_village's is 108, so the lanterns' pools, a metre
+   across, are averaged out there whatever is traced). Under that ceiling the
+   traced light still decides the HUE (q3_compose.glsl scales it down by its
+   brightest channel): et_village's arch beside its lanterns turns warm, not
+   brighter - its brightness is the bake's to give. And it decides the light on
+   what has no bake: a mover, a model up to its grid light, what a reflection
+   or a pane shows. Where the traced light now has every light the compiler
+   had - the map's own lamps (maps/et/<map>.lights) and these - it is the
+   lightmap's light found again, which is what those rules assume.
+
+   Not for a surface the compiler made a point light of (deformVertexes
+   autoSprite: 7500 x the value, light.c CreateSurfaceLights), nor where the
+   entry says how its light is made (texture_emissive, default_radiance,
+   emissive_factor, light_factor: then the rule in apply_q3_shader that sets
+   1 / R and R does not run). The compiler's backsplash - 5% of each face's
+   light as a lamp 23 units in front of it - is left out.
+   pt_q3_surfacelight: the strength, a share of the compiler's - 1 = its own;
+   0 = the glow's colour and strength, as before. Read as the material is
+   made, as the light polys are: vid_restart (or a fresh start) after a
+   change; "mapcvar pt_q3_surfacelight 0" in maps/et.cfg holds from the first
+   map on (the cvar is made in MAT_Init). 'mat print' shows the light as
+   q3map2_light. */
+#define Q3MAP2_AREA_LIGHT   (3.f * 0.25f)   // formFactorValueScale x areaScale (q3map2.h)
+#define Q3_POLY_LIGHT_COS   0.8f            // the mean root of a polygon light's cosine (light_lists.h)
+
+static cvar_t* cvar_pt_q3_surfacelight;
+
+// the mean of an image's pixels as its file holds them, 0..1 a channel and not
+// decoded (q3map2 LoadShaderImages); false when there is no such picture
+static bool q3_image_mean(const char* name, imagetype_t type, imageflags_t flags, vec3_t out)
+{
+	char path[MAX_IMAGE_PATH];
+
+	if (!name || !name[0] || !Q3Shader_ResolveImage(name, path, sizeof(path)))
+		return false;
+	// as the stages find theirs (q3_stage_image): the same image when one draws it
+	const image_t* image = IMG_FindFile(path, type, flags | IF_SRGB);
+	if (!image || image == R_NOTEXTURE || !image->pix_data || image->pixel_format != PF_R8G8B8A8_UNORM)
+		return false;
+	const int count = image->upload_width * image->upload_height;
+	if (count <= 0)
+		return false;
+
+	double sum[3] = { 0.0, 0.0, 0.0 };
+	const byte* p = image->pix_data;
+	for (int i = 0; i < count; i++, p += 4)
+	{
+		sum[0] += p[0];
+		sum[1] += p[1];
+		sum[2] += p[2];
+	}
+	for (int k = 0; k < 3; k++)
+		out[k] = (float)(sum[k] / (255.0 * count));
+	return true;
+}
+
+static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imageflags_t flags)
+{
+	if (!cvar_pt_q3_surfacelight)
+		cvar_pt_q3_surfacelight = Cvar_Get("pt_q3_surfacelight", "1", 0);
+	const float share = cvar_pt_q3_surfacelight->value;
+	if (!(share > 0.f) || q3->deform_autosprite)
+		return;
+
+	// its colour, in q3map2's order (the console's 'q3shader <name>' lists what
+	// the script gives for it)
+	vec3_t rgb = { 1.f, 1.f, 1.f };
+	if (q3->has_light_rgb)
+		VectorCopy(q3->light_rgb, rgb);
+	else
+	{
+		const char* tries[4] = {
+			q3->light_image[0] ? q3->light_image : q3->light_stage_image,     // its light image
+			q3->editor_image,                                                   // else its shader image:
+			q3->name,
+			!q3->implicit ? NULL : q3->implicit_map[0] ? q3->implicit_map : q3->name,
+		};
+		for (int i = 0; i < 4; i++)
+		{
+			vec3_t mean;
+			if (!q3_image_mean(tries[i], IT_WALL, flags, mean))     // (a world face's: apply_q3_shader)
+				continue;
+			const float peak = max(mean[0], max(mean[1], mean[2]));
+			if (peak > 0.f)
+				VectorScale(mean, 1.f / peak, rgb);
+			break;
+		}
+	}
+
+	// as light, as the map's lamps' colour is (client et_colour_as_light)
+	const float curve = Cvar_VariableValue("pt_q3_light_curve");
+	if (curve > 0.f && Cvar_VariableValue("pt_q3_light_compose") > 0.f)
+		for (int k = 0; k < 3; k++)
+			rgb[k] = powf(max(rgb[k], 0.f), curve);
+
+	// (and in the units the map's lamps are, as the client takes them)
+	float sun_scale = Cvar_VariableValue("pt_q3_sun_scale");
+	if (sun_scale <= 0.f)
+		sun_scale = 0.05f;
+	const float radiance = q3->surface_light * Q3MAP2_AREA_LIGHT / (Q3_POLY_LIGHT_COS * (float)M_PI) * sun_scale * share;
+
+	VectorScale(rgb, radiance, mat->q3_cast_rgb);
+	mat->q3_cast = true;
 }
 
 static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype_t type, imageflags_t flags)
@@ -3810,6 +3983,9 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	// q3map_surfacelight is the map author saying "this lights the room"
 	if (!MAT_SPECIFIED(mat, MAT_IS_LIGHT) && q3->surface_light > 0 && !q3->sky && !q3->portal)
 		mat->flags |= MATERIAL_FLAG_LIGHT;
+	// (how that light is cast is settled below, again at every reload: THE
+	// LIGHT ITS COMPILER CAST)
+	mat->q3_cast = false;
 
 	/* EVERY GLOW IS A LIGHT (Matt, 2026-11-16: "Every emissive should be a real
 	   light source", with "an emissive_factor and default_radiance that I can
@@ -3858,6 +4034,12 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		{
 			mat->emissive_factor = 1.f / mat->default_radiance;
 			mat->light_factor = mat->default_radiance;
+
+			// ... and on an Enemy Territory map the light cast is the one its
+			// compiler cast (THE LIGHT ITS COMPILER CAST), unless the entry
+			// swaps the glow
+			if (BSP_Q3_IsEnemyTerritory() && !MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
+				q3_compiler_light(mat, q3, flags);
 		}
 	}
 
@@ -6564,6 +6746,11 @@ void MAT_Print(pbr_material_t const * mat)
 		print_field("    tint %g,%g,%g   (its glow recoloured to this; 1,1,1 = as drawn)\n",
 			mat->tint[0], mat->tint[1], mat->tint[2]);
 	print_field("    light_factor %f   (the light it casts only)\n", mat->light_factor);
+	// an Enemy Territory surface light's (THE LIGHT ITS COMPILER CAST)
+	if (mat->q3_cast)
+		print_field("    q3map2_light %g,%g,%g   (not a setting: the light it casts, from the whole face, as the map's"
+			" compiler cast it - x emissive_factor x light_factor; pt_q3_surfacelight)\n",
+			mat->q3_cast_rgb[0], mat->q3_cast_rgb[1], mat->q3_cast_rgb[2]);
 	// the faces of a model file drawn with this (SPLIT FACES)
 	if (mat->split_faces)
 	{

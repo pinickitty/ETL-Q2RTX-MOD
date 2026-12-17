@@ -3447,15 +3447,19 @@ collect_light_polys(bsp_mesh_t *wm, bsp_t *bsp, int model_idx, int* num_lights, 
 		   for each light poly. The emissive image only says where on a tile the
 		   glow is - and when it moves, or there is more than one (a pulse
 		   sweeping along a trim over a glow), it does not say that either, so
-		   the whole face is the light. */
-		const bool q3_glow = material->q3_program != 0;
+		   the whole face is the light.
+		   An Enemy Territory surface light cast as its compiler cast it
+		   (material.c THE LIGHT ITS COMPILER CAST, pt_q3_surfacelight) is no
+		   glow: one colour, from the whole face, as q3map2's area lights. */
+		const bool compiler_light = material->q3_cast;
+		const bool q3_glow = material->q3_program != 0 && !compiler_light;
 
 		if (!collect_frames_emissive_info(material, &entire_texture_emissive, min_light_texcoord, max_light_texcoord, light_color))
 		{
 			// This algorithm relies on information from the emissive texture,
 			// specifically the extents of the emissive pixels in that texture.
 			// Ignore surfaces that don't have an emissive texture attached.
-			if (!q3_glow)
+			if (!q3_glow && !compiler_light)
 				continue;
 			entire_texture_emissive = true;
 			VectorClear(light_color);
@@ -3478,6 +3482,15 @@ collect_light_polys(bsp_mesh_t *wm, bsp_t *bsp, int model_idx, int* num_lights, 
 		float emissive_factor = compute_emissive(texinfo, material);
 		if(emissive_factor == 0)
 			continue;
+
+		/* ... whose light is the material's q3_cast_rgb (light.color = light_color
+		   x emissive_factor below; copy_light then x emissive_factor x light_factor,
+		   1 / R x R), from every part of the face */
+		if (compiler_light)
+		{
+			entire_texture_emissive = true;
+			VectorScale(material->q3_cast_rgb, 1.f / emissive_factor, light_color);
+		}
 
 		int light_style = material_light_style(material, surf);
 		// a Doom 3 light's fixture shines as its light is lit now (LIVE LIGHTS)

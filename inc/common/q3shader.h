@@ -223,6 +223,17 @@ typedef struct q3shader_s {
 
     float       surface_light;      // q3map_surfacelight
     char        light_image[MAX_QPATH];
+    // What the compiler (q3map2, shaders.c LoadShaderImages) took the colour of
+    // that light from, for vkpt material.c THE LIGHT ITS COMPILER CAST:
+    // q3map_lightRGB with its brightest channel 1, as the compiler keeps it
+    // (all 0 is white); qer_editorimage, the editor's picture of the shader; and
+    // the image q3map2 "deduces" from the stages - the first one a stage draws,
+    // taken only while no qer_editorimage, q3map_lightimage or implicit* line
+    // has come before it in the script.
+    bool        has_light_rgb;
+    vec3_t      light_rgb;
+    char        editor_image[MAX_QPATH];
+    char        light_stage_image[MAX_QPATH];
 
     bool        has_sun;            // q3map_sun
     vec3_t      sun_color;          // normalised

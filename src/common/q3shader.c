@@ -1208,6 +1208,23 @@ void Q3Shader_MoveOffset(const q3deform_t *deforms, int num_deforms, float time,
     }
 }
 
+/* The image q3map2 takes a surface light's colour from when the script names
+   none (shaders.c ParseShaderFile, "digest any images"; vkpt material.c THE
+   LIGHT ITS COMPILER CAST): the first a stage draws - map, clampMap, animMap's
+   first frame - never $lightmap, $whiteimage or *white, and only while the
+   script has given no qer_editorimage, q3map_lightimage or implicit* line yet.
+   The compiler reads the script in order, so a qer_editorimage after the
+   stages comes too late to stop it. (Its mapComp, which is skipped here, it
+   would take as well: no surface light seen so far draws one.) */
+static void note_light_stage_image(q3shader_t *s, const q3stage_t *st)
+{
+    if (s->light_stage_image[0] || s->editor_image[0] || s->light_image[0] || s->implicit)
+        return;
+    if (st->lightmap || st->white || st->video || !st->map[0] || st->map[0] == '$' || st->map[0] == '*')
+        return;
+    Q_strlcpy(s->light_stage_image, st->map, sizeof(s->light_stage_image));
+}
+
 static q3shader_t *parse_shader(const q3entry_t *e)
 {
     q3shader_t *s = Z_TagMallocz(sizeof(*s), TAG_GENERAL);
@@ -1237,6 +1254,7 @@ static q3shader_t *parse_shader(const q3entry_t *e)
         if (!strcmp(tok, "{")) {
             if (s->num_stages < Q3S_MAX_STAGES) {
                 parse_stage(s, &s->stages[s->num_stages], &text);
+                note_light_stage_image(s, &s->stages[s->num_stages]);
                 s->num_stages++;
             } else {
                 skip_braced_section(&text, 1);
@@ -1252,6 +1270,23 @@ static q3shader_t *parse_shader(const q3entry_t *e)
         } else if (!Q_stricmp(tok, "q3map_lightimage")) {
             tok = q3_parse(&text, false);
             Q_strlcpy(s->light_image, tok, sizeof(s->light_image));
+        } else if (!Q_stricmp(tok, "q3map_lightrgb")) {
+            // the colour its light is cast in, whatever its pictures are
+            // (vkpt material.c THE LIGHT ITS COMPILER CAST): q3map2 keeps it
+            // with its brightest channel 1 (ColorNormalize), and all 0 as white
+            vec3_t c;
+            c[0] = parse_float(&text);
+            c[1] = parse_float(&text);
+            c[2] = parse_float(&text);
+            const float peak = max(c[0], max(c[1], c[2]));
+            if (peak > 0.f)
+                VectorScale(c, 1.f / peak, s->light_rgb);
+            else
+                VectorSet(s->light_rgb, 1.f, 1.f, 1.f);
+            s->has_light_rgb = true;
+        } else if (!Q_stricmp(tok, "qer_editorimage")) {
+            tok = q3_parse(&text, false);
+            Q_strlcpy(s->editor_image, tok, sizeof(s->editor_image));
         } else if (!Q_stricmp(tok, "q3map_sun") || !Q_stricmp(tok, "q3map_sunext")) {
             // q3map_sunExt is q3map_sun with two more numbers. An Enemy
             // Territory sky often has both - the sunExt that lit the map and a
@@ -1543,8 +1578,12 @@ static void Q3Shader_Print_f(void)
     Com_Printf("%s  (%s:%d)\n", s->name, s->file, s->line);
     Com_Printf("  surface 0x%x  contents 0x%x  trans %d  cull %d  sort %d  portal %d\n",
                s->surface_flags, s->content_flags, s->trans, s->cull, s->sort, s->portal);
-    if (s->surface_light)
+    if (s->surface_light) {
         Com_Printf("  surfacelight %g  lightimage %s\n", s->surface_light, s->light_image);
+        Com_Printf("  its light's colour (q3map2): lightRGB %s  editor image %s  first stage image %s\n",
+                   s->has_light_rgb ? va("%g %g %g", s->light_rgb[0], s->light_rgb[1], s->light_rgb[2]) : "-",
+                   s->editor_image[0] ? s->editor_image : "-", s->light_stage_image[0] ? s->light_stage_image : "-");
+    }
     if (s->sky)
         Com_Printf("  sky farbox '%s' cloudheight %g\n", s->sky_farbox, s->sky_cloud_height);
     if (s->sun_shader[0])
