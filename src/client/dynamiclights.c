@@ -174,6 +174,7 @@ typedef struct {
     char    classname[32];
     char    targetname[64];
     char    target[64];
+    char    model[16];      // a brush entity's "*N" (CL_ETBakeFill puts its lightmaps where it stands)
     vec3_t  origin;
     vec3_t  color;
     float   radius;
@@ -453,6 +454,8 @@ static bool CL_ParseEntityBlock(const char **data, entkeys_t *out)
             Q_strlcpy(out->targetname, token, sizeof(out->targetname));
         else if (!strcmp(key, "target"))
             Q_strlcpy(out->target, token, sizeof(out->target));
+        else if (!strcmp(key, "model"))
+            Q_strlcpy(out->model, token, sizeof(out->model));
         else if (!strcmp(key, "origin")) {
             if (sscanf(token, "%f %f %f", &out->origin[0], &out->origin[1], &out->origin[2]) == 3)
                 out->has_origin = true;
@@ -1148,6 +1151,7 @@ typedef struct {
     const byte *lm;             // the surface's lightmap, RGB
     int     lm_w, lm_h;
     bool    two_sided;          // the surface's shader is "cull none": its lightmap is its back's too
+    vec3_t  shift;              // what puts the surface where it stands: its brush entity's "origin" (cl_et_bake_movers)
     size_t  samples;
 } et_bake_t;
 
@@ -1172,7 +1176,7 @@ static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const
     VectorClear(nm);
     for (int i = 0; i < 3; i++) {
         for (int k = 0; k < 3; k++) {
-            p[i][k] = et_rdf(v[i] + k * 4);
+            p[i][k] = et_rdf(v[i] + k * 4) + b->shift[k];
             nm[k] += et_rdf(v[i] + 28 + k * 4);
         }
         st[i][0] = et_rdf(v[i] + 20);
@@ -1292,6 +1296,116 @@ static bool et_bake_size(et_bake_t *b, const bsp_t *bsp, int f, const float *lo,
     return *W <= 8192 && *H <= 8192;
 }
 
+/* THE BRUSH MOVERS WHERE THEY STAND (2026-12-17; cl_et_bake_movers, the
+   review's finding 3). etl_adlernest's GEFAHR double door is two script_movers,
+   brush models *59 and *75, whose entities stand at "origin" 1136 -3176 32 and
+   1136 -3160 32. The compiler keeps a brush entity that has an origin about
+   that origin - *59's surfaces are in the file at -80..-8, -156..8, -212..12 -
+   and the game draws the model at its entity's place. The gathering took
+   every surface where the file keeps it, so the door's lightmap (dark: about
+   0.3 to 0.45 of full light, the walls round it near full) went into the volume
+   beside the world's origin, where there is no door, and at the door the
+   volume knew nothing: under a fiftieth known (q3_compose.glsl), so no least
+   and no most light, and the door was lit by the trace alone, as brightly as
+   the walls - 52 46 40 where the game shows 36 32 28, +44%. Brush entities
+   get no model light either (etl.c etl_model_light), so nothing else held it.
+   So a surface of model N > 0 is gathered at its place in the file plus the
+   "origin" of the entity whose "model" is "*N". That is what the compiler did
+   before it lit them (q3map2 light.c SetEntityOrigins: the origin added to
+   the model's vertices, the angles not), so the light goes back where it was
+   made. A model no entity names is never drawn, and is left out (none on the
+   24 maps). Surfaces moved: 303 on adlernest, 704 on goldrush, 3340 on
+   fueldump (2544 of them its bridges, built, destroyed and the last man
+   standing's copies, all at one place), none on etl_ice or et_village,
+   whose brush entities have no origin. Their light no longer stretches the
+   volume toward the world's origin either: fueldump's goes from 350 x 250 x 108
+   points to 350 x 236 x 96, oasis', radar's, pirates' and erdenberg's a
+   little less; no map's spacing changes, and the points that stay are where
+   they were.
+   NOT DONE: a mover away from where it starts - an open door, a lift at the
+   top, a truck that has driven off - keeps its starting light in the volume
+   and finds what the world has where it went; and the world's surfaces in a
+   cell with a mover's place share its light. The lightmap read per surface
+   (the review's plan, entry 17) ends both. A mover the map turns when it
+   spawns ("angles" on a script_mover or a pendulum; a door's "angle" is only
+   the way it opens) goes in unturned, as the compiler lit it: pirates' buoy
+   (a pendulum, "angles" 2 10 0) is the only one with lit surfaces.
+     0  where the file keeps them, as before
+     1  at their entities' places (the default)
+     2  the same, and what the game does not draw when the map starts left
+        out (et_bake_drawn_at_start): a constructible not yet built, the
+        stages kept for one, a script_mover waiting for its script. 1 gathers
+        them where they will stand, as the light of a constructible without an
+        origin always was (etl_ice's guard tower), so the world's surfaces in
+        their cells share it while nothing stands there yet; 2 leaves them to
+        the trace alone once built. 2144 surfaces on fueldump, 408 on
+        goldrush, 387 on venice, 171 on etl_ice. (What a map's script
+        removes when it starts is not known here: fueldump's last man
+        standing bridges stay in at 2.)
+   Read when the map loads. */
+static cvar_t *cl_et_bake_movers;
+
+typedef struct {
+    vec3_t  shift;              // its brush entity's "origin": added to the surface's vertices
+    bool    left_out;           // not gathered: its model is named by no entity, or not drawn yet (2)
+} et_bake_place_t;
+
+// would Enemy Territory's game draw brush entity (ent) when the map starts? (etlegacy src/game)
+static bool et_bake_drawn_at_start(const entkeys_t *ent)
+{
+    // a constructible's stage, kept for it and never drawn itself (g_mover.c SP_func_brushmodel)
+    if (!strcmp(ent->classname, "func_brushmodel"))
+        return false;
+    // no model until it is built, unless spawnflag 1, CONSTRUCTIBLE_START_BUILT (g_mover.c SP_func_constructible)
+    if (!strcmp(ent->classname, "func_constructible"))
+        return (ent->spawnflags & 1) != 0;
+    // spawnflag 1, TRIGGERSPAWN: unlinked until its script spawns it (g_script.c SP_script_mover)
+    if (!strcmp(ent->classname, "script_mover"))
+        return !(ent->spawnflags & 1);
+    return true;
+}
+
+// where each surface of the file is gathered (lump 7, the models: 40 bytes, first surface at 24, count at 28)
+static void et_bake_place_models(const bsp_t *bsp, const byte *file, const int *ofs, const int *len, int num_surfaces,
+                                 et_bake_place_t *place)
+{
+    const int num_models = len[7] / 40;
+    const char *data;
+    entkeys_t ent;
+
+    if (cl_et_bake_movers->integer <= 0 || !bsp->entitystring)
+        return;
+    // a model's surfaces are left out until an entity names it
+    for (int m = 1; m < num_models; m++) {
+        const int first = et_rdi(file + ofs[7] + (size_t)m * 40 + 24), count = et_rdi(file + ofs[7] + (size_t)m * 40 + 28);
+
+        if (first < 0 || count < 0 || first > num_surfaces - count)
+            continue;
+        for (int s = first; s < first + count; s++)
+            place[s].left_out = true;
+    }
+    // (an entity naming a model another already named moves it again, as the compiler's did)
+    data = bsp->entitystring;
+    while (CL_ParseEntityBlock(&data, &ent)) {
+        const int m = ent.model[0] == '*' ? atoi(ent.model + 1) : 0;
+
+        if (m <= 0 || m >= num_models)
+            continue;
+        const int first = et_rdi(file + ofs[7] + (size_t)m * 40 + 24), count = et_rdi(file + ofs[7] + (size_t)m * 40 + 28);
+        const bool left_out = cl_et_bake_movers->integer >= 2 && !et_bake_drawn_at_start(&ent);
+
+        if (first < 0 || count < 0 || first > num_surfaces - count)
+            continue;
+        for (int s = first; s < first + count; s++) {
+            if (ent.has_origin)
+                VectorCopy(ent.origin, place[s].shift);
+            else
+                VectorClear(place[s].shift);
+            place[s].left_out = left_out;
+        }
+    }
+}
+
 static void CL_ETBakeFill(const bsp_t *bsp)
 {
     static int serial;
@@ -1307,6 +1421,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         cl_et_bake_fill_points = Cvar_Get("cl_et_bake_fill_points", "8", 0);
         cl_et_bake_fill_all = Cvar_Get("cl_et_bake_fill_all", "1", 0);
         cl_et_bake_two_sided = Cvar_Get("cl_et_bake_two_sided", "1", 0);
+        cl_et_bake_movers = Cvar_Get("cl_et_bake_movers", "1", 0);
     }
     // the shaders of the file that are drawn on both faces (looked up once, not six times)
     bool two_sided_shader[4096] = { false };
@@ -1330,9 +1445,14 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         FS_FreeFile(file);
         return;
     }
-    // lumps: 1 shaders (72 bytes), 10 vertices (44), 11 indexes (4), 13 surfaces (104), 14 lightmaps (128 x 128 x 3)
+    // lumps: 1 shaders (72 bytes), 7 models (40), 10 vertices (44), 11 indexes (4), 13 surfaces (104), 14 lightmaps (128 x 128 x 3)
     const int num_shaders = len[1] / 72, num_verts = len[10] / 44, num_indexes = len[11] / 4, num_surfaces = len[13] / 104;
     const int internal = len[14] / (128 * 128 * 3);
+
+    // the brush models where their entities stand (cl_et_bake_movers)
+    et_bake_place_t *place = Z_Mallocz((size_t)num_surfaces * sizeof(*place));
+    et_bake_place_models(bsp, file, ofs, len, num_surfaces, place);
+    int placed = 0, left = 0;
 
     // where the lit surfaces are
     vec3_t lo = { FLT_MAX, FLT_MAX, FLT_MAX }, hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
@@ -1341,10 +1461,16 @@ static void CL_ETBakeFill(const bsp_t *bsp)
 
         if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts))
             continue;
+        if (place[s].left_out) {
+            left++;
+            continue;
+        }
+        if (place[s].shift[0] || place[s].shift[1] || place[s].shift[2])
+            placed++;
         const byte *v = file + ofs[10] + (size_t)et_rdi(sf + 12) * 44;
         for (int i = et_rdi(sf + 16); i > 0; i--, v += 44)
             for (int k = 0; k < 3; k++) {
-                const float at = et_rdf(v + k * 4);
+                const float at = et_rdf(v + k * 4) + place[s].shift[k];
 
                 if (fabsf(at) < 131072.f) { // (a number, and in a map)
                     lo[k] = min(lo[k], at);
@@ -1359,6 +1485,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     while (fine && !et_bake_size(&b, bsp, fine, NULL, NULL, (double)most, &layers_x, &W, &H))
         fine--;
     if (!fine) {
+        Z_Free(place);
         FS_FreeFile(file);
         return;
     }
@@ -1408,7 +1535,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         const int first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16), first_index = et_rdi(sf + 20), nindexes = et_rdi(sf + 24);
         const int lm = et_rdi(sf + 28);
 
-        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts))
+        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts) || place[s].left_out)
             continue;
 
         if (lm < 0) {
@@ -1436,6 +1563,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         }
 
         b.two_sided = shader < (int)q_countof(two_sided_shader) && two_sided_shader[shader];
+        VectorCopy(place[s].shift, b.shift);
         const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
         if (type == 2) {
             // a curve: its control points, as a mesh
@@ -1485,6 +1613,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     }
     }
     Z_Free(b.acc);
+    Z_Free(place);
     FS_FreeFile(file);
     for (int i = 0; i < ET_BAKE_MAX_LIGHTMAPS; i++)
         if (lms[i])
@@ -1497,6 +1626,9 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     Com_Printf("Enemy Territory map: its lightmaps as fill light, %d surfaces of %d lightmaps and %d lit at their corners, %u places "
                "sampled, into %d x %d x %d points %.0f apart, six %d x %d pictures, %u point-ways known\n",
                used - corners, pictures, corners, (unsigned)b.samples, b.nb[0], b.nb[1], b.nb[2], spacing[0], W, H, (unsigned)known);
+    if (cl_et_bake_movers->integer > 0)
+        Com_Printf("Enemy Territory map: brush models' lightmaps where their entities stand (cl_et_bake_movers %d), %d lit surfaces "
+                   "moved there, %d left out\n", cl_et_bake_movers->integer, placed, left);
 }
 
 static void CL_ETGridLamps(void)
