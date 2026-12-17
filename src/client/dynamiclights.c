@@ -1247,6 +1247,118 @@ static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const
             }
 }
 
+/* A CURVE WHERE IT IS DRAWN (cl_et_bake_curves, 2026-12-17). A curve went in
+   by its control points, as a mesh of them - what the map file keeps of it.
+   The game draws something else: each 3 x 3 piece of the net as the curved
+   sheet through it (common bsp_q3.c tessellate_patch, as ET's own renderer),
+   and the two can be far apart. et_mor's balcony ledge has corner pieces of
+   textures/morocco/wall_orange (surfaces 628, 631, 634) whose nine points are
+   seven on one corner and two others: the mesh of them is eight triangles of
+   no area, so not one of the 4270 square units of ledge each draws went in;
+   and the 8-unit strip of tobruk_wall_base7 along their rim (639, 630, 633)
+   is drawn up to 40 units - two points of the volume - from its net, whose
+   middle row is the corner the arc rounds off. Where nothing was gathered
+   the trace alone lit the ledge, at 1.21 of the game's light against 0.88
+   where the faces beside it had put their light in, with a hard step
+   between. Of the 7278 lit curves on the 24 maps, 1490 had less than half
+   of what they draw in their mesh (warbell 332, et_mor 297, goldrush 234,
+   venice 163), and all the meshes together are 14 in a hundred larger than
+   their curves: a mesh stands off a bent curve by half of how far its
+   middle points stray.
+
+   So each piece is cut as the renderer cuts it: into steps that keep the
+   cut within a unit of the curve (a span whose middle point is d from
+   halfway between its ends needs sqrt(d / 2) steps for that: bsp_q3.c
+   span_steps), at most 16 a span, and every point of the cut is the curve's
+   own - where it is, its place in the lightmap, its normal and its corner
+   light, weighed as the game weighs them. Those triangles go in as a face's
+   do, with all a face's rules (et_bake_triangle). The bounds of the lit
+   surfaces (CL_ETBakeFill) stay those of the control points: a curve lies
+   inside its net's. 0 = the control points, as before. */
+static cvar_t *cl_et_bake_curves;
+
+#define ET_BAKE_CURVE_STEPS     16      // the most a span is cut into
+#define ET_BAKE_CURVE_ERROR     1.f     // how far, in units, the cut may stray from the curve
+
+static inline void et_wrf(byte *p, float v)
+{
+    v = LittleFloat(v);
+    memcpy(p, &v, 4);
+}
+
+// how far the middle one of three control points (a span of a curve) is from halfway between the other two
+static float et_curve_bend(const byte *a, const byte *b, const byte *c)
+{
+    vec3_t d;
+
+    for (int k = 0; k < 3; k++)
+        d[k] = et_rdf(b + k * 4) - 0.5f * (et_rdf(a + k * 4) + et_rdf(c + k * 4));
+    return VectorLength(d);
+}
+
+// the steps a span is cut into: the curve's own bend off its chord is half the middle point's
+static int et_curve_steps(float bend)
+{
+    const float n = ceilf(sqrtf(max(bend, 0.f) * (0.5f / ET_BAKE_CURVE_ERROR)));
+
+    return n < 1.f ? 1 : n >= (float)ET_BAKE_CURVE_STEPS ? ET_BAKE_CURVE_STEPS : (int)n;
+}
+
+/* One 3 x 3 piece of a curve, its first control point at `piece` and its
+   rows `row` bytes apart, cut as it is drawn and gathered: the points of the
+   cut are written as drawverts of the file (44 bytes: xyz, st, lightmap st,
+   normal, colour), so that et_bake_triangle reads them as it reads a face's. */
+static void et_bake_curve_piece(et_bake_t *b, const byte *piece, size_t row)
+{
+    byte grid[(ET_BAKE_CURVE_STEPS + 1) * (ET_BAKE_CURVE_STEPS + 1) * 44];
+    float bend_u = 0.f, bend_v = 0.f;
+
+    // (how finely is decided by the bend of the three rows one way and of the three columns the other)
+    for (int i = 0; i < 3; i++) {
+        const float u = et_curve_bend(piece + i * row, piece + i * row + 44, piece + i * row + 88);
+        const float v = et_curve_bend(piece + i * 44, piece + i * 44 + row, piece + i * 44 + 2 * row);
+
+        bend_u = max(bend_u, u);
+        bend_v = max(bend_v, v);
+    }
+    const int nu = et_curve_steps(bend_u), nv = et_curve_steps(bend_v);
+    const size_t down = (size_t)(nu + 1) * 44;
+
+    for (int r = 0; r <= nv; r++) {
+        const float t = (float)r / nv, wv[3] = { (1.f - t) * (1.f - t), 2.f * t * (1.f - t), t * t };
+
+        for (int c = 0; c <= nu; c++) {
+            const float s = (float)c / nu, wu[3] = { (1.f - s) * (1.f - s), 2.f * s * (1.f - s), s * s };
+            float f[10] = { 0.f }, colour[4] = { 0.f };
+            byte *out = grid + r * down + (size_t)c * 44;
+
+            // the biquadratic Bezier of all ten numbers and the colour (the game's LerpDrawVert, all at once)
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++) {
+                    const byte *cp = piece + i * row + j * 44;
+                    const float w = wv[i] * wu[j];
+
+                    for (int k = 0; k < 10; k++)
+                        f[k] += w * et_rdf(cp + k * 4);
+                    for (int k = 0; k < 4; k++)
+                        colour[k] += w * cp[40 + k];
+                }
+            VectorNormalize(f + 7);
+            for (int k = 0; k < 10; k++)
+                et_wrf(out + k * 4, f[k]);
+            for (int k = 0; k < 4; k++)
+                out[40 + k] = (byte)(colour[k] + 0.5f);
+        }
+    }
+    for (int r = 0; r < nv; r++)
+        for (int c = 0; c < nu; c++) {
+            const byte *q = grid + r * down + (size_t)c * 44;
+
+            et_bake_triangle(b, q, q + 44, q + down);
+            et_bake_triangle(b, q + 44, q + down + 44, q + down);
+        }
+}
+
 #define ET_BAKE_MAX_LIGHTMAPS 256
 
 // a surface of the file (104 bytes) with the compiler's light on it: 1 a flat face, 2 a curve, 3 triangles
@@ -1422,6 +1534,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         cl_et_bake_fill_all = Cvar_Get("cl_et_bake_fill_all", "1", 0);
         cl_et_bake_two_sided = Cvar_Get("cl_et_bake_two_sided", "1", 0);
         cl_et_bake_movers = Cvar_Get("cl_et_bake_movers", "1", 0);
+        cl_et_bake_curves = Cvar_Get("cl_et_bake_curves", "1", 0);
     }
     // the shaders of the file that are drawn on both faces (looked up once, not six times)
     bool two_sided_shader[4096] = { false };
@@ -1519,7 +1632,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         memmove(base + 5, base + 8, strlen(base + 8) + 1);
 
     b.acc = Z_Malloc(b.n * 4 * sizeof(float));
-    int used = 0, pictures = 0, corners = 0;
+    int used = 0, pictures = 0, corners = 0, curves = 0;
     // the layers side by side, as the light grid's are; a way with a fiftieth of a cell's face of surface counts
     const float least = 0.02f / (b.inv[0] * b.inv[1]);
     qhandle_t images[6];
@@ -1566,16 +1679,25 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         VectorCopy(place[s].shift, b.shift);
         const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
         if (type == 2) {
-            // a curve: its control points, as a mesh
             const int pw = et_rdi(sf + 96), ph = et_rdi(sf + 100);
             if (pw < 2 || ph < 2 || (int64_t)pw * ph > nverts)
                 continue;
-            for (int y = 0; y + 1 < ph; y++)
-                for (int x = 0; x + 1 < pw; x++) {
-                    const byte *q = verts + (size_t)(y * pw + x) * 44;
-                    et_bake_triangle(&b, q, q + 44, q + (size_t)pw * 44);
-                    et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
-                }
+            if (cl_et_bake_curves->integer && pw >= 3 && ph >= 3 && (pw & 1) && (ph & 1)) {
+                // a curve: where it is drawn, three by three control points at a time
+                for (int y = 0; y + 2 < ph; y += 2)
+                    for (int x = 0; x + 2 < pw; x += 2)
+                        et_bake_curve_piece(&b, verts + ((size_t)y * pw + x) * 44, (size_t)pw * 44);
+                if (!d)
+                    curves++;
+            } else {
+                // a curve by its control points, as a mesh (cl_et_bake_curves 0, or a net the game does not draw)
+                for (int y = 0; y + 1 < ph; y++)
+                    for (int x = 0; x + 1 < pw; x++) {
+                        const byte *q = verts + (size_t)(y * pw + x) * 44;
+                        et_bake_triangle(&b, q, q + 44, q + (size_t)pw * 44);
+                        et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
+                    }
+            }
         } else {
             if (first_index < 0 || nindexes < 3 || first_index > num_indexes - nindexes)
                 continue;
@@ -1623,9 +1745,11 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     for (int k = 0; k < 3; k++)
         spacing[k] = 1.f / b.inv[k];
     R_SetLightBakeFill(images, b.org, spacing, b.nb, layers_x);
-    Com_Printf("Enemy Territory map: its lightmaps as fill light, %d surfaces of %d lightmaps and %d lit at their corners, %u places "
-               "sampled, into %d x %d x %d points %.0f apart, six %d x %d pictures, %u point-ways known\n",
-               used - corners, pictures, corners, (unsigned)b.samples, b.nb[0], b.nb[1], b.nb[2], spacing[0], W, H, (unsigned)known);
+    Com_Printf("Enemy Territory map: its lightmaps as fill light, %d surfaces of %d lightmaps and %d lit at their corners "
+               "(%d curves where they are drawn), %u places sampled, into %d x %d x %d points %.0f apart, six %d x %d pictures, "
+               "%u point-ways known\n",
+               used - corners, pictures, corners, curves, (unsigned)b.samples, b.nb[0], b.nb[1], b.nb[2], spacing[0], W, H,
+               (unsigned)known);
     if (cl_et_bake_movers->integer > 0)
         Com_Printf("Enemy Territory map: brush models' lightmaps where their entities stand (cl_et_bake_movers %d), %d lit surfaces "
                    "moved there, %d left out\n", cl_et_bake_movers->integer, placed, left);
