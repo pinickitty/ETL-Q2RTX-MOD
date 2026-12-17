@@ -891,6 +891,16 @@ void V_RenderView(void)
         cl.refdef.rdflags = (cl.refdef.rdflags & ~RDF_UNDERWATER) | (under ? RDF_UNDERWATER : 0);
         Vector4Clear(cl.refdef.blend);
     }
+    /* ...NOR IS ENEMY TERRITORY'S (2026-12-17). In ET's real game the view is
+       ET's camera, and whether it is under water is ET's flag, which
+       CL_ETL_FixRefdef has put in cl.refdef.rdflags. Our own server's stand-in
+       player is wherever it spawned - on battery now and then a spawn in the
+       sea, where it drowned ("sank like a rock") and the whole picture went dark
+       and teal under MEDIUM_WATER: one start in three (pictures/rg_batx2), the
+       same for whoever plays it. */
+    else if (CL_ETL_Active()) {
+        waterLevel = (cl.refdef.rdflags & RDF_UNDERWATER) ? 3 : 0;
+    }
 
     CPUPROF_END(VIEW_PREP);
 
