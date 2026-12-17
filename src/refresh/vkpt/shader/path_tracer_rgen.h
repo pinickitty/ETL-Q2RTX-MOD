@@ -3091,7 +3091,10 @@ get_material(
 	vec3 q3_albedo, q3_emission;
 	float q3_alpha;
 	// alphaGen vertex: the map's vertex alpha here (1 - custom_w, bsp_mesh.c; below 0 it is a decal's light, next)
-	q3_vertex_alpha = 1.0 - clamp(dot(triangle.custom_w, bary), 0.0, 1.0);
+	q3_vertex_alpha = q3_corner_vertex_alpha(dot(triangle.custom_w, bary));
+	// ... and from 2 up a pane's own light, which its Q3P_STAGE_CORNER_LIGHT stages are
+	// drawn by (THE CORNER CHANNEL, constants.h; bsp_q3.c A PANE BY THE GAME'S CORNER LIGHT)
+	q3_corner_light = q3_corner_pane_light(dot(triangle.custom_w, bary));
 	bool q3_program = q3_program_material(triangle.material_id, triangle.positions * bary,
 		tex_coord, tex_coord_x, tex_coord_y, mip_level, normalize(triangle.normals * bary),
 		ray_direction, minfo.base_texture, false, q3_albedo, q3_emission, q3_alpha);

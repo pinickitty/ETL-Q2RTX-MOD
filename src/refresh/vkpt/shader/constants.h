@@ -139,6 +139,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_STAGE_GLOW          0x0400  // the .mat entry's texture_emissive is this stage's image: what shows of it, fully lit, is emitted too
 #define Q3P_STAGE_VERTEX_ALPHA  0x0800  // alphaGen vertex: alpha x the map's vertex alpha at the hit (q3_vertex_alpha)
 #define Q3P_STAGE_ONE_MINUS_VERTEX_ALPHA 0x1000 // alphaGen oneMinusVertex
+#define Q3P_STAGE_CORNER_LIGHT  0x2000  // LIT, but where the hit carries a pane's own light (q3_corner_light): its image x that, unlit
 
 // stage word 1: source factor, destination factor (Q3BF_* in q3shader.h), alpha
 // test; top 16 bits stage<N>_emissive_factor as a half float (0 = none)
@@ -154,6 +155,27 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_BF_SRC_COLOR            9
 #define Q3P_BF_ONE_MINUS_SRC_COLOR  10
 #define Q3P_BF_SRC_ALPHA_SATURATE   11
+
+/* THE CORNER CHANNEL (bsp_mesh.c create_poly corner_fade, Triangle.custom_w):
+   one half float at each corner of a world or brush-model triangle, blended
+   across it as any vertex value is. Its range says what it holds - one kind
+   to a face, so the blend never mixes two:
+     0 .. 1     1 - the map's vertex alpha (alphaGen vertex: Team Arena's
+                terrain), and 0 on every other face
+     -1 .. 0    an Enemy Territory decal's share of the light under it, - 1
+                (bsp_q3.c A DECAL'S OWN LIGHT)
+     2 .. 3     an Enemy Territory pane's own light L as the game shows it,
+                0..1, held as Q3_CORNER_PANE + L (bsp_q3.c A PANE BY THE GAME'S
+                CORNER LIGHT; q3_stages.glsl q3_corner_pane_light)
+   Below -1.5 is left for the own light of what else the game lights at its
+   corners alone - vertex-lit cut-outs, the tufts of foliage - which compose
+   reads back through the visibility buffer: a pane is see-through, and its
+   light belongs to what the pane itself shows, so it stays out of their way
+   up here. Half a unit or more between each two, so that half floats (steps
+   of a 512th from 2 to 4, finer than the byte the light was kept in) never
+   carry one into the next. */
+#define Q3_CORNER_PANE          2.0     // a pane's light L is held as this + L
+#define Q3_CORNER_PANE_MIN      1.5     // ... at or above this
 
 /* QUAKE III SKY CLOUD LAYERS (q3stages.c vkpt_q3_sky_upload, q3_sky.glsl): the
    sky shader's cloud stages, in global_ubo.q3_sky_layers, Q3_SKY_LAYER_VEC4S

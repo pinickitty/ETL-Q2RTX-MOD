@@ -235,6 +235,10 @@ vec3 bounce_transparent_glow(Ray ray, float cone_base, float cone_spread, out fl
 
 			vec3 q3_albedo;
 			float q3_alpha;
+			// not a pane's own light (q3_corner_light, q3_stages.glsl): what a
+			// window shows by the game's baked light is its look, not a light it
+			// casts into the room - and the last hit's must not be left standing
+			q3_corner_light = -1.0;
 			// only the glow is wanted here: no vertex alpha (alphaGen vertex
 			// blends Team Arena's terrain, which does not glow), and no value
 			// held over the call (local memory, 11-21)

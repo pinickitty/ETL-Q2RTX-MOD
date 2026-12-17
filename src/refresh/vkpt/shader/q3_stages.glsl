@@ -51,6 +51,29 @@ colour and texture-coordinate matrices; what is left here depends on the hit.
 // opaque. primary_rays / reflect_refract take it as the triangle's alpha.
 float q3_surface_alpha = -1.0;
 
+/* An Enemy Territory pane's own light at this hit, as the game shows it, 0..1
+   - blended from the triangle's corners (Triangle.custom_w, THE CORNER CHANNEL
+   in constants.h; bsp_q3.c A PANE BY THE GAME'S CORNER LIGHT) - or -1 where
+   the face carries none. Set by the caller before q3_program_material, as
+   q3_vertex_alpha is. A Q3P_STAGE_CORNER_LIGHT stage (rgbGen vertex or
+   exactVertex, or an implicit shader's, on a see-through surface drawn by its
+   stages) is then drawn as the game draws it: its image times this light, in
+   the picture's own numbers, as what the surface gives off - lit by no light
+   of ours. Where it is -1 the stage is lit by ours, as before. */
+float q3_corner_light = -1.0;
+
+// THE CORNER CHANNEL's value at a hit, `w`: a pane's own light there, or -1
+float q3_corner_pane_light(float w)
+{
+	return w >= Q3_CORNER_PANE_MIN ? clamp(w - Q3_CORNER_PANE, 0.0, 1.0) : -1.0;
+}
+
+// ... and the map's vertex alpha there (q3_vertex_alpha), 1 on a pane
+float q3_corner_vertex_alpha(float w)
+{
+	return w >= Q3_CORNER_PANE_MIN ? 1.0 : 1.0 - clamp(w, 0.0, 1.0);
+}
+
 // The map's vertex alpha at this hit, set by the caller before
 // q3_program_material from the triangle's corners (Triangle.custom_w holds 1 -
 // it; bsp_mesh.c corner_fade). An alphaGen vertex stage's alpha is multiplied
@@ -460,7 +483,14 @@ bool q3_program_material(
 		// the stage as it is with no light (s0) and with one unit of it (s1)
 		vec4 s0 = vec4(rgb, a);
 		vec4 s1 = vec4(rgb, a);
-		if ((flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT)) != 0u)
+		// a pane's own light (q3_corner_light): the game multiplies the picture's
+		// numbers by the light's, and what comes of it is the same lit or not
+		if ((flags & Q3P_STAGE_CORNER_LIGHT) != 0u && q3_corner_light >= 0.0)
+		{
+			s0.rgb = srgb_to_linear(linear_to_srgb(rgb) * q3_corner_light);
+			s1.rgb = s0.rgb;
+		}
+		else if ((flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT)) != 0u)
 			s0.rgb = vec3(0);
 		else if ((flags & Q3P_STAGE_ONE_MINUS_LIT) != 0u)
 			s1.rgb = vec3(0);

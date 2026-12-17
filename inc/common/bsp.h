@@ -398,6 +398,12 @@ typedef struct bsp_s {
     int             numbases;
     mbasis_t        *bases;
 
+    // Enemy Territory maps (bsp_q3.c A PANE BY THE GAME'S CORNER LIGHT): per
+    // face (bsp->faces index), 1 where the face's corner_light, below, is no
+    // share of a light but the light itself, 0..255 = full light as the game
+    // shows it there. NULL: no face's is.
+    byte            *corner_light_shown;
+
     // Quake III maps (bsp_q3.c): each face corner's vertex alpha, 0..255,
     // indexed as the bases (firstbasis + corner) - alphaGen vertex. NULL for
     // the rest.

@@ -171,6 +171,7 @@ typedef struct {
     int                     *contents;      // Quake II CONTENTS_*
 
     q3surfrange_t           *ranges;        // per surface
+    byte                    *surfpane;      // per surface: 1 = A PANE BY THE GAME'S CORNER LIGHT, or NULL
 
     // how finely each curve span is cut (plan_patch_steps): per surface, the
     // index of its first span (u spans, then v spans) or -1, and the steps
@@ -213,6 +214,7 @@ static void free_load(q3load_t *L)
     Z_Free(L->surfvalue);
     Z_Free(L->contents);
     Z_Free(L->ranges);
+    Z_Free(L->surfpane);
     Z_Free(L->patchfirst);
     Z_Free(L->clipsteps);
     Z_Free(L->drawsteps);
@@ -1222,6 +1224,125 @@ static float shown_light(const byte *c)
     return peak > 1.0f ? mean / peak : mean;
 }
 
+/*
+A PANE BY THE GAME'S CORNER LIGHT (2026-12-17; map_et_pane_light, 1 = on,
+Enemy Territory maps only; 2 = the same but never on a decal; 0 = lit by the
+path tracer, as before).
+
+A see-through surface drawn by its stages (BSP_Q3_BlendByStages: an image
+blended over what is behind it by its own alpha) whose colour stage takes the
+map's vertex colours - "rgbGen vertex" or "exactVertex", or an implicitBlend
+shader on a face q3map2 lit at its corners (lightmapNum -3), which the game's
+SetImplicitShaderStages draws with rgbGen exactVertex - is drawn by the game as
+its image times the light baked at its corners, blended across the face, and
+nothing else: a lightmap the face may have is never drawn. The path tracer lit
+it with its own light instead, about the wall's, and in a window recess that is
+a lot more than q3map2 left at the pane's corners. caen2's and radar's windows
+(textures/miltary_wall/window_m03, implicitBlend, on the breakable brush
+entities *31 and *22) were a milky pale green, 67 and 57, where the game shows
+dark glass at 49 and 42 with the room behind it and the wall beside it alike in
+both; etl_frostbite's glass blocks (textures/windows/dam_window1_alpha, rgbGen
+vertex, corners 0.17 to 0.30 of full light where its unused lightmap has 0.50)
+were 43 where the game shows 32 (the real-game review, pictures/rg8,
+review_day/water_glass).
+
+So each corner of such a surface carries the light the game shows there -
+shown_light, four times the number, a brighter one scaled back by its strongest
+channel; one grey number a corner, as a decal's share is - and its stage is
+drawn as its image times that light, which the surface gives off, lit by no
+light of ours (q3_stages.glsl, Q3P_STAGE_CORNER_LIGHT). The light goes where a
+decal's share goes (vertlight, bsp->corner_light), the surface's triangles
+marked in bsp->corner_light_shown, and from there into the corner channel
+(bsp_mesh.c create_poly, THE CORNER CHANNEL in constants.h). The one rule takes
+in every such surface on the 24 maps, the game drawing them all alike:
+tramglass2 on 9 of them, safety_glass, the villwin glass, alpha_ice2's icicles
+on railgun and etl_frostbite (lighter than the game's since they were drawn by
+their stages), raid_final's posters, the iron ornaments (bel_orn_m01) - and the
+decals on faces with no lightmap to take a share of, which A DECAL'S OWN LIGHT
+cannot reach: fueldump's dirt over its snow (alphatree, cave_floorblend), the
+vents and trims of battery, radar and etl_sp_delivery. 2 leaves those decals lit
+as their walls are, in case ours and the bake part ways there. A decal on a
+lightmapped face keeps its share, under which our light still plays on it.
+
+Not a surface whose corners fade by their alpha (the channel carries that
+instead, as for the decals), not a curve (build_patch blends no light), not a
+lightingDiffuse stage (a model's light, not its corners'). A brush entity's
+faces are the world's: process_bsp_entity draws them from the world's buffer,
+so the channel goes with them.
+
+What it costs: these surfaces no longer answer to our light - a flash, a lamp
+turned on, the time of day - and where ours is darker than q3map2's bake they
+stand out brighter than what is round them. One grey light a corner, so a
+coloured bake keeps the image's own hue.
+*/
+#define Q3_LIGHTMAP_BY_VERTEX   -3  // q3map2: lit at its vertices (the game's LIGHTMAP_BY_VERTEX)
+#define Q3_LIGHTMAP_WHITEIMAGE  -2  // ... which the game's implicit shaders draw the same way
+
+static bool pane_by_corner_light(const q3shader_t *sh, int lightmapNum, int mode)
+{
+    if (!BSP_Q3_BlendByStages(sh))
+        return false;
+    if (sh->polygon_offset && (lightmapNum >= 0 || mode == 2))
+        return false;
+    if (sh->implicit)
+        return lightmapNum == Q3_LIGHTMAP_BY_VERTEX || lightmapNum == Q3_LIGHTMAP_WHITEIMAGE;
+    const q3stage_t *st = &sh->stages[sh->diffuse_stage];
+    return st->rgbgen == Q3RGB_LIGHTING && !st->rgbgen_diffuse;
+}
+
+static void build_pane_light(q3load_t *L)
+{
+    const int mode = Cvar_Get("map_et_pane_light", "2", 0)->integer;   // 2 by default: decals (polygonOffset) left out (the review, 2026-12-17)
+    const bool list = Cvar_Get("map_et_pane_light_list", "0", 0)->integer != 0;
+    int done = 0, left = 0;
+
+    if (LittleLong(L->header->version) != ET_BSPVERSION || mode <= 0)
+        return;
+
+    for (int i = 0; i < L->numsurfaces; i++) {
+        const q3dsurface_t *s = &L->surfaces[i];
+        const int shader = LittleLong(s->shaderNum), type = LittleLong(s->surfaceType), n = LittleLong(s->lightmapNum);
+        const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
+        char name[sizeof(L->shaders[0].shader) + 1];
+
+        // (1 a flat face, 3 triangles)
+        if ((type != 1 && type != 3) || shader < 0 || shader >= L->numshaders)
+            continue;
+        if (fv < 0 || nv < 3 || fv + nv > L->numverts)
+            continue;
+        memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+        name[sizeof(name) - 1] = 0;
+        if (!pane_by_corner_light(Q3Shader_Find(name), n, mode))
+            continue;
+        bool whole = true;
+        for (int k = 0; whole && k < nv; k++)
+            whole = L->verts[fv + k].color[3] == 255;
+        if (!whole) {
+            left++;
+            continue;
+        }
+
+        if (!L->vertlight) {
+            L->vertlight = Z_Malloc(sizeof(float) * L->numverts);
+            for (int k = 0; k < L->numverts; k++)
+                L->vertlight[k] = 1.0f;
+        }
+        if (!L->surfpane)
+            L->surfpane = Z_Mallocz(max(L->numsurfaces, 1));
+        for (int k = 0; k < nv; k++)
+            L->vertlight[fv + k] = shown_light(L->verts[fv + k].color);
+        L->surfpane[i] = 1;
+        done++;
+        if (list)
+            Com_Printf("  pane %s at %.0f %.0f %.0f (lightmap %d): light %.2f %.2f %.2f %.2f\n", name,
+                       L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], n,
+                       L->vertlight[fv], L->vertlight[fv + 1], L->vertlight[fv + 2], nv > 3 ? L->vertlight[fv + 3] : 0.0f);
+    }
+    if (done || left)
+        Com_Printf("Enemy Territory map: %d see-through surfaces drawn by the light at their corners, %d left lit by ours (their corners fade)\n",
+                   done, left);
+}
+
 // A x = b, n x n, positive definite; A and b are used up
 static bool solve_linear(double *A, double *b, int n)
 {
@@ -1918,6 +2039,11 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
 
 static int build_surfaces(q3load_t *L)
 {
+#if USE_REF
+    // each pane's own light at its corners, before its triangles take it
+    // (build_trisurf; after build_decal_light, which touches no pane)
+    build_pane_light(L);
+#endif
     L->ranges = Z_Mallocz(sizeof(q3surfrange_t) * max(L->numsurfaces, 1));
 
     // every curve's spans, cut alike where curves meet (plan_patch_steps)
@@ -2616,6 +2742,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     memsize += ALIGN((size_t)gridlen, 64);
 #if USE_REF
     memsize += HUNK_SIZE(numfaces, mface_t);
+    memsize += HUNK_SIZE(numfaces, byte);       // corner_light_shown
     memsize += HUNK_SIZE(L.numweldverts, mvertex_t);
     memsize += HUNK_SIZE(L.numedges, medge_t);
     memsize += HUNK_SIZE(numfaces * 3, msurfedge_t);
@@ -2980,6 +3107,21 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
             bsp->corner_alpha[s] = (byte)Q_rint(a);
             if (bsp->corner_light)
                 bsp->corner_light[s] = (byte)Q_rint(min(max(tri->v[k].light, 0.0f), 1.0f) * 255);
+        }
+    }
+
+    // the faces of each A PANE BY THE GAME'S CORNER LIGHT, whose corner_light
+    // is the light itself rather than a decal's share of it (bsp_mesh.c create_poly)
+    bsp->corner_light_shown = NULL;
+    if (L.surfpane && bsp->corner_light) {
+        bsp->corner_light_shown = ALLOC(max(numfaces, 1));
+        memset(bsp->corner_light_shown, 0, max(numfaces, 1));
+        for (int k = 0; k < L.numsurfaces; k++) {
+            const q3surfrange_t *r = &L.ranges[k];
+            if (!L.surfpane[k])
+                continue;
+            for (int t = max(r->firsttri, 0); t < r->firsttri + r->numtris && t < numfaces; t++)
+                bsp->corner_light_shown[t] = 1;
         }
     }
 

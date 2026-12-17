@@ -329,6 +329,19 @@ create_poly(
 	}
 #endif
 	
+	/* An Enemy Territory pane's own light (bsp->corner_light where
+	   bsp->corner_light_shown marks the face, bsp_q3.c A PANE BY THE GAME'S
+	   CORNER LIGHT): not a share of the light NOT shown, as a decal's above, but
+	   the light the game shows at the corner, 0..1, held above the vertex alpha
+	   as Q3_CORNER_PANE + it (THE CORNER CHANNEL, constants.h). Its corners'
+	   alpha is whole, so nothing else is lost. */
+	if (bsp->corner_light && bsp->corner_light_shown && surf >= bsp->faces && surf - bsp->faces < bsp->numfaces
+		&& bsp->corner_light_shown[surf - bsp->faces])
+	{
+		for (int i = 0; i < surf->numsurfedges; i++)
+			corner_fade[i] = (float)Q3_CORNER_PANE + bsp->corner_light[surf->firstbasis + i] * (1.0f / 255);
+	}
+
 	int num_vertices = surf->numsurfedges;
 
 	bool is_sky = MAT_IsKind(material_id, MATERIAL_KIND_SKY);

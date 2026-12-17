@@ -852,6 +852,18 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
     p->shine_metal = shine_is_metal(q3);
     p->env_as_drawn = vkpt_q3_env_as_drawn(q3);
 
+    /* A PANE BY THE GAME'S CORNER LIGHT (bsp_q3.c, map_et_pane_light): a
+       see-through surface drawn by its stages whose colour comes from the map's
+       vertex colours - rgbGen vertex or exactVertex, or an implicitBlend
+       shader's one stage - is drawn by the game as its image times the light
+       baked at its corners. Its lit stages are marked Q3P_STAGE_CORNER_LIGHT:
+       on a face that carries that light (vertex-lit, lightmapNum -3; or any
+       face, for rgbGen vertex) they are drawn so, unlit (q3_stages.glsl
+       q3_corner_light); on any other face of the same shader they stay lit by
+       ours, as before - an implicit shader on a lightmapped face, a decal that
+       takes its share of the light under it. */
+    const bool corner_light = BSP_Q3_BlendByStages(q3);
+
     // the stage the entry's texture_emissive is the picture of (THE ENTRY'S
     // GLOW, below), which it then never replaces
     const int named_stage = (own_emissive && mat->image_emissive)
@@ -977,6 +989,9 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
                 ps->flags |= Q3P_STAGE_ONE_MINUS_LIT;
             else if ((p->flags & Q3P_PROG_IMPLICIT_LIT) && !(ps->flags & Q3P_STAGE_WHITE))
                 ps->flags |= Q3P_STAGE_LIT;
+            if (corner_light && (ps->flags & Q3P_STAGE_LIT) &&
+                (st->rgbgen == Q3RGB_LIGHTING ? !st->rgbgen_diffuse : q3->implicit != Q3IMPLICIT_NONE))
+                ps->flags |= Q3P_STAGE_CORNER_LIGHT;
         }
 
         stage_surface(p, ps, mat->name, i, type, flags);
@@ -1847,11 +1862,12 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
         stage_colour(ps, last_upload_time, colour);
 
         Com_Printf("      stage%d %s\n", s, what);
-        Com_Printf("        blend %s %s, colour %.2f %.2f %.2f a %.2f%s%s%s%s%s%s%s%s%s\n",
+        Com_Printf("        blend %s %s, colour %.2f %.2f %.2f a %.2f%s%s%s%s%s%s%s%s%s%s\n",
                    BLEND_NAME(ps->src_blend), BLEND_NAME(ps->dst_blend),
                    colour[0], colour[1], colour[2], colour[3],
                    ps->alpha_func ? ", alpha test" : "",
                    (ps->flags & Q3P_STAGE_LIT) ? ", lit" : "",
+                   (ps->flags & Q3P_STAGE_CORNER_LIGHT) ? " (by the game's corner light where the face has it)" : "",
                    (ps->flags & Q3P_STAGE_ONE_MINUS_LIT) ? ", 1-lit" : "",
                    (ps->flags & Q3P_STAGE_ENV) ? ", reflection map" : "",
                    (ps->flags & Q3P_STAGE_HIGHLIGHT) ? " (highlight: not drawn)" : "",
