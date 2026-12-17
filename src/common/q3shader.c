@@ -742,6 +742,7 @@ static void parse_rgbgen(q3stage_t *stage, const char **text)
     } else if (!Q_stricmp(tok, "vertex") || !Q_stricmp(tok, "exactVertex") ||
                !Q_stricmp(tok, "lightingDiffuse")) {
         stage->rgbgen = Q3RGB_LIGHTING;
+        stage->rgbgen_diffuse = !Q_stricmp(tok, "lightingDiffuse");
     } else if (!Q_stricmp(tok, "oneMinusVertex")) {
         stage->rgbgen = Q3RGB_ONE_MINUS_LIGHTING;
     } else if (!Q_stricmp(tok, "entity") || !Q_stricmp(tok, "oneMinusEntity")) {

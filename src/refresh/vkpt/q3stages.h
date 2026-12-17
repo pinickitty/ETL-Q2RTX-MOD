@@ -54,6 +54,12 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 // choice of material kind.
 bool vkpt_q3_wants_program(const q3shader_t *q3);
 
+// True if `q3`'s reflection maps are drawn as the game draws them, pictures
+// that follow the view, never chrome or pt_q3_env_shine's gloss: an Enemy
+// Territory model's, lit by its light (rgbGen lightingDiffuse) - the spawn
+// flagpole, the gold bars (q3stages.c AS THE GAME DRAWS IT).
+bool vkpt_q3_env_as_drawn(const q3shader_t *q3);
+
 // A see-through decal of one image over what is behind it - Doom 3's
 // (material.c apply_d3_material), which has no Quake III shader. `mode`:
 //   Q3_OVERLAY_FILTER   multiplies what is behind it

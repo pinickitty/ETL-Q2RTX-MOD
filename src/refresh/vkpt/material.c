@@ -3554,7 +3554,9 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		// (not an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES)
 		else if (env_glass || (q3->translucent && Q_strHas(q3->name, "glass") && !(program && BSP_Q3_GlassByStages(q3))))
 			kind = MATERIAL_KIND_GLASS;
-		else if (q3->chrome)
+		// (not an Enemy Territory model's, drawn as the game draws it: the
+		// spawn flagpole - q3stages.c AS THE GAME DRAWS IT)
+		else if (q3->chrome && !vkpt_q3_env_as_drawn(q3))
 			kind = MATERIAL_KIND_CHROME;
 		// see-through: an effect that only adds light, or a layered program
 		// whose stages leave some of what is behind it showing (per pixel, in

@@ -149,6 +149,7 @@ typedef struct {
     int         alpha_func;         // Q3ALPHA_*
     bool        detail;
     bool        rgbgen_wave;        // rgbGen wave: a flickering or pulsing layer
+    bool        rgbgen_diffuse;     // rgbGen lightingDiffuse (Q3RGB_LIGHTING): lit as a model is, not by its vertices
     float       scroll[2];          // tcMod scroll, texture widths per second
     float       scale[2];           // tcMod scale
     bool        turb;               // tcMod turb

@@ -71,6 +71,7 @@ typedef struct {
     uint32_t    flags;                  // Q3P_PROG_*
     bool        has_env;                // a reflection-map stage, for pt_q3_env_shine
     bool        shine_metal;            // ... and the shader reads as metal (shine_is_metal)
+    bool        env_as_drawn;           // ... drawn as the game draws it, never gloss (vkpt_q3_env_as_drawn)
     bool        has_props;              // a stage has prop_flags: Q3P_PROG_PROPS
     uint32_t    off;                    // 1 << stage: "stage<N>_map off", left out ('mat print')
     int         num_stages;
@@ -546,10 +547,39 @@ static bool q3_shown_as_it_is(const q3shader_t *q3)
     return Cvar_Get("map_et_unlit_stages", "1", 0)->integer != 0;
 }
 
+/* AS THE GAME DRAWS IT (2026-12-17). An Enemy Territory model's reflection map
+   lit by the model's own light (rgbGen lightingDiffuse) is a picture painted on
+   it, brightened and darkened by that light - the spawn flagpole (flag_clouds.tga,
+   a sunny sky, its only stage) and the gold bars (envmap_gold.tga, a warm room,
+   added over a near-black gold.tga). The game shows a light silver pole and shiny
+   gold bars. Made chrome, the pole was a mirror of whatever stood round it: dark
+   indoors, gold or bronze by a warm wall; under pt_q3_env_shine the bars lost the
+   only gold they had and came out flat beige - 12 of the 120 real-game views
+   (pictures/rg1_cmp). So they are drawn as the game draws them. Only on Enemy
+   Territory maps; a map surface's (rgbGen vertex) keeps the rules it had. */
+bool vkpt_q3_env_as_drawn(const q3shader_t *q3)
+{
+    if (!q3 || q3->sky || q3->portal || !BSP_Q3_IsEnemyTerritory())
+        return false;
+    bool any = false;
+    for (int i = 0; i < q3->num_stages; i++) {
+        const q3stage_t *st = &q3->stages[i];
+        if (!st->env_map || st->lightmap)
+            continue;
+        if (!st->rgbgen_diffuse)
+            return false;
+        any = true;
+    }
+    return any;
+}
+
 bool vkpt_q3_wants_program(const q3shader_t *q3)
 {
-    if (!q3 || q3->sky || q3->portal || q3->no_draw || q3->chrome)
+    if (!q3 || q3->sky || q3->portal || q3->no_draw || (q3->chrome && !vkpt_q3_env_as_drawn(q3)))
         return false;
+    // a reflection map drawn as the game draws it follows the view: a program
+    if (vkpt_q3_env_as_drawn(q3))
+        return true;
     // (the engine's own water - but not an Enemy Territory map's see-through
     // liquid: bsp_q3.c A LIQUID BY ITS STAGES)
     const bool liquid_by_stages = BSP_Q3_LiquidByStages(q3);
@@ -769,6 +799,7 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
         p->flags |= Q3P_PROG_IMPLICIT_LIT;
 
     p->shine_metal = shine_is_metal(q3);
+    p->env_as_drawn = vkpt_q3_env_as_drawn(q3);
 
     // the stage the entry's texture_emissive is the picture of (THE ENTRY'S
     // GLOW, below), which it then never replaces
@@ -1177,7 +1208,7 @@ void vkpt_q3_build_move_program(pbr_material_t *mat, float degrees_per_second, c
    reflection maps, which as gloss went flat cyan). */
 static bool program_shines(const q3program_t *p)
 {
-    return p->has_env && !(p->flags & Q3P_PROG_TRANSLUCENT);
+    return p->has_env && !(p->flags & Q3P_PROG_TRANSLUCENT) && !p->env_as_drawn;
 }
 
 bool vkpt_q3_program_shines(const pbr_material_t *mat, bool *metal)
