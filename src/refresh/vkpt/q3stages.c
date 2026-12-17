@@ -521,6 +521,31 @@ static bool shine_is_metal(const q3shader_t *q3)
     return false;
 }
 
+/* SHOWN AS IT IS (map_et_unlit_stages, 1; 2026-12-16). A solid Enemy Territory
+   shader with no lightmap and no light in its colours ("rgbGen identity", or
+   none stated) is drawn in its image's own numbers whatever the light:
+   raid_final's lamp glass (textures/magic_misc/lightwhite_2), the flags on
+   erdenberg's war table, pirates' sea. With one still image it had no program,
+   so it was a surface like any other, and a lamp's glow was made from its
+   image's brightest part: the lantern was a small spot in dark glass, 129 where
+   the game shows 219. With a program it was lit all the same (Q3P_PROG_IMPLICIT_LIT,
+   below). Now all of it is what it gives off, and it reflects no light. Not a
+   see-through one; not a cut-out, whose mask and own test can differ at a
+   distance (black rims); not an implicit shader, which the game lights; nor
+   one with a stage whose picture the script's reader did not find, which may be
+   its light. 0 = as before. */
+static bool q3_shown_as_it_is(const q3shader_t *q3)
+{
+    if (q3->implicit || q3->translucent || q3->alpha_test || !BSP_Q3_IsEnemyTerritory())
+        return false;
+    for (int i = 0; i < q3->num_stages; i++) {
+        const q3stage_t *st = &q3->stages[i];
+        if (st->lightmap || st->env_map || (!st->map[0] && !st->white) || st->rgbgen == Q3RGB_LIGHTING || st->rgbgen == Q3RGB_ONE_MINUS_LIGHTING)
+            return false;
+    }
+    return Cvar_Get("map_et_unlit_stages", "1", 0)->integer != 0;
+}
+
 bool vkpt_q3_wants_program(const q3shader_t *q3)
 {
     if (!q3 || q3->sky || q3->portal || q3->no_draw || q3->chrome)
@@ -546,7 +571,7 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
 
     // (and an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES,
     // or decal: A DECAL BY ITS STAGES)
-    return q3->animated || images >= 2 ||
+    return q3->animated || images >= 2 || (images == 1 && q3_shown_as_it_is(q3)) ||
            ((liquid_by_stages || BSP_Q3_GlassByStages(q3) || BSP_Q3_DecalByStages(q3)) && images >= 1);
 }
 
@@ -739,7 +764,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
     // Nothing in the shader brings light in: Quake III drew it full bright,
     // which in a path tracer would make every pixel of it a lamp. Its colour
     // stages are lit like any surface instead; what it adds still glows.
-    if (!any_lighting)
+    // (an Enemy Territory map's is shown as it is: q3_shown_as_it_is)
+    if (!any_lighting && !q3_shown_as_it_is(q3))
         p->flags |= Q3P_PROG_IMPLICIT_LIT;
 
     p->shine_metal = shine_is_metal(q3);

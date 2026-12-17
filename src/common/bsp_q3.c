@@ -314,6 +314,11 @@ static void shader_texinfo_name(const char *shader, char *out, size_t size)
    0 = all as the engine's water. */
 static bool q3_liquid_map_is_et;
 
+bool BSP_Q3_IsEnemyTerritory(void)
+{
+    return q3_liquid_map_is_et;
+}
+
 bool BSP_Q3_LiquidByStages(const q3shader_t *sh)
 {
     return q3_liquid_map_is_et && sh && sh->translucent && !sh->no_draw &&
