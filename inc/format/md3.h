@@ -36,7 +36,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define MD3_MAX_VERTS       4096    // per mesh
 #define MD3_MAX_SKINS       256     // per mesh
 #define MD3_MAX_FRAMES      1024    // per model
-#define MD3_MAX_MESHES      32      // per model
+/* Quake III's MD3_MAX_SURFACES was 32, but its renderer and Enemy Territory's
+   never refuse a model for having more (tr_model.c R_LoadMD3 checks only each
+   surface's vertices and triangles). ET: Legacy's secretdocs.md3 has 38: at 32
+   the documents on etl_adlernest and etl_ice were not drawn (2026-12-17). */
+#define MD3_MAX_MESHES      256     // per model
 #define MD3_MAX_TAGS        16      // per frame
 #define MD3_MAX_PATH        64
 

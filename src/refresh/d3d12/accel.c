@@ -68,7 +68,7 @@ D3D12_GPU_VIRTUAL_ADDRESS d3d12_as_pool_alloc(d3d12_as_pool_t *pool, uint64_t si
 /* ------------------------------------------------------------------------- */
 
 /* A BLAS takes any number of geometries. vkpt gives a static model one per mesh
-   (vkpt_append_model_geometry): an md3 has up to MD3_MAX_MESHES (32), and the
+   (vkpt_append_model_geometry): an md3 has up to MD3_MAX_MESHES (256), and the
    rerelease shotgun pickups have 15 and 10. The hit shaders find a mesh by its
    GeometryIndex, so none may be dropped - a cap of 8 here once drew the pickups
    with half their surfaces. This many descs go on the stack, more on the heap. */
