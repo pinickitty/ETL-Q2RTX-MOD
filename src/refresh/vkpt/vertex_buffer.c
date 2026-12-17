@@ -2242,6 +2242,9 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 			mat_data[13] |= MATERIAL_W13_DECAL_GLOW;
 		if (material->no_shadow)
 			mat_data[13] |= MATERIAL_W13_NO_SHADOW;
+		// bit 22: its mask read at full detail at any distance (mask_full_detail)
+		if (material->mask_full_detail)
+			mat_data[13] |= MATERIAL_W13_MASK_FULL_DETAIL;
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 

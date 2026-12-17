@@ -1346,6 +1346,8 @@ static q3shader_t *parse_shader(const q3entry_t *e)
                 s->cull = Q3CULL_NONE;
             else if (!Q_stricmp(tok, "back") || !Q_stricmp(tok, "backside") || !Q_stricmp(tok, "backsided"))
                 s->cull = Q3CULL_BACK;
+        } else if (!Q_stricmp(tok, "nomipmaps") || !Q_stricmp(tok, "nomipmap")) {
+            s->nomipmaps = true;
         } else if (!Q_stricmp(tok, "portal")) {
             s->portal = true;
             s->sort = 1;

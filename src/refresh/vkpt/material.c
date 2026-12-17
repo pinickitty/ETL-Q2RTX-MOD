@@ -3447,6 +3447,15 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 			Q_strlcpy(mat->filename_mask, mat->image_mask->name, sizeof(mat->filename_mask));
 	}
 
+	/* A LATTICE AT ANY DISTANCE (2026-12-17). pt_mask_lod reads a far cut-out's
+	   mask from a coarser mip, solid from a half up - so a lattice or a net
+	   that is less than half wire (textures/alpha/mesh_c02, 22% solid;
+	   fence_c10, 51%) went clean away a little way off: etl_braundorf's fences
+	   and balcony screens, radar's net in the hut door (pictures/rg1_cmp). Their
+	   shaders say "nomipmaps", the mapper asking for exactly that not to happen,
+	   and the game draws them at full detail: so does the mask. */
+	mat->mask_full_detail = q3->nomipmaps && mat->image_mask != NULL;
+
 	/* AN ALPHA SHADOW (2026-12-10; map_et_alpha_shadow, 0 = off - NOT
 	   VERIFIED, see HANDOVER.md item 7). An Enemy
 	   Territory pane drawn by its stages (bsp_q3.c A PANE BY ITS STAGES) whose

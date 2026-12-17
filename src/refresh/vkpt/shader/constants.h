@@ -343,6 +343,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // on through it as through a multiply decal, and its glow is added to the
 // surface it lies on (primary_rays.rgen skip_multiply_decals, pt_d3_decal_glow)
 #define MATERIAL_W13_DECAL_GLOW      0x00200000
+// bit 22: a cut-out whose mask is read at full detail at any distance, as its
+// shader's "nomipmaps" asks (material.c A LATTICE AT ANY DISTANCE; masked_test.h)
+#define MATERIAL_W13_MASK_FULL_DETAIL 0x00400000
 
 // ModelInstance.instance_pad0 (vkpt main.c q3_model_light_instance): this is an
 // Enemy Territory model with the game's own light for it (client etl.c

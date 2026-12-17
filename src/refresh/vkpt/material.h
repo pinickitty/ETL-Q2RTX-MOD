@@ -88,6 +88,9 @@ typedef struct pbr_material_s {
 	// Decided per pixel by the shaders (alpha_glass_solid, path_tracer_rgen.h);
 	// apply_q3_shader sets it for an alpha-tested Quake III glass shader.
 	bool alpha_glass;
+	// its mask is read at full detail at any distance (MATERIAL_W13_MASK_FULL_DETAIL):
+	// a cut-out whose shader says "nomipmaps", a lattice or a net (apply_q3_shader)
+	bool mask_full_detail;
 	// caustic <s> (or "kind GLASSCAUSTIC" = GLASS + caustic 1): light from a
 	// lamp INSIDE this glass is bent by the mesh's own vertex normals on its way
 	// out, bunching up where the surface focuses it and thinning where it

@@ -174,7 +174,11 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 	   jitter moved it. The mask is hard 0/1 at mip 0, so a coarser mip is the
 	   share of the footprint that is solid: solid from a half up. */
 	float mask_lod = 0.0;
-	if (global_ubo.pt_mask_lod > 0.0 && pt_mask_hit_t > 0.0)
+	// (not a "nomipmaps" cut-out - a lattice, a net: read at full detail, as
+	// the game draws it, or one less than half wire goes clean away)
+	const bool full_detail = (light_buffer.material_table[(triangle.material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS + 13]
+		& MATERIAL_W13_MASK_FULL_DETAIL) != 0u;
+	if (global_ubo.pt_mask_lod > 0.0 && pt_mask_hit_t > 0.0 && !full_detail)
 	{
 		const vec3 e1 = triangle.positions[1] - triangle.positions[0];
 		const vec3 e2 = triangle.positions[2] - triangle.positions[0];

@@ -280,6 +280,7 @@ typedef struct q3shader_s {
     bool        additive;           // ONLY glow: an additive effect surface
     bool        alpha_test;         // the colour stage has alphaFunc
     bool        no_draw;            // nothing to draw (nodraw, fog, no stages)
+    bool        nomipmaps;          // nomipmaps: its pictures drawn at full detail at any distance
 
     // One still image that DARKENS what is behind it by its own colour
     // (blendFunc GL_ZERO GL_ONE_MINUS_SRC_COLOR): white on black in the file,
