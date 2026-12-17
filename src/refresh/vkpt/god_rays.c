@@ -125,6 +125,8 @@ struct
 
 	VkSampler froxel_sampler;
 	bool froxel_initialized;
+	// the grid could not be made (out of VRAM): not tried again until the renderer restarts
+	bool froxel_failed;
 
 	cvar_t* intensity;
 	cvar_t* eccentricity;
@@ -1666,19 +1668,49 @@ static void create_froxel_volumes(bool grid_only)
 		// volume read by the god rays filter on the graphics queue
 		vkpt_image_sharing_graphics_compute(&img_info);
 
-		_VK(vkCreateImage(qvk.device, &img_info, NULL, image_slots[i]));
-
-		VkMemoryRequirements mem_req;
-		vkGetImageMemoryRequirements(qvk.device, *image_slots[i], &mem_req);
-
-		VkMemoryAllocateInfo mem_alloc_info = {
-			.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-			.allocationSize = mem_req.size,
-			.memoryTypeIndex = get_memory_type(mem_req.memoryTypeBits,
-				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-		};
-
-		_VK(vkAllocateMemory(qvk.device, &mem_alloc_info, NULL, memories[i]));
+		/* OUT OF VRAM LEAVES THE GRID OFF, NOT THE GAME DOWN (2026-12-17). With
+		   the GPU short of memory (three test copies and the texture upscaler
+		   on one 4090) vkAllocateMemory failed here unchecked - _VK only logs,
+		   in debug builds - and vkBindImageMemory took the null memory: a
+		   segfault inside the driver on etl_adlernest. Now a failure frees what
+		   this call made, says so once, and the grid stays off until the
+		   renderer restarts (vkpt_froxel_ensure does not try again). */
+		VkResult res = vkCreateImage(qvk.device, &img_info, NULL, image_slots[i]);
+		VkMemoryRequirements mem_req = { 0 };
+		VkMemoryAllocateInfo mem_alloc_info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		if (res == VK_SUCCESS)
+		{
+			vkGetImageMemoryRequirements(qvk.device, *image_slots[i], &mem_req);
+			mem_alloc_info.allocationSize = mem_req.size;
+			mem_alloc_info.memoryTypeIndex = get_memory_type(mem_req.memoryTypeBits,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			res = vkAllocateMemory(qvk.device, &mem_alloc_info, NULL, memories[i]);
+			if (res != VK_SUCCESS)
+				*memories[i] = VK_NULL_HANDLE;
+		}
+		else
+		{
+			*image_slots[i] = VK_NULL_HANDLE;
+		}
+		if (res != VK_SUCCESS)
+		{
+			for (int k = 0; k <= i; k++)
+			{
+				if (k < i && *views[k]) { vkDestroyImageView(qvk.device, *views[k], NULL); *views[k] = VK_NULL_HANDLE; }
+				if (*image_slots[k]) { vkDestroyImage(qvk.device, *image_slots[k], NULL); *image_slots[k] = VK_NULL_HANDLE; }
+				if (*memories[k]) { vkFreeMemory(qvk.device, *memories[k], NULL); *memories[k] = VK_NULL_HANDLE; }
+			}
+			Com_WPrintf("froxel grid: could not make volume %d of %d (Vulkan error %d, out of video memory?) - "
+				"the grid stays off until the renderer restarts\n", i + 1, num_volumes, (int)res);
+			god_rays.froxel_failed = true;
+			// a resize had already destroyed the old grid: take the rest down too
+			if (grid_only)
+			{
+				destroy_froxel_volumes(false);
+				god_rays.froxel_initialized = false;
+			}
+			return;
+		}
 		_VK(vkBindImageMemory(qvk.device, *image_slots[i], *memories[i], 0));
 
 		total_bytes += mem_alloc_info.allocationSize;
@@ -1818,6 +1850,9 @@ static void froxel_resize_if_changed(void)
 
 void vkpt_froxel_ensure(void)
 {
+	if (god_rays.froxel_failed)
+		return;
+
 	if (god_rays.froxel_initialized)
 	{
 		froxel_resize_if_changed();
