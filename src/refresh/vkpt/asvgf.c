@@ -383,6 +383,10 @@ vkpt_compositing(VkCommandBuffer cmd_buf)
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_COLOR_LF_COCG]);
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_COLOR_HF]);
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_COLOR_SPEC]);
+	// pt_fog_q3_effects: compositing.comp fogs RR's transparency layer in place, after
+	// god_rays_filter dimmed it, at the depth primary_rays left in its motion texel
+	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_DLSS_PARTICLE_LAYER]);
+	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_DLSS_PARTICLE_MOTION]);
 
 	BEGIN_PERF_MARKER(cmd_buf, PROFILER_COMPOSITING);
 
@@ -399,6 +403,9 @@ vkpt_compositing(VkCommandBuffer cmd_buf)
 	END_PERF_MARKER(cmd_buf, PROFILER_COMPOSITING);
 
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_ASVGF_COLOR]);
+	// (the fogged layer, for RR; and the combine pass, which writes the motion texel
+	// this pass read, waits here - every barrier here is all commands to all commands)
+	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_DLSS_PARTICLE_LAYER]);
 
 	return VK_SUCCESS;
 }

@@ -992,7 +992,15 @@ store_responsivity_code(ivec2 ipos, uint secondField, float code)
    space and conventions as the surface vector further down: screen UV, prev minus
    current, both ends unwarped. .z = 1 marks a vector; where it is 0 the combine
    pass writes the surface's vector instead. Stored straight after the effects
-   trace, before the Flow march, so the dominant hit is not held through it. */
+   trace, before the Flow march, so the dominant hit is not held through it.
+
+   Both modes: .w is that same effect's depth along the view's axis, 0 where the
+   pixel has none (every committed effect hit takes part in the dominant one) -
+   compositing.comp fogs the layer by the map's fog at it (pt_fog_q3_effects,
+   q3_compose.glsl q3_compose_fog_effects). Nothing reads it after that: the
+   combine pass's fill writes 0 there, and RR takes its vector from .xy, as it
+   already left .z, the combine's mark. Held under 65000, the half float's top:
+   no fog's far distance comes near it. */
 void
 store_particle_layer(ivec2 ipos, vec4 overlay)
 {
@@ -1004,11 +1012,9 @@ store_particle_layer(ivec2 ipos, vec4 overlay)
 void
 store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 {
-	if (global_ubo.pt_dlss_particle_layer < 2)
-		return;
-
+	// (mode 1: no vector, the depth alone - below)
 	vec4 motion = vec4(0);
-	if (overlay.a > 0.0 && ray_payload_effects.dominant_alpha > 0.0)
+	if (global_ubo.pt_dlss_particle_layer >= 2 && overlay.a > 0.0 && ray_payload_effects.dominant_alpha > 0.0)
 	{
 		const vec3 pos_curr = ray.origin + ray.direction * ray_payload_effects.dominant_t;
 		vec3 pos_prev = pos_curr;
@@ -1025,8 +1031,12 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 		const vec2 mv = screen_prev - screen_curr;
 		// a particle behind the previous camera has no screen position; let the combine fill it
 		if (all(lessThan(abs(mv), vec2(4.0))))
-			motion = vec4(mv, 1, 0);
+			motion.xyz = vec3(mv, 1);
 	}
+	// the effect's depth, for the map's fog (above); worked out last, so that it
+	// is not held through the projections
+	motion.w = (ray_payload_effects.dominant_alpha > 0.0)
+		? min(ray_payload_effects.dominant_t * abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz))), 65000.0) : 0.0;
 	imageStore(IMG_DLSS_PARTICLE_MOTION, ipos, motion);
 }
 

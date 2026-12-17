@@ -78,7 +78,7 @@ static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, 
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
-static cvar_t *etl_rails;           // rail cores (railgun's crane cable): 0 until effects take the map's fog (etl_add_rail)
+static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
@@ -1300,9 +1300,9 @@ static void etl_widen_drop(r_quad_t *q)
    skipped, and the crane's cable was missing. In pieces of at most six
    repeats, as a quad's texture coordinates stay within 8 of 0; each piece at
    least a pixel wide at its distance, or the rays miss a far cable.
-   etl_rails 0 for now: under Ray Reconstruction the effects layer does not take
-   the map's fog yet, and railgun's cable came out a black line where the game's
-   is fog grey - more conspicuous than no cable. 1 = drawn. */
+   It takes the map's fog at its own depth with the other effects
+   (pt_fog_q3_effects, q3_compose.glsl q3_compose_fog_effects); without that it
+   was a black line where the game's is fog grey. etl_rails 0 = not drawn. */
 static void etl_add_rail(const ete_entity_t *e)
 {
     const int fx = etl_fx_shader(e->shader_name);
@@ -2159,7 +2159,7 @@ void CL_ETL_Init(void)
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
-    etl_rails = Cvar_Get("etl_rails", "0", 0);
+    etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
     Cmd_AddCommand("etl", CL_ETL_f);

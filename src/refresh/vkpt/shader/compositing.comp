@@ -96,6 +96,29 @@ main()
 	if(any(greaterThanEqual(ipos, ivec2(global_ubo.current_gpu_slice_width, global_ubo.height))))
 		return;
 
+	/* THE MAP'S FOG ON RAY RECONSTRUCTION'S TRANSPARENCY LAYER (pt_fog_q3_effects,
+	   global_ubo.h; q3_compose.glsl q3_compose_fog_effects). The effects are not in
+	   the colour this pass fogs below: they are in the layer, which RR lays over its
+	   output as it is (pt_dlss_particle_layer). So they are fogged here, in place,
+	   at their own depth - primary_rays.rgen left it in the layer's motion texel -
+	   after god_rays_filter.comp dimmed them by the fog brushes alone. Each is
+	   fogged once: the picture behind at its surface's depth, the effects at
+	   theirs, and RR puts the two together. In the layer's units: as
+	   store_particle_layer scaled it, x STORAGE_SCALE_HDR. Field 0 owns the layer,
+	   and this pass runs once a frame, so nothing is fogged twice. */
+	if(global_ubo.pt_dlss_particle_layer != 0 && global_ubo.pt_fog_q3_effects > 0 && ipos.x < global_ubo.pt_field_offset
+		&& q3_fog_exact_on())
+	{
+		vec4 layer = imageLoad(IMG_DLSS_PARTICLE_LAYER, ipos);
+		if(any(notEqual(layer, vec4(0.0))))
+		{
+			layer.rgb /= STORAGE_SCALE_HDR;
+			layer = q3_compose_fog_effects(layer, imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).w);
+			layer.rgb *= STORAGE_SCALE_HDR;
+			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, layer);
+		}
+	}
+
 	/* FULL-RESOLUTION FIELDS: field 1 is only read for a split pixel.
 	   combine_fullres_fields (checkerboard_interleave.comp) loads field 1's
 	   ASVGF_COLOR and PT_BEFORE_TRANSPARENT at (x + pt_field_offset, y) only when

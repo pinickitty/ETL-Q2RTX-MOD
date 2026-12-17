@@ -44,15 +44,18 @@ float q3_game_light(float a, float share)
 // ... and the power that is of the share, for a light's colour (its channels as shares of its brightest)
 /* AN ENEMY TERRITORY MAP'S FOG AS THE GAME BLENDS IT (pt_fog_q3_exact,
    global_ubo.h): the share of the fog's number over the picture's, for what
-   the eye sees directly at `dist` along `dir` - the depth along the view's own
-   axis over the fog's far distance (fog.c: density.w is 1 / that distance,
-   density.y 1 = the sky is left clear, 2 = the sky too). */
-float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
+   lies `depth` along the view's own axis - that depth over the fog's far
+   distance (fog.c: density.w is 1 / that distance, density.y 1 = the sky is
+   left clear, 2 = the sky too). `sky`: what is there is the sky.
+   `lin`: the same depth over the far distance as it is, in a straight line
+   and without the steps below, 1 at the far distance and past it - the game
+   fades a blended or added card by that, and draws nothing past it
+   (q3_compose_fog_effects, below). */
+float q3_whole_map_fog_at(float depth, bool sky, out vec3 color, out float lin)
 {
 	float f = 0.0;
 	color = vec3(0.0);
-	bool sky = dist >= float(PRIMARY_RAY_T_MAX) - 1.0;
-	float depth = dist * abs(dot(dir, normalize(global_ubo.invV[2].xyz)));
+	lin = 0.0;
 	for (int i = 0; i < MAX_FOG_VOLUMES; i++)
 	{
 		uint a = global_ubo.fog_volumes[i].is_active;
@@ -77,8 +80,17 @@ float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
 			f = s;
 			color = global_ubo.fog_volumes[i].color;
 		}
+		lin = max(lin, clamp(d, 0.0, 1.0));
 	}
 	return f;
+}
+
+// ... for what the eye sees directly at `dist` along `dir`
+float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
+{
+	float lin;
+	return q3_whole_map_fog_at(dist * abs(dot(dir, normalize(global_ubo.invV[2].xyz))),
+		dist >= float(PRIMARY_RAY_T_MAX) - 1.0, color, lin);
 }
 
 /* One facing's picture of an Enemy Territory map's lightmap bake (q3_bake_*,
@@ -512,6 +524,14 @@ vec3 q3_compose_glow(vec3 lit, vec4 glow)
 	return max(sum - a - b, vec3(0.0)) * global_ubo.pt_maxlight * min(global_ubo.pt_q3_glow_add, 1.0);
 }
 
+// whether the map's fog is blended where the picture is composed (below): for the
+// picture and for the effects over it alike (pt_fog_q3_exact, pt_fog_q3_effects)
+bool q3_fog_exact_on()
+{
+	return global_ubo.pt_fog_q3_exact > 0.0 && global_ubo.pt_fog_q3_level > 0.0 && global_ubo.fog_enable != 0
+		&& global_ubo.pt_fog_extinction <= 0.0 && global_ubo.medium == MEDIUM_NONE;
+}
+
 /* THE MAP'S FOG, AS THE GAME BLENDS IT (pt_fog_q3_exact, global_ubo.h): over
    the finished picture, in the screen's numbers - 1 is a white wall in full
    light. Not through glass, water or a mirror (a negative depth): the fog
@@ -521,8 +541,7 @@ vec3 q3_compose_glow(vec3 lit, vec4 glow)
    where that has none): the blend bends too. */
 vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 {
-	if (global_ubo.pt_fog_q3_exact > 0.0 && global_ubo.pt_fog_q3_level > 0.0 && global_ubo.fog_enable != 0
-		&& global_ubo.pt_fog_extinction <= 0.0 && global_ubo.medium == MEDIUM_NONE)
+	if (q3_fog_exact_on())
 	{
 		float fog_depth = texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x;
 		vec3 fog_dir = texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz;
@@ -545,6 +564,65 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 		}
 	}
 	return final_color;
+}
+
+/* ... AND ON THE EFFECTS OVER THE PICTURE, AT THEIR OWN DEPTH (pt_fog_q3_effects,
+   global_ubo.h). The game fogs every card it draws by the map's fog over the
+   whole map - its bounds are the whole world (etlegacy renderer/tr_bsp.c 2338),
+   so R_SpriteFogNum gives it to every sprite and rail core (tr_main.c 1420) -
+   at the card's own depth along the view's axis, `depth` here, by one of two
+   rules:
+   - an OPAQUE card (sort up to SS_SEE_THROUGH, fogPass FP_EQUAL: tr_shader.c
+     2540) gets the fog laid over it as a wall does: the same 16 steps and the
+     same blend in the screen's numbers as q3_compose_fog above. railgun's crane
+     cable is one: textures/mp_railgun/cable, one stage, rgbGen vertex, no
+     blendFunc - alpha 1 here.
+   - a BLENDED or ADDED card gets no fog pass: its colour (and alpha) is faded
+     by 1 - the depth over the far distance, in a straight line, not the steps
+     (RB_CalcModulateColorsByFog and the like, tr_shade_calc.c 889-925), into
+     the fogged picture behind it.
+   Nothing is drawn past the far distance: it is the game's far clip there
+   (tr_main.c 832). Only the alpha tells the two apart here - a smoke puff
+   comes out of the same kind as the cable (transparency.c's colour quads) - so
+   the first takes over from an alpha of 0.9, all of it at 1.
+   `effects`: premultiplied, in the picture's units (final_color's: pt_maxlight
+   is a white wall in full light). `depth`: one for the pixel, the effect's
+   that covers it most (update_payload_dominant), 0 where there is none.
+   Under Ray Reconstruction's transparency layer the effects were laid over the
+   fogged picture with none of the map's fog, and the cable, at 25 of 255 in
+   its own colour, showed black where the game shows it fog-grey: railgun's
+   view 0, 0 to 1 against the game's 70 to 79, 770 to 850 units deep in fog
+   that is all there at 2560 (2026-12-17). */
+vec4 q3_compose_fog_effects(vec4 effects, float depth)
+{
+	if (global_ubo.pt_fog_q3_effects <= 0.0 || !q3_fog_exact_on() || depth <= 0.0 || all(equal(effects, vec4(0.0))))
+		return effects;
+
+	vec3 fog_color;
+	float fog_lin;
+	float fog_f = q3_whole_map_fog_at(depth, false, fog_color, fog_lin);
+	// (no fog over the whole map here: as it was, to the bit)
+	if (fog_lin <= 0.0)
+		return effects;
+	// (past the far distance: the game's far clip)
+	if (fog_lin >= 1.0)
+		return vec4(0.0);
+
+	// a blended or added card: faded
+	vec4 fade = effects * (1.0 - fog_lin);
+	// an opaque card: the fog over it, as over a wall at that depth
+	float opaque = smoothstep(0.9, 1.0, effects.a);
+	vec4 cover = effects;
+	if (opaque > 0.0 && fog_f > 0.0)
+	{
+		float white = max(global_ubo.pt_maxlight, 1e-3);
+		vec3 was = clamp(effects.rgb / (effects.a * white), vec3(0.0), vec3(64.0));
+		vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
+		vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f)
+			+ vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * fog_f;
+		cover = vec4(vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white * effects.a, effects.a);
+	}
+	return mix(fade, cover, opaque);
 }
 
 #endif // _Q3_COMPOSE_GLSL_
