@@ -4625,6 +4625,10 @@ static void SCR_DrawActive(void)
     // draw 3D game view
     V_RenderView();
 
+    // ET's lamp coronas, over the view as its renderer adds them - part of the
+    // view, not the HUD, so not under scr_draw2d (etl.c CORONAS)
+    CL_ETL_DrawCoronas();
+
     if (d3_shot_covers) {
         R_DrawFill8(0, 0, r_config.width, r_config.height, 0);
         return;

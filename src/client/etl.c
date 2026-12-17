@@ -40,9 +40,10 @@ q2rtx reads ET's maps from - with its own config and logs in
 devmap is a local game. Nothing of the user's own ET: Legacy install is
 read or written.
 
-What is not drawn yet, and counted (etl_show 1): sprites, polys (marks,
-smoke), beams, a model drawn whole with one shader (custom_shader: ET's
-highlight and invisibility passes). Keys and the mouse go to ET's game while it
+What is not drawn yet, and counted (etl_show 1): beams, rail rings,
+lightning, a model drawn whole with one shader (custom_shader: ET's
+highlight and invisibility passes). Sprites, polys and rail cores are drawn
+(etl_add_sprite, etl_add_poly, etl_add_rail). Keys and the mouse go to ET's game while it
 plays (INPUT below); its HUD and menus are not drawn yet.
 
 etl_script runs ET console commands at times after its map started, for
@@ -77,6 +78,8 @@ static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, 
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
+static cvar_t *etl_rails;           // rail cores (railgun's crane cable): 0 until effects take the map's fog (etl_add_rail)
+static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
 typedef enum {
@@ -145,6 +148,7 @@ static struct {
     int                 numpics;
     qhandle_t           white_pic;      // a 1x1 white picture, for fills drawn as triangles
     int                 draw2d_total, draw2d_skipped;   // etl_show
+    int                 coronas_drawn;                  // etl_show (CORONAS)
     int                 num_quads;
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
@@ -168,6 +172,8 @@ static struct {
 static float etl_joints[ETL_MAX_JOINTS][12];
 // this frame's sprites and polys (refdef_t quads)
 static r_quad_t etl_quads[ETL_MAX_QUADS];
+static qhandle_t etl_flare_pic;       // gfx/misc/flare5.tga, the coronas' picture (CORONAS); -1 not found
+static void etl_coronas_reset(void);
 
 // its marks (projected decals), kept as long as ET keeps them
 typedef struct {
@@ -210,6 +216,8 @@ static void etl_clear_models(void)
     etl.numskinned = 0;
     etl.numfx = 0;
     etl.numpics = 0;
+    etl_flare_pic = 0;
+    etl_coronas_reset();
     etl.white_pic = 0;
     etl.num_decals_kept = etl.decal_next = 0;
     etl.remap_serial = -1;
@@ -1283,6 +1291,70 @@ static void etl_widen_drop(r_quad_t *q)
     }
 }
 
+/* A RAIL CORE (2026-12-17): ET's beam strip - railgun's crane cable, a
+   misc_beam (cg_ents.c CG_Beam_2), and the cgame's rail trails. Drawn as GL1
+   draws it (tr_surface.c RB_SurfaceRailCore, DoRailCore): a strip from
+   old_origin to origin, turned to face the eye along it, `frame` units to
+   each side (1 when unset), its picture repeated every `radius` units (256
+   when unset) along it. Until now every entity that was not a model was
+   skipped, and the crane's cable was missing. In pieces of at most six
+   repeats, as a quad's texture coordinates stay within 8 of 0; each piece at
+   least a pixel wide at its distance, or the rays miss a far cable.
+   etl_rails 0 for now: under Ray Reconstruction the effects layer does not take
+   the map's fog yet, and railgun's cable came out a black line where the game's
+   is fog grey - more conspicuous than no cable. 1 = drawn. */
+static void etl_add_rail(const ete_entity_t *e)
+{
+    const int fx = etl_fx_shader(e->shader_name);
+    if (fx < 0) {
+        etl.fx_dropped++;
+        return;
+    }
+    vec3_t dir, to_start, to_end, side;
+    VectorSubtract(e->origin, e->old_origin, dir);
+    const float len = VectorNormalize(dir);
+    VectorSubtract(e->old_origin, etl.view_origin, to_start);
+    VectorSubtract(e->origin, etl.view_origin, to_end);
+    VectorNormalize(to_start);
+    VectorNormalize(to_end);
+    CrossProduct(to_start, to_end, side);
+    if (len < 1.0f || VectorNormalize(side) < 1e-6f)
+        return;     // no length, or seen end on
+
+    const float half = e->frame > 0 ? (float)e->frame : 1.0f;
+    const float tile = e->radius > 0 ? e->radius : 256.0f;
+    const float repeats = len / tile;
+    const int pieces = max(1, (int)ceilf(repeats / 6.0f));
+    const float fov = etl.view_fov_y > 1 && etl.view_fov_y < 179 ? etl.view_fov_y : 75.0f;
+    const float pixel_per_unit = 2.0f * tanf(DEG2RAD(fov) * 0.5f) / max(r_config.height, 1);
+
+    for (int i = 0; i < pieces; i++) {
+        r_quad_t *q = etl_new_quad(fx, e->shader_rgba);
+        if (!q)
+            return;
+        const float f0 = (float)i / pieces, f1 = (float)(i + 1) / pieces;
+        vec3_t p0, p1, mid;
+        VectorMA(e->old_origin, len * f0, dir, p0);
+        VectorMA(e->old_origin, len * f1, dir, p1);
+        VectorAdd(p0, p1, mid);
+        VectorScale(mid, 0.5f, mid);
+        const float w = max(half, 0.5f * pixel_per_unit * Distance(mid, etl.view_origin));
+        // corners as r_quad_t has them; s along the strip, t across it (DoRailCore)
+        const float s0 = repeats * f0, s1 = repeats * f1, base = floorf(s0);
+        for (int k = 0; k < 3; k++) {
+            q->corner[0][k] = p0[k] - w * side[k];
+            q->corner[1][k] = p0[k] + w * side[k];
+            q->corner[2][k] = p1[k] + w * side[k];
+            q->corner[3][k] = p1[k] - w * side[k];
+        }
+        q->st[0][0] = s0 - base; q->st[0][1] = 1;
+        q->st[1][0] = s0 - base; q->st[1][1] = 0;
+        q->st[2][0] = s1 - base; q->st[2][1] = 0;
+        q->st[3][0] = s1 - base; q->st[3][1] = 1;
+        q->flags |= R_QUAD_ST;
+    }
+}
+
 // a poly: a convex fan, or triangles, in quads of their own texture coordinates
 static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
 {
@@ -1500,6 +1572,8 @@ void CL_ETL_RenderView(void)
             const ete_entity_t *e = &scene->entities[view->first_entity + i];
             if (e->type == ETE_ENT_SPRITE && etl_effects->integer)
                 etl_add_sprite(view, e);
+            else if (e->type == ETE_ENT_RAIL_CORE && etl_effects->integer && etl_rails->integer)   // (TAPER: GL1 draws no strip, only its debug axis)
+                etl_add_rail(e);
             else
                 etl_add_entity(scene, e, view->first_entity + i);
         }
@@ -1548,9 +1622,9 @@ void CL_ETL_RenderView(void)
             }
         }
         const float f = etl.frames ? 1.0f / etl.frames : 0.f;
-        Com_Printf("ET: a frame: %.1f effect quads, %.1f effects not drawn, %.1f lights\n", etl.quads_total * f,
-                   etl.fx_dropped * f, etl.lights_total * f);
-        etl.quads_total = etl.fx_dropped = etl.lights_total = 0;
+        Com_Printf("ET: a frame: %.1f effect quads, %.1f effects not drawn, %.1f lights, %.1f coronas\n",
+                   etl.quads_total * f, etl.fx_dropped * f, etl.lights_total * f, etl.coronas_drawn * f);
+        etl.quads_total = etl.fx_dropped = etl.lights_total = etl.coronas_drawn = 0;
         Com_Printf("ET: %d frames; a frame: %.1f drawn, not: mdm %.1f mds %.1f shader %.1f unloaded %.1f "
                    "sprite %.1f beam %.1f rail %.1f lightning %.1f splash %.1f portal %.1f other %.1f\n",
                    etl.frames, etl.drawn * f, etl.skipped_type[ETE_MODEL_MDM] * f, etl.skipped_type[ETE_MODEL_MDS] * f,
@@ -1904,6 +1978,154 @@ bool CL_ETL_Draw2D(void)
     return true;
 }
 
+/*
+CORONAS (2026-12-17). The soft glows the game puts on its lamps: the cgame
+sends every corona entity in its PVS, within cg_coronafardist and passing its
+trace (cg_draw.c), and GL1 adds each to the FINISHED picture, after the view
+(tr_flares.c RB_RenderFlares): flare5.tga, GL_SRC_ALPHA GL_ONE, its colour the
+corona's (overbright bits are 0 on the stock config), r_flareSize 40 x scale /
+640 of the viewport plus 8 / depth across each way of its centre, fading in
+over 0.2 s (r_flareFade 5) once the cgame calls it visible; one it calls
+hidden is gone at once (RE_AddCoronaToScene drops it). The capture had them all
+along (scene->coronas); nothing drew them.
+A path-traced sprite was tried (dynamiclights.c cl_et_corona_sprites, off):
+it adds light before exposure, so no one strength fits a dark hall and a
+bright room. Drawn here instead, in the 2D layer over the tone-mapped
+picture, as the game does, and whether its HUD is on or not (scr_draw2d 0 too:
+a corona is part of the view, not of the HUD).
+etl_coronas is a strength, 0..1 (0 none), 0.8 by default: GL1 adds the halo in
+display values, our 2D layer adds it in light, which over a dark wall comes out
+stronger than over a lit one. Measured on ten halos (supply v2/v4, warbell v3,
+battery v4, goldrush v3; the glow's excess over its surroundings against
+stock's, 2026-12-17): 1.31 times stock's at 1.0, 0.86 at 0.7, so 0.8 for the
+mean; each lamp within about a fifth. The exact way is to add it where the
+finished picture's display values can be read. Known limit: with DLSS frame generation the 2D
+layer is laid again on the generated frames, so the halos stay where the last
+real frame had them.
+*/
+#define ETL_CORONA_TRACK    256
+static struct {
+    int     id, added, fade_time;
+    bool    used;
+} etl_corona_track[ETL_CORONA_TRACK];
+static int etl_corona_frame;
+
+void CL_ETL_DrawCoronas(void)
+{
+    if (!CL_ETL_Active() || !etl_coronas || etl_coronas->value <= 0 || !R_DrawTriangle2D)
+        return;
+    // not over a level shot being taken, nor a view the renderer moved
+    if (CL_LevelshotActive() || cl.render_view_moved)
+        return;
+    const ete_scene_t *scene = etl.api->scene();
+    const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
+    // the main view only: the limbo menu's small camera is drawn over the whole
+    // screen here, and its coronas would land in ET's small box
+    if (!view || !etl_full_view(view))
+        return;
+    if (cl.refdef.fov_x <= 0 || cl.refdef.fov_x >= 179 || cl.refdef.fov_y <= 0 || cl.refdef.fov_y >= 179)
+        return;
+
+    if (!etl_flare_pic) {
+        char found[MAX_QPATH], path[MAX_QPATH + 1];
+        etl_flare_pic = -1;
+        if (Q3Shader_ResolveImage("gfx/misc/flare5.tga", found, sizeof(found))) {
+            Q_concat(path, sizeof(path), "/", found);
+            // smoothed, as GL1 samples it: a 2D picture is read nearest by
+            // default (pt_bilerp_pics 0), and a halo blown up to hundreds of
+            // pixels came out in blocks
+            etl_flare_pic = R_RegisterImage(path, IT_PIC, IF_SRGB | IF_BILERP, NULL);
+            if (!etl_flare_pic)
+                etl_flare_pic = -1;
+        }
+    }
+    if (etl_flare_pic <= 0)
+        return;
+
+    /* Projected with the camera our picture was made with (cl.refdef: its
+       field of view is recomputed for our aspect, the view drawn over the whole
+       screen), not ET's own numbers - those put the halos off their lamps. */
+    const float vw = (float)r_config.width, vh = (float)r_config.height;
+    const float tx = tanf(DEG2RAD(cl.refdef.fov_x) * 0.5f), ty = tanf(DEG2RAD(cl.refdef.fov_y) * 0.5f);
+    // GL1's near plane (r_znear 3, nearer with a wider view) and a linear
+    // fog's end, where it cuts its far plane (tr_main.c)
+    const float znear = cl.refdef.fov_x > 90 ? 3.0f / ((cl.refdef.fov_x - 90) * 0.09f + 1) : 3.0f;
+    const float zfar = (view->fog.registered && view->fog.mode == 0x2601 && view->fog.end > 0) ? view->fog.end : 1e30f;
+    // ET's time, as GL1 fades by (backEnd.refdef.time); it starts again on a new map
+    const int now = view->time;
+    const int frame = ++etl_corona_frame;
+    // strength: a factor on the halo, 0..1, apart from the fade (CORONAS)
+    const float strength = min(max(etl_coronas->value, 0.0f), 1.0f);
+
+    R_SetScale(1.0f);
+    R_SetAlphaScale(1.0f);
+    etl_mask.on = false;
+    for (int i = 0; i < view->num_coronas; i++) {
+        if (view->first_corona + i < 0 || view->first_corona + i >= scene->num_coronas)
+            break;
+        const ete_corona_t *c = &scene->coronas[view->first_corona + i];
+        /* One the cgame calls hidden never reaches GL1's flares
+           (RE_AddCoronaToScene returns at once, tr_scene.c), so it is gone the
+           next frame, not faded out; its slot goes stale and it fades in again
+           from nothing when it is next seen. */
+        if (!c->visible)
+            continue;
+        vec3_t d;
+        VectorSubtract(c->origin, view->origin, d);
+        const float z = DotProduct(d, view->axis[0]);
+        if (z <= znear || z >= zfar)
+            continue;
+        // off the view: GL1 neither draws nor keeps it, so it fades in anew
+        const float nx = -DotProduct(d, view->axis[1]) / (z * tx);
+        const float ny = DotProduct(d, view->axis[2]) / (z * ty);
+        if (nx <= -1.0f || nx >= 1.0f || ny <= -1.0f || ny >= 1.0f)
+            continue;
+
+        // its fade in, kept by id as GL1 keeps its flares (RB_AddFlare, RB_TestFlare)
+        int t = -1, free_slot = -1;
+        for (int k = 0; k < ETL_CORONA_TRACK; k++) {
+            if (etl_corona_track[k].used && etl_corona_track[k].id == c->id) {
+                t = k;
+                break;
+            }
+            if (free_slot < 0 && (!etl_corona_track[k].used || etl_corona_track[k].added < frame - 1))
+                free_slot = k;
+        }
+        if (t < 0) {
+            if (free_slot < 0)
+                continue;
+            t = free_slot;
+            etl_corona_track[t].used = true;
+            etl_corona_track[t].id = c->id;
+            etl_corona_track[t].added = -1;
+        }
+        if (etl_corona_track[t].added != frame - 1 || etl_corona_track[t].fade_time > now)
+            etl_corona_track[t].fade_time = now - 1;     // not seen last frame (or a new map's clock): from nothing
+        etl_corona_track[t].added = frame;
+        const float fade = min(max((now - etl_corona_track[t].fade_time) / 1000.0f * 5.0f, 0.0f), 1.0f);
+        if (fade <= 0.0f)
+            continue;
+
+        const float px = (nx + 1.0f) * 0.5f * vw;
+        const float py = (1.0f - ny) * 0.5f * vh;
+        const float size = vw * (40.0f * c->scale / 640.0f + 8.0f / z);
+        const float p[4][2] = { { px - size, py - size }, { px + size, py - size },
+                                { px + size, py + size }, { px - size, py + size } };
+        const float st[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+        const float col[4] = { c->color[0], c->color[1], c->color[2], fade * strength };
+        etl_quad2d(p, st, etl_pack_color(col), etl_flare_pic, R_2D_ADDITIVE);
+        etl.coronas_drawn++;
+    }
+    R_ClearColor();
+}
+
+// a new map: no corona is "seen last frame" any more
+static void etl_coronas_reset(void)
+{
+    memset(etl_corona_track, 0, sizeof(etl_corona_track));
+    etl_corona_frame += 2;
+}
+
 void CL_ETL_FixRefdef(void)
 {
     if (!CL_ETL_Active() || !etl.have_view)
@@ -1936,6 +2158,8 @@ void CL_ETL_Init(void)
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
+    etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
+    etl_rails = Cvar_Get("etl_rails", "0", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
