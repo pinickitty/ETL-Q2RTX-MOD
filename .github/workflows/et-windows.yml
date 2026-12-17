@@ -1,0 +1,139 @@
+name: ET for Windows
+
+# THE WINDOWS BUILD OF THE ENEMY TERRITORY WORK (branch etl_001): does it
+# compile, and the programs to try it with. It makes q2rtx.exe with its
+# compiled shaders, and etlengine.dll, ET: Legacy's engine
+# (src/etl/etlengine.cmake). It is not a release: build.yml and release.yml
+# make the whole package, from media files this repository does not have.
+# Nothing of ET's, no map and no texture is in it.
+#
+# Left out, as ET does not need them: the Direct3D 12 renderer, Doom 3's
+# engine, the 32-bit server, and the runtimes loaded if they are there
+# (phonon.dll, nvflow.dll, NVIDIA's nvngx_*.dll).
+
+on:
+  push:
+    branches: [ etl_001 ]
+    paths:
+      - 'src/**'
+      - 'inc/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/et-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: et-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  game:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        submodules: true
+
+    - name: Checkout NVIDIA DLSS SDK
+      uses: actions/checkout@v4
+      with:
+        repository: NVIDIA/DLSS
+        path: DLSS_SDK
+
+    - name: Configure
+      env:
+        DLSS_SDK2_PATH: ${{ github.workspace }}/DLSS_SDK
+      run: cmake -S . -B build-x64 -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCONFIG_BUILD_GLSLANG=ON -DCONFIG_D3D12_RENDERER=OFF
+
+    - name: Build
+      env:
+        DLSS_SDK2_PATH: ${{ github.workspace }}/DLSS_SDK
+      run: cmake --build build-x64 --config Release --parallel
+
+    - name: Check what was made
+      shell: bash
+      run: |
+        missing=0
+        for f in q2rtx.exe q2rtxded.exe baseq2/gamex86_64.dll baseq2/shader_vkpt/compositing.comp.spv baseq2/maps/et.cfg; do
+          if [ -s "$f" ]; then echo "ok   $f ($(du -h "$f" | cut -f1))"; else echo "MISSING $f"; missing=1; fi
+        done
+        echo "$(ls baseq2/shader_vkpt/*.spv | wc -l) shaders"
+        exit $missing
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: part-game
+        retention-days: 1
+        if-no-files-found: error
+        path: |
+          q2rtx.exe
+          q2rtxded.exe
+          baseq2/
+          license.txt
+          notice.txt
+
+  engine:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        path: mod
+
+    - name: Checkout ET Legacy 2.86.2
+      uses: actions/checkout@v4
+      with:
+        repository: etlegacy/etlegacy
+        ref: v2.86.2
+        submodules: true
+        path: etlegacy
+
+    - name: Configure
+      shell: bash
+      run: |
+        W="$(pwd -W)"
+        cmake -S etlegacy -B build-etlengine -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PROJECT_INCLUDE=$W/mod/src/etl/etlengine.cmake"
+
+    - name: Build
+      run: cmake --build build-etlengine --config RelWithDebInfo --target etlengine
+
+    - name: Collect
+      shell: bash
+      run: |
+        f=$(find build-etlengine mod -name etlengine.dll | head -1)
+        [ -n "$f" ] || { echo "MISSING etlengine.dll"; exit 1; }
+        mkdir -p out/etlengine out/licenses/etlegacy
+        cp "$f" out/etlengine/
+        cp etlegacy/COPYING.txt out/licenses/etlegacy/
+        ls -la out/etlengine
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: part-engine
+        retention-days: 1
+        path: out/
+
+  package:
+    needs: [ game, engine ]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: part-*
+        merge-multiple: true
+        path: et
+
+    - name: Name it
+      run: echo "SHORT=${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: et-rtx-windows-${{ env.SHORT }}
+        retention-days: 14
+        path: et/
