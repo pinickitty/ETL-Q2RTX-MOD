@@ -71,6 +71,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "client.h"
 #include "common/q3shader.h"
 #include "format/bsp3.h"       // Q3_SURF_SKY: the map file read again for its lightmaps (CL_ETBakeFill)
+#include <float.h>
 
 // cdynamiclight_t lives in client.h now, because the light editor adopts these
 // and has to see them. Read the comment on the typedef there first.
@@ -1072,9 +1073,24 @@ static void CL_ETGridFill(const bsp_t *bsp)
    (4), while the volume stays under cl_et_bake_fill_points million points
    (8: at most 32MB a picture, six of them) - 32 to 72 units on the sixteen
    maps, about what a lightmap's own texels are. The six ways are gathered
-   one at a time, so what is held while a map loads is one way's sums. */
+   one at a time, so what is held while a map loads is one way's sums.
+
+   AS FAR AS THE LIT SURFACES GO (2026-12-16). The light grid is only where
+   the compiler put it: from the first whole step inside the world, or inside
+   the mapper's own "lightgrid" brush, which is kept to where players walk.
+   Surfaces past it found nothing here. pirates' road goes down to 348 where
+   its grid begins at 384, and everything under 361 - half a point below the
+   first - was a dark patch with a toothed edge; its cliffs and sea are
+   outside too, 31 in a hundred of all its lit surface, venice's lowest
+   floors 9, oasis 2.4, fueldump 1.8. So whole points are added on each side
+   until the lit surfaces are inside. The points there were stay where they
+   were. The fineness is chosen as before, without them, and may give way by
+   half at the most if they take the volume over the limit by more than a
+   quarter (pirates: 16 units to 21; no other of the 24 maps); past that they
+   are left off, as it was. cl_et_bake_fill_all 0 = never added. */
 static cvar_t *cl_et_bake_fill;
 static cvar_t *cl_et_bake_fill_points;
+static cvar_t *cl_et_bake_fill_all;
 
 static inline int et_rdi(const byte *p)
 {
@@ -1226,12 +1242,58 @@ static void et_bake_triangle(et_bake_t *b, const byte *v0, const byte *v1, const
 
 #define ET_BAKE_MAX_LIGHTMAPS 256
 
+// a surface of the file (104 bytes) with the compiler's light on it: 1 a flat face, 2 a curve, 3 triangles
+static bool et_bake_lit(const byte *sf, const byte *shaders, int num_shaders, int num_verts)
+{
+    const int shader = et_rdi(sf), type = et_rdi(sf + 8), first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16);
+
+    if (type < 1 || type > 3 || et_rdi(sf + 28) >= ET_BAKE_MAX_LIGHTMAPS)
+        return false;
+    if (shader < 0 || shader >= num_shaders
+        || (et_rdi(shaders + (size_t)shader * 72 + 64) & (Q3_SURF_SKY | Q3_SURF_NODRAW | Q3_SURF_NOLIGHTMAP)))
+        return false;
+    return first_vert >= 0 && nverts >= 3 && nverts <= num_verts && first_vert <= num_verts - nverts;
+}
+
+/* The volume's points at f to a step of the light grid, with the whole points
+   added that bring lo..hi inside (none if lo is NULL); false if that is more
+   than `most` points or than a picture holds. */
+static bool et_bake_size(et_bake_t *b, const bsp_t *bsp, int f, const float *lo, const float *hi, double most, int *layers_x, int *W, int *H)
+{
+    double n = 1.0;
+
+    for (int k = 0; k < 3; k++) {
+        // (a fifth of a step off the light grid's points, and one more to cover the far
+        // side: a floor or a wall built on the mapper's grid is then nowhere midway
+        // between two points, where a hair's difference would put it with either)
+        double points = (bsp->q3_lightgrid_bounds[k] - 1) * f + 2, before = 0.0;
+
+        b->inv[k] = (float)f / max(bsp->q3_lightgrid_size[k], 1.f);
+        b->org[k] = bsp->q3_lightgrid_origin[k] - 0.2f / b->inv[k];
+        if (lo) {
+            before = max(0.0, -floor((lo[k] - b->org[k]) * b->inv[k] + 0.5));
+            points += before + max(0.0, floor((hi[k] - b->org[k]) * b->inv[k] + 0.5) - points + 1.0);
+        }
+        if (points > 8192.0)
+            return false;
+        b->org[k] -= (float)before / b->inv[k];
+        b->nb[k] = (int)points;
+        n *= points;
+    }
+    if (n < 1.0 || n > most)
+        return false;
+    b->n = (size_t)b->nb[0] * b->nb[1] * b->nb[2];
+    *layers_x = max(1, (int)ceilf(sqrtf((float)b->nb[2])));
+    *W = *layers_x * b->nb[0];
+    *H = (b->nb[2] + *layers_x - 1) / *layers_x * b->nb[1];
+    return *W <= 8192 && *H <= 8192;
+}
+
 static void CL_ETBakeFill(const bsp_t *bsp)
 {
     static int serial;
-    const int *gb = bsp->q3_lightgrid_bounds;
     et_bake_t b;
-    int layers_x = 1, layers_y = 1, W = 0, H = 0;
+    int layers_x = 1, W = 0, H = 0;
     byte *file = NULL, *lms[ET_BAKE_MAX_LIGHTMAPS] = { NULL };
     int lm_w[ET_BAKE_MAX_LIGHTMAPS] = { 0 }, lm_h[ET_BAKE_MAX_LIGHTMAPS] = { 0 };
     bool lm_tried[ET_BAKE_MAX_LIGHTMAPS] = { false };
@@ -1240,6 +1302,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     if (!cl_et_bake_fill) {
         cl_et_bake_fill = Cvar_Get("cl_et_bake_fill", "4", 0);
         cl_et_bake_fill_points = Cvar_Get("cl_et_bake_fill_points", "8", 0);
+        cl_et_bake_fill_all = Cvar_Get("cl_et_bake_fill_all", "1", 0);
         cl_et_bake_two_sided = Cvar_Get("cl_et_bake_two_sided", "1", 0);
     }
     // the shaders of the file that are drawn on both faces (looked up once, not six times)
@@ -1247,29 +1310,6 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     if (cl_et_bake_fill->integer <= 0)
         return;
     const size_t most = (size_t)(max(0.25f, min(cl_et_bake_fill_points->value, 32.f)) * 1e6f);
-
-    // as fine as asked, while it is small enough
-    memset(&b, 0, sizeof(b));
-    for (int f = max(1, min(cl_et_bake_fill->integer, 8)); f >= 1; f--) {
-        for (int k = 0; k < 3; k++) {
-            // (a fifth of a step off the light grid's points, and one more to cover the far
-            // side: a floor or a wall built on the mapper's grid is then nowhere midway
-            // between two points, where a hair's difference would put it with either)
-            b.nb[k] = (gb[k] - 1) * f + 2;
-            b.inv[k] = (float)f / max(bsp->q3_lightgrid_size[k], 1.f);
-            b.org[k] = bsp->q3_lightgrid_origin[k] - 0.2f / b.inv[k];
-        }
-        b.n = (size_t)b.nb[0] * b.nb[1] * b.nb[2];
-        layers_x = max(1, (int)ceilf(sqrtf((float)b.nb[2])));
-        layers_y = (b.nb[2] + layers_x - 1) / layers_x;
-        W = layers_x * b.nb[0];
-        H = layers_y * b.nb[1];
-        if (b.n <= most && W <= 8192 && H <= 8192)
-            break;
-    }
-    if (!b.n || b.n > most || W > 8192 || H > 8192)
-        return;
-    b.step = 0.25f / max(b.inv[0], max(b.inv[1], b.inv[2]));
 
     const int filelen = FS_LoadFile(bsp->name, (void **)&file);
     if (!file)
@@ -1290,6 +1330,46 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     // lumps: 1 shaders (72 bytes), 10 vertices (44), 11 indexes (4), 13 surfaces (104), 14 lightmaps (128 x 128 x 3)
     const int num_shaders = len[1] / 72, num_verts = len[10] / 44, num_indexes = len[11] / 4, num_surfaces = len[13] / 104;
     const int internal = len[14] / (128 * 128 * 3);
+
+    // where the lit surfaces are
+    vec3_t lo = { FLT_MAX, FLT_MAX, FLT_MAX }, hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+    for (int s = 0; s < num_surfaces; s++) {
+        const byte *sf = file + ofs[13] + (size_t)s * 104;
+
+        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts))
+            continue;
+        const byte *v = file + ofs[10] + (size_t)et_rdi(sf + 12) * 44;
+        for (int i = et_rdi(sf + 16); i > 0; i--, v += 44)
+            for (int k = 0; k < 3; k++) {
+                const float at = et_rdf(v + k * 4);
+
+                if (fabsf(at) < 131072.f) { // (a number, and in a map)
+                    lo[k] = min(lo[k], at);
+                    hi[k] = max(hi[k], at);
+                }
+            }
+    }
+
+    // as fine as asked, while it is small enough ...
+    memset(&b, 0, sizeof(b));
+    int fine = max(1, min(cl_et_bake_fill->integer, 8));
+    while (fine && !et_bake_size(&b, bsp, fine, NULL, NULL, (double)most, &layers_x, &W, &H))
+        fine--;
+    if (!fine) {
+        FS_FreeFile(file);
+        return;
+    }
+    // ... and with all the lit surfaces in it
+    if (cl_et_bake_fill_all->integer && lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+        int f = fine;
+
+        while (f * 2 >= fine && !et_bake_size(&b, bsp, f, lo, hi, most * 1.25, &layers_x, &W, &H))
+            f--;
+        if (f * 2 < fine)
+            et_bake_size(&b, bsp, fine, NULL, NULL, (double)most, &layers_x, &W, &H);
+    }
+    b.step = 0.25f / max(b.inv[0], max(b.inv[1], b.inv[2]));
+
     if (cl_et_bake_two_sided->integer)
         for (int i = 0; i < num_shaders && i < (int)q_countof(two_sided_shader); i++) {
             char name[65];
@@ -1325,13 +1405,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         const int first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16), first_index = et_rdi(sf + 20), nindexes = et_rdi(sf + 24);
         const int lm = et_rdi(sf + 28);
 
-        // (1 a flat face, 2 a curve, 3 triangles)
-        if (type < 1 || type > 3 || lm >= ET_BAKE_MAX_LIGHTMAPS)
-            continue;
-        if (shader < 0 || shader >= num_shaders
-            || (et_rdi(file + ofs[1] + (size_t)shader * 72 + 64) & (Q3_SURF_SKY | Q3_SURF_NODRAW | Q3_SURF_NOLIGHTMAP)))
-            continue;
-        if (first_vert < 0 || nverts < 3 || first_vert + nverts > num_verts)
+        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts))
             continue;
 
         if (lm < 0) {
