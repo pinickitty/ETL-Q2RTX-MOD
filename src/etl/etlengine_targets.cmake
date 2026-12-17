@@ -205,8 +205,12 @@ add_dependencies(etlhost etlengine)
 
 # Q2RTX will load the engine from <basedir>/etlengine, as Doom 3's from
 # <basedir>/d3engine: the DLL, the host and their PDBs are copied there
-# whenever built
-get_filename_component(ETE_RUNTIME_DIR "${ETE_DIR}/../../etlengine" ABSOLUTE)
+# whenever built. Another build of the engine (an AddressSanitizer one) gives
+# its own folder with -DETE_RUNTIME_DIR=..., or its engine replaces the one the
+# game is installed with (2026-12-17: an ASan etlengine.so landed in etlengine/).
+if(NOT ETE_RUNTIME_DIR)
+	get_filename_component(ETE_RUNTIME_DIR "${ETE_DIR}/../../etlengine" ABSOLUTE)
+endif()
 foreach(ete_target etlengine etlhost)
 	add_custom_command(TARGET ${ete_target} POST_BUILD
 		COMMAND ${CMAKE_COMMAND} -E make_directory "${ETE_RUNTIME_DIR}"
