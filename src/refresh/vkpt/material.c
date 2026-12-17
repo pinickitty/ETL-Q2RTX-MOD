@@ -2805,6 +2805,31 @@ static void autodetect_material_textures(pbr_material_t* mat, const char* name, 
 			Q_strlcpy(mat->filename_base, mat->image_base->filepath, sizeof(mat->filename_base));
 	}
 
+	/* NO SIDECARS ON AN ENEMY TERRITORY MAP (2026-12-17). The names below are
+	   Quake II RTX's conventions, and ET's own textures happen to use them for
+	   other things: raid_final ships textures/raid/window_gitter_light.tga, its
+	   second ordinary window texture, so every barred window of the map came up
+	   as a lamp glowing with its whole picture (in the game they are dark glass);
+	   pak0's egypt_walls_sd/stucco02_rough.tga is a colour texture, which became
+	   stucco02's roughness map on goldrush, capuzzo, braundorf, warbell... ET's
+	   glows come from its shader stages, and the media pack names its maps in
+	   et.mat, so nothing on an ET map relies on a sidecar. A slot an entry names
+	   still loads (MAT_SPECIFIED below); the rest stay empty. */
+	if (BSP_Q3_IsEnemyTerritory())
+	{
+		if (!MAT_SPECIFIED(mat, MAT_TEXTURE_NORMALS))
+			clear_detected_slot(&mat->image_normals, mat->filename_normals);
+		if (!MAT_SPECIFIED(mat, MAT_TEXTURE_ROUGHNESS))
+			clear_detected_slot(&mat->image_roughness, mat->filename_roughness);
+		if (!MAT_SPECIFIED(mat, MAT_TEXTURE_METALLIC))
+			clear_detected_slot(&mat->image_metallic, mat->filename_metallic);
+		if (!MAT_SPECIFIED(mat, MAT_TEXTURE_HEIGHT))
+			clear_detected_slot(&mat->image_height, mat->filename_height);
+		if (!MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
+			clear_detected_slot(&mat->image_emissive, mat->filename_emissive);
+	}
+	else
+	{
 	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_NORMALS))
 	{
 		Q_snprintf(file_name, sizeof(file_name), "%s_n.tga", mat_name_no_ext);
@@ -2879,6 +2904,7 @@ static void autodetect_material_textures(pbr_material_t* mat, const char* name, 
 			}
 		}
 	}
+	}	// not an Enemy Territory map
 
 	// If there is no normals/metalness image, assume that the material is a
 	// basic diffuse one - unless the definition asked for these itself, in
