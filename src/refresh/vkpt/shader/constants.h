@@ -346,6 +346,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // bit 22: a cut-out whose mask is read at full detail at any distance, as its
 // shader's "nomipmaps" asks (material.c A LATTICE AT ANY DISTANCE; masked_test.h)
 #define MATERIAL_W13_MASK_FULL_DETAIL 0x00400000
+// bit 23: an Enemy Territory see-through face whose shader says "surfaceparm
+// lightfilter" - water the compiler lit what is under it through (material.c
+// light_filter; path_tracer_rgen.h q3_lightfilter_through, pt_q3_lightfilter)
+#define MATERIAL_W13_LIGHTFILTER     0x00800000
 
 // ModelInstance.instance_pad0 (vkpt main.c q3_model_light_instance): this is an
 // Enemy Territory model with the game's own light for it (client etl.c

@@ -206,6 +206,11 @@ typedef struct pbr_material_s {
 	// a Doom 3 "noshadows" material (word 13 bit 18, MATERIAL_W13_NO_SHADOW):
 	// as kind TRANSPARENT, light reaches what is under it (pt_d3_no_shadow)
 	bool no_shadow;
+	// an Enemy Territory see-through face whose shader (or its q3map_baseshader)
+	// says "surfaceparm lightfilter": battery's sea, venice's canal. The compiler
+	// lit what is under it through it, at about a third (word 13 bit 23,
+	// MATERIAL_W13_LIGHTFILTER; pt_q3_lightfilter)
+	bool light_filter;
 	// a Doom 3 glow its entity colours ("colored": word 13 bit 19,
 	// MATERIAL_W13_D3_COLORED): a model the game draws tints it by its colour now
 	bool d3_colored;

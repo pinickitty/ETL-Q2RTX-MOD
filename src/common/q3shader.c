@@ -1291,6 +1291,31 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             const float amount = parse_float(&text);
             parse_float(&text);     // the compiler's sample count
             s->sky_light = max(s->sky_light, amount);
+        } else if (!Q_stricmp(tok, "q3map_baseshader")) {
+            /* THE BASE'S LIGHTFILTER (2026-12-17; material.c WATER THE LIGHT CAME
+               THROUGH). The compiler takes a q3map_baseshader's surfaceparms as
+               the shader's own: battery's ocean_0, ocean_0to1 and ocean_1 say
+               "surfaceparm lightfilter" only through textures/battery/ocean_base,
+               and the map's shader lump has the bit on all three (0x8000). That
+               bit alone is taken from it. The base's other surfaceparms (trans,
+               nonsolid, pointlight on ocean_base) were never read from it, and
+               every see-through and kind rule here was tuned without them.
+               A base that names its own shader, or a chain of them, goes no
+               deeper than a few steps. */
+            static int base_depth;
+            char key[MAX_QPATH];
+            tok = q3_parse(&text, false);
+            strip_extension_lower(tok, key, sizeof(key));
+            q3entry_t *base = find_entry(key);
+            if (base && base != e && base_depth < 4) {
+                const int line = q3_line;
+                base_depth++;
+                if (!base->parsed)
+                    base->parsed = parse_shader(base);
+                base_depth--;
+                q3_line = line;
+                s->surface_flags |= base->parsed->surface_flags & Q3_SURF_LIGHTFILTER;
+            }
         } else if (!Q_stricmpn(tok, "implicit", 8)) {
             if (!Q_stricmp(tok, "implicitBlend"))
                 s->implicit = Q3IMPLICIT_BLEND;

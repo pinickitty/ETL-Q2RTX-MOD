@@ -1761,6 +1761,31 @@ float glass_bend(Triangle tri, vec3 bary, Ray ray, float hit_distance, float cau
 	return f;
 }
 
+/* WATER THE LIGHT CAME THROUGH (pt_q3_lightfilter, global_ubo.h; material.c
+   light_filter): an Enemy Territory see-through face whose shader says
+   "surfaceparm lightfilter" - battery's sea, venice's canal. The compiler let
+   its light through such a face at about a third, and what is under it is
+   lit that much in the map's bake. */
+bool q3_lightfilter(uint material_id)
+{
+	return global_ubo.pt_q3_lightfilter > 0.0 && (light_buffer.material_table[
+		(material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS + 13] & MATERIAL_W13_LIGHTFILTER) != 0u;
+}
+
+/* ... and how much of what is seen past such a face a ray going `direction`
+   through it lets show (`geo_normal`: either side's): pt_q3_lightfilter_t
+   where the ray goes DOWN through one lying within 60 degrees of level - into
+   the water, whose floor and stones had their light through it - else 1. The
+   way out from under the water is not dimmed: what is up there had its light
+   from above. Nor is a sheet of it standing upright: what is behind one was
+   not lit through it. */
+float q3_lightfilter_through(uint material_id, vec3 direction, vec3 geo_normal)
+{
+	if (direction.z >= 0.0 || abs(geo_normal.z) < 0.5 || !q3_lightfilter(material_id))
+		return 1.0;
+	return clamp(global_ubo.pt_q3_lightfilter_t, 0.0, 1.0);
+}
+
 // `anchor`: the light's centre - see caustic_light_anchor. Pass the ray's own far
 // end to work the caustic out where the shadow ray goes (the pt_caustic_anchor 0 way).
 // `light_index`: the light's, -1 for the sun. `photon_share` comes back as the part
@@ -1892,6 +1917,12 @@ trace_caustic_ray(Ray ray, int surface_medium, vec3 anchor, int light_index, out
 		else
 		{
 			throughput = vec3(clamp(1.0 - triangle.alpha, 0.0, 1.0));
+			/* Water the light came through (pt_q3_lightfilter 2): its own share
+			   of the light, the bake's, not the 1 - alpha of an Enemy Territory
+			   see-through face (0.34, SURF_TRANS66) - either way through it, as
+			   the compiler filtered it. */
+			if (global_ubo.pt_q3_lightfilter > 1.5 && q3_lightfilter(triangle.material_id))
+				throughput = vec3(clamp(global_ubo.pt_q3_lightfilter_t, 0.0, 1.0));
 		}
 	}
 

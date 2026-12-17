@@ -2522,6 +2522,10 @@ vkpt_pt_trace_reflections(VkCommandBuffer cmd_buf, int bounce)
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_VISBUF_BARY_A + frame_idx]);
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_VIEW_DEPTH_SPLIT]);
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_REFLECT_MOTION]);
+	// pt_q3_lightfilter 2: reflect_refract.rgen writes the bounces' start where its
+	// ray goes down through a 'lightfilter' water; the next bounce of the same
+	// shader (the cone angle in .a) and indirect_lighting.rgen read it
+	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_BOUNCE_THROUGHPUT]);
 	// pt_dlss_bt_guide's opaque-overlay accumulator, carried bounce to bounce like
 	// PT_TRANSPARENT above.
 	BARRIER_COMPUTE(cmd_buf, qvk.images[VKPT_IMG_PT_BEFORE_TRANSPARENT]);

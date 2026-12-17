@@ -3092,6 +3092,8 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	mat->q3_additive = base->q3_additive;
 	mat->q3_unlit = base->q3_unlit;
 	mat->q3_cutout = base->q3_cutout;
+	// (and what its shader says of the light through it: the same surface)
+	mat->light_filter = base->light_filter;
 	if (base->q3_program && MAT_IndexOf(mat) >= 0)
 	{
 		const q3shader_t* q3 = q3_shader_for(base->name, base->image_type);
@@ -3875,6 +3877,26 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	// "cull none": seen, and hit, from both sides - foliage, banners, grates
 	if (!MAT_SPECIFIED(mat, MAT_DOUBLE_SIDED) && q3->cull == Q3CULL_NONE)
 		mat->flags |= MATERIAL_FLAG_DOUBLE_SIDED;
+
+	/* WATER THE LIGHT CAME THROUGH (2026-12-17, Enemy Territory; pt_q3_lightfilter,
+	   global_ubo.h). "surfaceparm lightfilter": the compiler let the light through
+	   such a face only as much as its picture lets it, so in the map's bake what
+	   lies under it is lit through it - battery's rock where it stands in the sea
+	   (models/mapobjects/seawall_rocks, built into the map: its corners have 68
+	   above the water and 21 below, tools/surfinfo.py surfaces 9243-9248). The
+	   sea is drawn by its stages, sea_bright_na at 0.8 over the 0.2 of what is
+	   under it, and under it ours showed the rock's skirt lit as the rock above
+	   the water is: a pale, textured ring round the rock where the game shows a
+	   clean waterline (the review's finding 20, battery view 0). Marked here for
+	   the shaders, which dim what is seen past such a face from above
+	   (path_tracer_rgen.h q3_lightfilter_through). battery's ocean_0, ocean_0to1
+	   and ocean_1 have it from their q3map_baseshader, ocean_base (q3shader.c),
+	   venice's canal_water says it itself: the only such shaders in the packs,
+	   48 faces (the two maps' own shader lumps carry the bit too, 0x8000).
+	   Enemy Territory maps only: their bake and the rules that hold our light to
+	   it (q3_compose.glsl) are what the factor is measured against. */
+	mat->light_filter = (q3->surface_flags & Q3_SURF_LIGHTFILTER) && q3->translucent
+		&& BSP_Q3_IsEnemyTerritory();
 }
 
 /*

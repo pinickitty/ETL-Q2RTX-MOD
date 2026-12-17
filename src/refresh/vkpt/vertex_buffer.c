@@ -2245,6 +2245,9 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// bit 22: its mask read at full detail at any distance (mask_full_detail)
 		if (material->mask_full_detail)
 			mat_data[13] |= MATERIAL_W13_MASK_FULL_DETAIL;
+		// bit 23: water the compiler lit what is under it through (light_filter)
+		if (material->light_filter)
+			mat_data[13] |= MATERIAL_W13_LIGHTFILTER;
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 

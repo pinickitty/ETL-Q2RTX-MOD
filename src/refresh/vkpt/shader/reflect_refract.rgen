@@ -1802,6 +1802,18 @@ main()
 				// This field goes through the surface.
 				material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
 				throughput *= 1.0 - triangle.alpha;
+
+				// ... past a 'lightfilter' water, as in primary_rays.rgen: the sea
+				// seen in a mirror, or past a glow over it
+				const float filtered = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
+				if (filtered < 1.0)
+				{
+					if (global_ubo.pt_q3_lightfilter > 1.5)
+						imageStore(IMG_PT_BOUNCE_THROUGHPUT, ipos,
+							imageLoad(IMG_PT_BOUNCE_THROUGHPUT, ipos) * vec4(vec3(filtered), 1.0));
+					else
+						throughput *= filtered;
+				}
 			}
 		}
 		else
