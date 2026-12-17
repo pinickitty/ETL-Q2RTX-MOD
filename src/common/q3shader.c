@@ -799,6 +799,15 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
             else if (!Q_stricmp(tok, "$whiteimage"))
                 stage->white = true;
             Q_strlcpy(stage->map, tok, sizeof(stage->map));
+        } else if (!Q_stricmp(tok, "lightmap")) {
+            // Enemy Territory's other way to write it, "lightmap $lightmap" (radar's
+            // terrain), or a lightmap's own file (2026-12-17)
+            tok = q3_parse(text, false);
+            if (!Q_stricmp(tok, "$whiteimage"))
+                stage->white = true;
+            else
+                stage->lightmap = true;
+            Q_strlcpy(stage->map, tok, sizeof(stage->map));
         } else if (!Q_stricmp(tok, "animmap") || !Q_stricmp(tok, "animmapnocomp")) {
             if (stage->frames) {
                 Z_Free(stage->frames);
