@@ -2808,6 +2808,10 @@ bool get_material_allow_pom = true;
 // a Quake III program's STAGE SETTINGS pass in get_material (set from a constant,
 // so the code goes where it is false: indirect_lighting.rgen's second bounce)
 bool get_material_stage_props = true;
+// a reflection map's mip from the eye's footprint (q3_stages.glsl q3_env_setup),
+// which only the eye's ray has: cleared by the bounce, whose mip is its own, so
+// the code goes there and holds nothing through the program's stages
+bool get_material_env_footprint = true;
 
 /* EMISSION IS NOT PREFILTERED BY THE BOUNCE LOBE. Set by the indirect bounce
    (pt_bounce_material 1) to the mip of the PIXEL footprint alone - what photo
@@ -3082,6 +3086,11 @@ get_material(
 	base_color = image1.rgb * minfo.base_factor;
 	base_color = clamp(base_color, vec3(0), vec3(1));
 
+	// tcGen environment as Enemy Territory's renderer reads it, and on the eye's
+	// ray at the mip it calls for (pt_q3_env_as_game, q3_stages.glsl q3_env_setup):
+	// for q3_program_material, below
+	q3_env_setup(triangle, bary, ray_direction, get_material_env_footprint && mip_level < 0.0);
+
 	/* A Quake III shader that animates or layers several images (q3stages.c,
 	   q3_stages.glsl): its stages, composited at this hit, give the colour and
 	   the glow - and for a see-through one, how much of it is there at all
@@ -3289,6 +3298,8 @@ get_material(
 	{
 		vec3 props_albedo, props_emission;
 		float props_alpha;
+		// worked out again, not held from the first pass (registers, as above)
+		q3_env_setup(triangle, bary, ray_direction, get_material_env_footprint && mip_level < 0.0);
 		q3_program_material(triangle.material_id, triangle.positions * bary,
 			tex_coord, tex_coord_x, tex_coord_y, mip_level, normalize(triangle.normals * bary),
 			ray_direction, minfo.base_texture, true, props_albedo, props_emission, props_alpha);

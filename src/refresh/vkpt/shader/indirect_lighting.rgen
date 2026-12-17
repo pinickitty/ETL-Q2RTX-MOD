@@ -233,6 +233,10 @@ vec3 bounce_transparent_glow(Ray ray, float cone_base, float cone_spread, out fl
 				cone_base + cone_spread * hit_t,
 				global_ubo.pt_bounce_emissive_lod != 0 ? n : ray.direction, n);
 
+			// tcGen environment where the game's renderer has it (pt_q3_env_as_game,
+			// q3_stages.glsl q3_env_setup), for q3_program_material below; the mip
+			// stays the bounce's
+			q3_env_setup(t, bary, ray.direction, false);
 			vec3 q3_albedo;
 			float q3_alpha;
 			// not a pane's own light (q3_corner_light, q3_stages.glsl): what a
@@ -1073,6 +1077,8 @@ indirect_lighting(
 			get_material_fade = false;
 			// the second bounce without a program's stage settings (get_material, 12-03)
 			get_material_stage_props = spec_bounce_index == 0;
+			// a reflection map at the bounce's mip, not the eye's footprint's (q3_env_setup)
+			get_material_env_footprint = false;
 			get_material(triangle, bary, triangle.tex_coords * bary, vec2(0), vec2(0), lod,
 				bounce_geo_normal, bounce_direction,
 				bounce_base_color, mapped_normal, metallic, bounce_roughness, emissive, bounce_specular_factor);

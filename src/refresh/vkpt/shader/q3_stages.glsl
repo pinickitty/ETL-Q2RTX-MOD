@@ -89,6 +89,15 @@ bool q3_shine_on = false;
 float q3_shine = 0.0;
 bool q3_shine_metal = false;
 
+/* A REFLECTION MAP READ AS ENEMY TERRITORY'S RENDERER READS IT (pt_q3_env_as_game,
+   2026-12-17). Set by q3_env_setup just before q3_program_material, from the
+   hit's triangle, as q3_vertex_alpha (above) is: where tcGen environment lands at this
+   hit (read once, by q3_program_material, which clears q3_env_given), and how
+   far it moves across one pixel of the eye's (0 = read at mip 0, as before). */
+bool q3_env_given = false;
+vec2 q3_env_st = vec2(0.5);
+float q3_env_spread = 0.0;
+
 /* STAGE SETTINGS (q3stages.h, Q3P_PROG_PROPS): a stage with a surface of its
    own - the .mat's stage<N>_roughness_override, _texture_normals, ... - lays it
    over the material's where the stage shows (Matt, 2026-11-16: q3dm2's
@@ -158,7 +167,19 @@ vec4 q3_stage_sample(uint image, vec2 st, mat2 lin, bool env, float mip_level, v
 	vec2 tex_coord_x, vec2 tex_coord_y)
 {
 	if (env)
-		return global_textureLod(image, st, max(mip_level, 0.0));
+	{
+		// on the eye's ray, at the mip its footprint calls for as the game's
+		// renderer picks it (q3_env_setup), widened by the stage's tcMod scale
+		// as the game's is; where no footprint was worked out, mip 0 as before
+		float lod = mip_level;
+		if (mip_level < 0.0 && q3_env_spread > 0.0)
+		{
+			vec2 size = vec2(global_textureSize(image, 0));
+			lod = log2(max(max(size.x, size.y) * q3_env_spread, 1e-6))
+				+ 0.5 * log2(max(abs(determinant(lin)), 1e-6));
+		}
+		return global_textureLod(image, st, max(lod, 0.0));
+	}
 	if (mip_level >= 0.0)
 	{
 		float lod = mip_level;
@@ -328,10 +349,121 @@ bool q3_program_has_props(uint material_id)
 	return prog != 0u && (floatBitsToUint(light_buffer.q3_stages[prog - 1u].x) & Q3P_PROG_PROPS) != 0u;
 }
 
+/* A REFLECTION MAP READ AS ENEMY TERRITORY'S RENDERER READS IT (pt_q3_env_as_game;
+   2026-12-17 real-game review, findings 93, 94 and 4).
+
+   The spawn flagpole (models/multiplayer/flagpole: flag_clouds.tga, tcGen
+   environment, its only stage) and the gold bars (envmap_gold.tga) are drawn
+   as the game draws them (q3stages.c AS THE GAME DRAWS IT): a picture that
+   slides with the view. Which part of the picture lands where was still our
+   own, and three things in the game's renderer decide it (tr_shade_calc.c
+   RB_CalcEnvironmentTexCoords, and GL's own texturing):
+   - the coordinates are worked out at each CORNER and drawn straight across
+     the triangle. The pole has eight sides, and the side turned to where the
+     reflection peaks has both its corners at one value: the game shows that
+     side flat, where per pixel we showed the picture's brightest or darkest
+     column on it;
+   - the picture is read at the MIP its slide across the screen calls for. A
+     pole 3 to 8 pixels wide sweeps the whole 128 x 128 sky picture, so the
+     game reads its 2 x 2 to 8 x 8 mip (GL_LINEAR_MIPMAP_NEAREST). We read mip 0
+     on the eye's ray (mip_level -1), and the pole's ball showed the picture's
+     rings in full detail where the game shows a plain pale one;
+   - an entity's ORIGIN shifts the picture, every 256 units ("origin of entity
+     affects its environment map"): s by 0.5 - frac(|origin| / 256), t by
+     0.5 - frac(origin.z / 256). The world's origin is 0, and its 0.5 / 0.5 is
+     what we always used. The shift decides which band of the picture is on the
+     pole: et_village's spawn pole (-2112 3712 -184) is 0.28 of the picture away
+     from where we read it, railgun's 0.44.
+   In the real game (pictures/rg8, review_day/poles/scripts/integ.py) et_village's
+   pole was 86 where the game shows 100, railgun's 111 to its 96, pirates' 28 to
+   its 18.5. The three go together: the shift alone, read at mip 0, turned
+   railgun's pole near black and halved etl_beach's, and the mip alone leaves the
+   band where it was. A texture-only model of the pole's MD3 seen from the review's
+   cameras (review_day/fixes/fix21_sim/polesim.py) puts this reading within 5% of
+   the game's on all eleven pole views; per pixel at mip 0 it was up to 1.5
+   times off (railgun 1.53, etl_beach 1.31, et_village 0.80).
+
+   For the hit on triangle `t`, ahead of q3_program_material:
+   - q3_env_st: tcGen environment at each corner - the reflected view in the
+     world's frame, into which the game turns an entity's own back - plus the
+     shift on an Enemy Territory model (Q3_MODEL_LIGHT_FLAG, vkpt main.c
+     q3_model_light_instance; the instance sits at the entity's origin, as the
+     game's orientation does), interpolated by the hit's barycentrics. The view
+     comes from the eye's distance back along the ray: the camera itself for the
+     eye's ray, a stand-in eye on the ray for one seen in a mirror or a bounce.
+   - q3_env_spread, only with `footprint` (the eye's ray: mip_level < 0): how far
+     q3_env_st moves for one pixel - its gradient over the triangle's plane,
+     stretched along the way the plane slants from the view by 1 / cos (at most
+     10), times the pixel's size at that distance and pt_texture_lod_bias, as the
+     eye's other textures have it. Of s's and t's the larger, as the hardware
+     takes the larger of its two axes. A flat face (its corners all one way)
+     moves next to nothing and keeps mip 0: gold bars and a gun seen close change
+     by the shift alone.
+   pt_q3_env_as_game 2: all of it but the shift, for an A/B; there is no shift
+   without the rest (at mip 0 it is far too strong). The world, a brush model and
+   any other game's model take no shift: the world is what the game shifts by 0.
+   Only where the material has a program this frame, as only a program reads it.
+   0 = per pixel, 0.5 / 0.5, mip 0, as before. */
+void q3_env_setup(Triangle t, vec3 bary, vec3 ray_direction, bool footprint)
+{
+	q3_env_given = false;
+	q3_env_spread = 0.0;
+	if (global_ubo.pt_q3_env_as_game <= 0.0 || q3_program_offset(t.material_id) == 0u)
+		return;
+
+	vec2 centre = vec2(0.5);
+	if (global_ubo.pt_q3_env_as_game < 1.5 && t.instance_index != ~0u
+		&& (instance_buffer.model_instances[t.instance_index].instance_pad0 & Q3_MODEL_LIGHT_FLAG) != 0u)
+	{
+		vec3 origin = instance_buffer.model_instances[t.instance_index].transform[3].xyz;
+		centre = vec2(0.5) - fract(vec2(length(origin), origin.z) * (1.0 / 256.0));
+	}
+
+	vec3 hit = t.positions * bary;
+	float dist = length(hit - global_ubo.cam_pos.xyz);
+	vec3 eye = hit - ray_direction * dist;
+	mat3x2 st;
+	for (int i = 0; i < 3; i++)
+	{
+		vec3 viewer = normalize(eye - t.positions[i]);
+		vec3 reflected = t.normals[i] * (2.0 * dot(t.normals[i], viewer)) - viewer;
+		st[i] = centre + vec2(reflected.y, -reflected.z) * 0.5;
+	}
+	q3_env_st = st * bary;
+	q3_env_given = true;
+
+	if (!footprint)
+		return;
+	vec3 e1 = t.positions[1] - t.positions[0];
+	vec3 e2 = t.positions[2] - t.positions[0];
+	vec3 n = cross(e1, e2);
+	float nn = dot(n, n);
+	if (!(nn > 1e-12))
+		return;
+	// the gradient over the plane of a value with these steps along e1 and e2
+	vec3 along1 = cross(e2, n) / nn;
+	vec3 along2 = cross(n, e1) / nn;
+	vec2 d1 = st[1] - st[0];
+	vec2 d2 = st[2] - st[0];
+	vec3 grad_s = along1 * d1.x + along2 * d2.x;
+	vec3 grad_t = along1 * d1.y + along2 * d2.y;
+	// one pixel covers `pixel` across the view and pixel / cos along the slant;
+	// a gradient's part along the slant is its part along the ray
+	float cos2 = max(dot(ray_direction, n) * dot(ray_direction, n) / nn, 0.01);
+	float slant_s = dot(grad_s, ray_direction);
+	float slant_t = dot(grad_t, ray_direction);
+	float g2 = max(dot(grad_s, grad_s) + slant_s * slant_s / cos2,
+		dot(grad_t, grad_t) + slant_t * slant_t / cos2);
+	// P[1][1] is negative (Vulkan Y flip): see indirect_lighting.rgen
+	float pixel = 2.0 / (abs(global_ubo.P[1][1]) * float(global_ubo.height)) * dist;
+	q3_env_spread = pixel * sqrt(g2) * exp2(global_ubo.pt_texture_lod_bias);
+}
+
 /* Composites material_id's program at a hit. False when the material has none
    (or it did not fit in this frame's table) - the caller then uses the
    material's own images. `normal` is the smooth surface normal, for tcGen
-   environment; `mip_level` < 0 means sample with the gradients.
+   environment where q3_env_setup did not work it out as the game does;
+   `mip_level` < 0 means sample with the gradients.
 
    `want_props`: a second pass for the STAGE SETTINGS (q3_prop_*), run by
    get_material only for a program that has them, where it uses them. Done in
@@ -398,6 +530,11 @@ bool q3_program_material(
 	vec3 viewer = -ray_direction;
 	vec3 reflected = normal * (2.0 * dot(normal, viewer)) - viewer;
 	vec2 env_st = vec2(0.5 + reflected.y * 0.5, 0.5 - reflected.z * 0.5);
+	// ... or as Enemy Territory's renderer has it at this hit (pt_q3_env_as_game,
+	// q3_env_setup): read once, so a caller that did not set it gets the above
+	if (q3_env_given)
+		env_st = q3_env_st;
+	q3_env_given = false;
 
 	vec2 base_size = base_texture != 0u ? vec2(global_textureSize(base_texture, 0)) : vec2(0);
 
