@@ -326,7 +326,7 @@ bool BSP_Q3_LiquidByStages(const q3shader_t *sh)
            Cvar_Get("map_et_liquid_stages", "1", 0)->integer;
 }
 
-/* A PANE BY ITS STAGES (2026-12-10; map_et_glass_stages, 1 = on, Enemy
+/* A SURFACE BY ITS STAGES (2026-12-10 as A PANE BY ITS STAGES; map_et_glass_stages, 1 = on, Enemy
    Territory maps only; 0 = the old glass). Enemy Territory's window panes are one image
    blended over what is behind them by the image's own alpha
    (textures/sfx/tramglass2: common/dirtymirror2.tga, GL_SRC_ALPHA
@@ -341,22 +341,24 @@ bool BSP_Q3_LiquidByStages(const q3shader_t *sh)
    to 66, the game 48 to 58; the view 0.95 -> 1.03) and etl_adlernest's hut
    windows, black before, now showing the rooms inside as the game does
    (cameras 0 and 1). NOT TESTED: a pane seen from inside a lit room at night,
-   anything in motion. */
-bool BSP_Q3_GlassByStages(const q3shader_t *sh)
+   anything in motion.
+   WIDENED 2026-12-17 from panes named "glass" to every such surface: one
+   image blended over what is behind it by its own alpha (GL_SRC_ALPHA
+   GL_ONE_MINUS_SRC_ALPHA, implicitBlend) is drawn as the game draws it
+   whatever it is called. With no program it was see-through by a flat two
+   thirds all over its square, its alpha left out: railgun's cabin windows lost
+   their wooden cross (textures/miltary_wall/window_m03), its icicles were a
+   pale sheet (textures/snow/alpha_ice2), and so were raid_final's posters,
+   etl_sp_delivery's flags, cobwebs, haze and fog cards and pirates' shoreline -
+   52 shaders on the 24 maps (pictures/rg1_cmp, the real-game review). Not a sky
+   or a portal, which have their own ways. */
+bool BSP_Q3_BlendByStages(const q3shader_t *sh)
 {
-    if (!q3_liquid_map_is_et || !sh || !sh->translucent || sh->no_draw || sh->alpha_test)
+    if (!q3_liquid_map_is_et || !sh || !sh->translucent || sh->no_draw || sh->alpha_test || sh->sky || sh->portal)
         return false;
     if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA))
         return false;
     if (sh->diffuse_stage < 0 || sh->stages[sh->diffuse_stage].blend != Q3BLEND_BLEND)
-        return false;
-    /* (and a window: railgun's cabin windows, textures/miltary_wall/window_m03,
-       "implicitBlend" - green glass with a wooden cross painted on, the cross
-       at alpha 255. Drawn see-through by a flat two thirds, as a blended
-       shader with one image and no program is, the cross went with the glass:
-       pictures/rg1_cmp railgun view 1, 2026-12-17. A window decal
-       (polygonOffset) stays A DECAL BY ITS STAGES.) */
-    if (!Q_stristr(sh->name, "glass") && !(Q_stristr(sh->name, "window") && !sh->polygon_offset))
         return false;
     return Cvar_Get("map_et_glass_stages", "1", 0)->integer != 0;
 }

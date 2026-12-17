@@ -308,7 +308,8 @@ float Q3Shader_EvalWave(const q3wave_t *wave, float time);
 // as the engine's water (bsp_q3.c A LIQUID BY ITS STAGES).
 bool BSP_Q3_LiquidByStages(const q3shader_t *sh);
 bool BSP_Q3_IsEnemyTerritory(void);    // the map loaded last, of those with Quake III shaders
-bool BSP_Q3_GlassByStages(const q3shader_t *sh);
+// One image blended by its own alpha, drawn by its stages (bsp_q3.c A SURFACE BY ITS STAGES).
+bool BSP_Q3_BlendByStages(const q3shader_t *sh);
 // A decal blended by its image's alpha, drawn by its stages (bsp_q3.c A DECAL BY ITS STAGES).
 bool BSP_Q3_DecalByStages(const q3shader_t *sh);
 // A decal that only darkens what is under it, drawn as a multiply (bsp_q3.c A DARKENING DECAL).

@@ -3474,7 +3474,7 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   pane like etl_sp_delivery's tramglass2 (alpha 93 to 147) would make
 	   blotches of it solid. */
 	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_MASK) && !mat->image_mask && program && mat->image_base
-		&& (q3->surface_flags & Q3_SURF_ALPHASHADOW) && BSP_Q3_GlassByStages(q3)
+		&& (q3->surface_flags & Q3_SURF_ALPHASHADOW) && BSP_Q3_BlendByStages(q3)
 		&& Cvar_Get("map_et_alpha_shadow", "0", 0)->integer)
 	{
 		mat->image_mask = vkpt_alpha_mask_texture(mat->image_base, Q3ALPHA_GE128);
@@ -3566,7 +3566,7 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		else if (q3->portal)
 			kind = Q_strHas(q3->name, "mirror") ? MATERIAL_KIND_CHROME : MATERIAL_KIND_CAMERA;
 		// (not an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES)
-		else if (env_glass || (q3->translucent && Q_strHas(q3->name, "glass") && !(program && BSP_Q3_GlassByStages(q3))))
+		else if (env_glass || (q3->translucent && Q_strHas(q3->name, "glass") && !(program && BSP_Q3_BlendByStages(q3))))
 			kind = MATERIAL_KIND_GLASS;
 		// (not an Enemy Territory model's, drawn as the game draws it: the
 		// spawn flagpole - q3stages.c AS THE GAME DRAWS IT)
