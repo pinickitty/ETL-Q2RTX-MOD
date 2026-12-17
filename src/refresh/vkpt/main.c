@@ -3772,6 +3772,17 @@ destroy_vulkan(void)
 		vkDestroyCommandPool(qvk.device, qvk.cmd_buffers_compute.command_pool, NULL);
 	qvk.cmd_buffers_compute.command_pool = VK_NULL_HANDLE;
 
+	/* REFLEX'S SEMAPHORE GOES LAST (2026-12-17). The game crashed on quit about one
+	   time in thirty: the driver's Reflex thread - started by the first
+	   vkLatencySleepNV, it wakes every 10 ms to signal Reflex's timeline semaphore -
+	   read a null pointer, a few milliseconds after Reflex_Shutdown had destroyed that
+	   semaphore, wherever the main thread then was: freeing textures, inside
+	   vkDestroySwapchainKHR (a double free there too), even after the console log
+	   closed. Reflex_Shutdown ran early in R_Shutdown_RTX, while the swapchain whose
+	   low latency mode uses the semaphore was still alive. Now it runs once that
+	   swapchain is gone, as the last thing before the device. */
+	Reflex_Shutdown();
+
 	vkDestroyDevice(qvk.device,   NULL);
 	// Never leave a destroyed handle behind: the code vkpt shares with the D3D12
 	// renderer reads qvk.device != NULL as "Vulkan is running". A stale one after
@@ -11986,7 +11997,7 @@ R_Shutdown_RTX(bool total)
 	FGPresent_Shutdown();
 
 	vkpt_device_wait_idle();
-	Reflex_Shutdown();
+	// (Reflex_Shutdown is in destroy_vulkan, after the swapchain: see there)
 	DLSS5_Shutdown();
 	DLSSDeconstructor();
 

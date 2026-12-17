@@ -53,7 +53,8 @@ bool Reflex_DisplayVRR(void);
 // Loads the entry points. Call once after the device exists.
 void Reflex_Init(void);
 
-// Releases the timeline semaphore. Call before the device goes away.
+// Releases the timeline semaphore. Call after the swapchain is destroyed (the driver's
+// Reflex thread signals the semaphore while the swapchain lives) and before the device.
 void Reflex_Shutdown(void);
 
 // True when the extension and its entry points are usable, whatever pt_reflex says.

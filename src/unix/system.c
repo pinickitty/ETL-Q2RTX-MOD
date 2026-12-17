@@ -261,8 +261,73 @@ static void term_handler(int signum)
     terminate = true;
 }
 
+/* THE STACK OF A CRASH (2026-12-17). A crash at quit - "Segmentation
+   fault", then a glibc heap error from the exit() below - came about one quit
+   in thirty, never under gdb or AddressSanitizer, and nothing said where. So
+   the thread that faulted writes its name, the address it faulted on and its
+   stack to stderr first: module+offset per frame, which addr2line turns into a
+   function and line (the binaries keep their debug info). That is what named
+   the culprit, an unnamed thread of the NVIDIA driver reading a null pointer:
+   its Reflex thread (destroy_vulkan in refresh/vkpt/main.c). backtrace() is
+   called once at start (Sys_Init) so that it loads what it needs then and not
+   in here. */
+#ifdef __linux__
+#include <execinfo.h>
+#include <sys/syscall.h>
+
+static void write_crash_stack(int signum)
+{
+    char line[160];
+    char comm[32] = "?";
+    void *frames[64];
+    const int n = backtrace(frames, 64);
+
+    // the thread's name names a driver thread, which the stack alone does not
+    const int fd = open("/proc/thread-self/comm", O_RDONLY);
+    if (fd >= 0) {
+        const ssize_t r = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (r > 0) {
+            comm[r] = 0;
+            if (comm[r - 1] == '\n')
+                comm[r - 1] = 0;
+        }
+    }
+
+    const int len = snprintf(line, sizeof(line), "\n=== signal %d (%s) in thread %ld \"%s\": %d frames ===\n",
+                             signum, strsignal(signum), (long)syscall(SYS_gettid), comm, n);
+    if (len > 0)
+        (void)!write(STDERR_FILENO, line, (size_t)len);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+}
+
+// the address a fault was on: NULL and near it is a null pointer, anything else freed or wild
+static void kill_handler(int signum);
+static void fault_handler(int signum, siginfo_t *info, void *context)
+{
+    char line[96];
+    (void)context;
+    const int len = snprintf(line, sizeof(line), "\n=== fault address %p ===", info ? info->si_addr : NULL);
+    if (len > 0)
+        (void)!write(STDERR_FILENO, line, (size_t)len);
+    kill_handler(signum);
+}
+
+// glibc's abort (a heap check, an assert): its stack, then the default action
+static void abort_handler(int signum)
+{
+    write_crash_stack(signum);
+    signal(signum, SIG_DFL);
+    raise(signum);
+}
+#else
+static void write_crash_stack(int signum) { (void)signum; }
+#endif
+
 static void kill_handler(int signum)
 {
+    write_crash_stack(signum);
+
     tty_shutdown_input();
 
 #if USE_CLIENT && USE_REF && !USE_X11
@@ -366,6 +431,23 @@ void Sys_Init(void)
         signal(SIGILL, kill_handler);
         signal(SIGFPE, kill_handler);
         signal(SIGTRAP, kill_handler);
+#ifdef __linux__
+        signal(SIGBUS, kill_handler);
+        signal(SIGABRT, abort_handler);
+        {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = fault_handler;
+            sa.sa_flags = SA_SIGINFO;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGSEGV, &sa, NULL);
+            sigaction(SIGBUS, &sa, NULL);
+        }
+        {
+            void *warm[1];
+            (void)backtrace(warm, 1);   // (loads libgcc now, not in a handler)
+        }
+#endif
     }
 }
 
