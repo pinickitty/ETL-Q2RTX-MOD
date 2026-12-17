@@ -1519,6 +1519,39 @@ int MOD_LoadMD3_RTX(model_t *model, const void *rawdata, size_t length, const ch
 		remaining -= offset;
 	}
 
+	/* A SURFACE WITH NO SHADER (2026-12-17). teuthonia_final places the axis
+	   helmet (models/players/temperate/axis/helmet.md3) as a misc_gamemodel; its
+	   second surface names no shader - in the game a player's skin file gives
+	   it one - and no skin file beside it does either. It came out of the
+	   loader with no material, and the model upload read materials[0]->flags:
+	   a segfault loading the map, every time. ET draws such a surface with its
+	   default shader; here it takes the material of the model's first surface
+	   that has one (it is part of the same object), else the model's own name
+	   as a picture - never no material. */
+	{
+		pbr_material_t *fallback = NULL;
+		for (i = 0; i < header.num_meshes && !fallback; i++)
+			if (model->meshes[i].numskins > 0 && model->meshes[i].materials[0])
+				fallback = model->meshes[i].materials[0];
+		for (i = 0; i < header.num_meshes; i++) {
+			maliasmesh_t *mesh = &model->meshes[i];
+			if (mesh->numskins > 0 && mesh->materials[0])
+				continue;
+			if (!fallback) {
+				char name[MAX_QPATH];
+				COM_StripExtension(name, mod_name, sizeof(name));
+				Q_strlcat(name, ".tga", sizeof(name));
+				fallback = MAT_Find(name, IT_SKIN, IF_NONE);
+			}
+			if (!fallback)
+				continue;   // (MAT_Find always gives one; kept as it was if not)
+			Com_DPrintf("%s: surface %d has no shader, drawn with %s\n", mod_name, i, fallback->name);
+			mesh->materials[0] = fallback;
+			if (mesh->numskins < 1)
+				mesh->numskins = 1;
+		}
+	}
+
 	// Quake III's health spheres, made round - see round_sphere_mesh
 	if (md3_is_round_sphere(mod_name) && model->numframes == 1) {
 		maliasframe_t *f = &model->frames[0];
