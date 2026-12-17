@@ -3566,6 +3566,14 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	{
 		uint32_t kind = MATERIAL_KIND_REGULAR;
 		int contents = q3->content_flags;
+		/* An Enemy Territory map's liquid drawn by its stages - a see-through one
+		   (bsp_q3.c A LIQUID BY ITS STAGES), or one whose first stage covers
+		   what is behind it and the lightmap lights (A SOLID LIQUID BY ITS
+		   STAGES: etl_warbell's river) - is not the engine's water or slime. The
+		   see-through one is TRANSPARENT below; the solid one falls through to
+		   REGULAR, drawn by its program as a wall is. Either keeps its contents:
+		   only the kind is the drawing's. */
+		const bool liquid_by_stages = BSP_Q3_LiquidByStages(q3) || BSP_Q3_OpaqueLiquidByStages(q3);
 
 		if (never_drawn)
 			kind = MATERIAL_KIND_INVISIBLE;
@@ -3581,10 +3589,10 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 			kind = MATERIAL_KIND_SKY;
 		else if (contents & Q3_CONTENTS_LAVA)
 			kind = MATERIAL_KIND_LAVA;
-		// (not an Enemy Territory map's see-through liquid: bsp_q3.c A LIQUID BY ITS STAGES)
-		else if ((contents & Q3_CONTENTS_SLIME) && !BSP_Q3_LiquidByStages(q3))
+		// (not an Enemy Territory map's liquid drawn by its stages, above)
+		else if ((contents & Q3_CONTENTS_SLIME) && !liquid_by_stages)
 			kind = MATERIAL_KIND_SLIME;
-		else if ((contents & Q3_CONTENTS_WATER) && !BSP_Q3_LiquidByStages(q3))
+		else if ((contents & Q3_CONTENTS_WATER) && !liquid_by_stages)
 			kind = MATERIAL_KIND_WATER;
 		// "portal": a mirror, or a window onto a misc_portal_camera's view
 		// (cameras.c) - which bsp_mesh.c makes a mirror after all on a face no

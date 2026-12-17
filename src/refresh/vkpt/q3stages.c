@@ -580,9 +580,12 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
     // a reflection map drawn as the game draws it follows the view: a program
     if (vkpt_q3_env_as_drawn(q3))
         return true;
-    // (the engine's own water - but not an Enemy Territory map's see-through
-    // liquid: bsp_q3.c A LIQUID BY ITS STAGES)
-    const bool liquid_by_stages = BSP_Q3_LiquidByStages(q3);
+    // (the engine's own water - but not an Enemy Territory map's liquid drawn
+    // by its stages: a see-through one, bsp_q3.c A LIQUID BY ITS STAGES, or one
+    // whose first stage covers what is behind it and the lightmap lights,
+    // A SOLID LIQUID BY ITS STAGES - etl_warbell's river: water_dark.tga, the
+    // foam over it by vertex alpha, the lightmap multiplied in)
+    const bool liquid_by_stages = BSP_Q3_LiquidByStages(q3) || BSP_Q3_OpaqueLiquidByStages(q3);
     if ((q3->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) && !liquid_by_stages)
         return false;
     if (q3->num_stages < 1)
@@ -599,8 +602,9 @@ bool vkpt_q3_wants_program(const q3shader_t *q3)
         images++;
     }
 
-    // (and an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES,
-    // or decal: A DECAL BY ITS STAGES)
+    // (and an Enemy Territory map's liquid by its stages, above, even of one
+    // image; its blended pane: bsp_q3.c A PANE BY ITS STAGES, or decal: A
+    // DECAL BY ITS STAGES)
     return q3->animated || images >= 2 || (images == 1 && q3_shown_as_it_is(q3)) ||
            ((liquid_by_stages || BSP_Q3_BlendByStages(q3) || BSP_Q3_DecalByStages(q3)) && images >= 1);
 }

@@ -309,8 +309,10 @@ static void shader_texinfo_name(const char *shader, char *out, size_t size)
    an Enemy Territory map a water or slime shader whose first stage blends is
    not the engine's water: it keeps its contents (swimming, the view under
    it), and is drawn stage by stage as glass or a decal is. A liquid whose
-   first stage is opaque stays the engine's water (etl_beach's sea, and its
-   pt_water_density in maps/et/etl_beach.cfg); so does every Quake III map's.
+   first stage is opaque is not this one: lit by the lightmap it is drawn
+   solid by its stages (A SOLID LIQUID BY ITS STAGES, below), unlit it stays
+   the engine's water (etl_beach's sea, and its pt_water_density in
+   maps/et/etl_beach.cfg); so does every Quake III map's.
    0 = all as the engine's water. */
 static bool q3_liquid_map_is_et;
 
@@ -324,6 +326,63 @@ bool BSP_Q3_LiquidByStages(const q3shader_t *sh)
     return q3_liquid_map_is_et && sh && sh->translucent && !sh->no_draw &&
            (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) &&
            Cvar_Get("map_et_liquid_stages", "1", 0)->integer;
+}
+
+/* A SOLID LIQUID BY ITS STAGES (2026-12-17; map_et_opaque_liquid_stages, 1 =
+   on, Enemy Territory maps only, read at map load; 0 = the engine's water as
+   before). etl_warbell's river (textures/etl_warbell/water, on the "river"
+   script_mover, brush model *55) is not see-through in the game at all: an
+   opaque blue image first (water_dark.tga, rgbGen identity, no blendFunc),
+   foam blended over it by the map's vertex alpha, and the lightmap multiplied
+   in - a dark blue river. Its first stage does not blend, so it was not A
+   LIQUID BY ITS STAGES (above) but the engine's water, and plain water never
+   shows its own picture, it only reflects and refracts (reflect_refract.rgen).
+   The moat under it is deep and dark: a black channel with a faint mirror of
+   the castle wall, 10,11,11 where the game shows 13,14,16 (the real-game
+   review, finding 100; pictures/rg8). So a water or slime shader whose first
+   stage covers what is behind it and which has the lightmap in its stages is
+   drawn stage by stage as a wall is: kind REGULAR with its program
+   (material.c, q3stages.c vkpt_q3_wants_program), lit by our light where the
+   game multiplied its lightmap. It keeps its contents - swimming, the view
+   under it - which the BSP's own flags give (translate_contents).
+
+   One-sided, as the game draws it (no "cull none"): the camera's rays cull
+   back faces, and neither a world face nor a brush model without a cut-out
+   is traced two-sided (vertex_buffer.c: no CULL_DISABLE on their instances;
+   bsp_mesh.c face_has_back turns no copy round for it). That matters twice
+   here. From under the river the eye sees no river but its "water_inside"
+   clone (q3map_cloneShader + q3map_invert: the same plane, facing down, an
+   additive sheet the game shows from below), as in the game; and from above
+   all there is of that clone is its back, so it does not add itself over the
+   river. A cut-out in the same brush model would make all of it two-sided
+   (bsp_mesh.c is_model_masked): there is none in warbell's.
+
+   The lightmap is the line. etl_beach's sea (liquids/water_beach_nerve) is
+   opaque first too, but nothing in its stages brings light in: drawn by its
+   stages it would be shown as it is (q3stages.c SHOWN AS IT IS), a full-bright
+   sheet where the game is close to us already. It stays the engine's water,
+   with its pt_water_density. On the 24 maps only warbell's water (39 faces)
+   and water_black (3) are this; both lose the engine water's reflection,
+   refraction and caustics, which the game never had. Not a cut-out (its mask
+   would make it, and its brush model, two-sided), not chrome (no program
+   draws that: vkpt_q3_wants_program), not lava, not a sky or a portal.
+   NOT TESTED in a game yet: the view from under the river (our sun's shadow
+   rays do not cull, so the river now shades the moat, which q3map2 lit
+   through it - surfaceparm trans), and the mover in motion. */
+bool BSP_Q3_OpaqueLiquidByStages(const q3shader_t *sh)
+{
+    if (!q3_liquid_map_is_et || !sh || sh->translucent || sh->no_draw || sh->alpha_test ||
+        sh->chrome || sh->sky || sh->portal || sh->diffuse_stage < 0)
+        return false;
+    if (!(sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) || (sh->content_flags & Q3_CONTENTS_LAVA))
+        return false;
+
+    bool lightmapped = false;
+    for (int i = 0; i < sh->num_stages; i++)
+        if (sh->stages[i].lightmap)
+            lightmapped = true;
+
+    return lightmapped && Cvar_Get("map_et_opaque_liquid_stages", "1", 0)->integer != 0;
 }
 
 /* A SURFACE BY ITS STAGES (2026-12-10 as A PANE BY ITS STAGES; map_et_glass_stages, 1 = on, Enemy
@@ -432,7 +491,11 @@ static void translate_shaders(q3load_t *L)
             if (sh->no_draw && !(f & SURF_SKY))
                 f |= SURF_NODRAW;
 
-            if ((sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) && !BSP_Q3_LiquidByStages(sh)) {
+            // (not an Enemy Territory liquid drawn by its stages: a see-through
+            // one is a blended sheet as the rest below are, a solid one gets no
+            // flag at all and is a wall - A SOLID LIQUID BY ITS STAGES)
+            if ((sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME)) &&
+                !BSP_Q3_LiquidByStages(sh) && !BSP_Q3_OpaqueLiquidByStages(sh)) {
                 f |= SURF_WARP | SURF_TRANS33;      // Quake II water and slime
             } else if (sh->content_flags & Q3_CONTENTS_LAVA) {
                 f |= SURF_WARP;

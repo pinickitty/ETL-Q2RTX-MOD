@@ -307,6 +307,10 @@ float Q3Shader_EvalWave(const q3wave_t *wave, float time);
 // An Enemy Territory map's see-through liquid, drawn by its own stages and not
 // as the engine's water (bsp_q3.c A LIQUID BY ITS STAGES).
 bool BSP_Q3_LiquidByStages(const q3shader_t *sh);
+// An Enemy Territory map's liquid whose first stage is opaque and which has the
+// lightmap in its stages, drawn solid by its stages as a wall is, not as the
+// engine's water (bsp_q3.c A SOLID LIQUID BY ITS STAGES).
+bool BSP_Q3_OpaqueLiquidByStages(const q3shader_t *sh);
 bool BSP_Q3_IsEnemyTerritory(void);    // the map loaded last, of those with Quake III shaders
 // One image blended by its own alpha, drawn by its stages (bsp_q3.c A SURFACE BY ITS STAGES).
 bool BSP_Q3_BlendByStages(const q3shader_t *sh);
