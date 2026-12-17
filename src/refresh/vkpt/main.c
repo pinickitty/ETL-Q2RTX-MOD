@@ -7603,6 +7603,11 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		|| (cvar_pt_sun_needs_sky->integer == 1 && vkpt_refdef.bsp_mesh_world_loaded && vkpt_refdef.bsp_mesh_world.d3))
 		? 1.f : 0.f;
 
+	// pt_through_multiply (global_ubo.h): 1 is every map but Doom 3's, whose stains
+	// seen through glass or in a mirror nobody has looked at yet; 2 every map
+	if (cvar_pt_through_multiply->integer == 1 && vkpt_refdef.bsp_mesh_world_loaded && vkpt_refdef.bsp_mesh_world.d3)
+		ubo->pt_through_multiply = 0;
+
 	// pt_fog_d3_sky_tint (global_ubo.h): a Doom 3 map's haze is white inside
 	// and the sky's red out under it - only on Doom 3 maps, and only under
 	// pt_fog_sky_color 1 (0 = white everywhere, 2 = the sky's colour

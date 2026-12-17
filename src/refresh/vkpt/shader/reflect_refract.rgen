@@ -1051,6 +1051,85 @@ main()
 	}
 #endif
 
+	/* MULTIPLY LAYERS ON THE RAY THROUGH (pt_through_multiply; fueldump's frozen
+	   river, 2026-12-17). A layer that only multiplies what is behind it - a
+	   darkening decal (material.c A DARKENING DECAL: the river's edge,
+	   textures/snow_sd/river_edge_snowy, and the tank tracks in the snow; Doom
+	   3's stains) or a filter sheet (A FILTER SHEET: the river's
+	   textures/fueldump/icelake_bottom) - is passed by the camera's ray, which
+	   takes its colour on what it reaches (primary_rays.rgen
+	   skip_multiply_decals). This ray had no such walk. Met here it was a
+	   see-through surface like any other: one behind a world face the eye saw
+	   through was passed whole by the same-model rule below (a world face's
+	   instance is ~0u, and so is the eye's world face's), and on the last
+	   bounce it was not met at all - that ray leaves every see-through face
+	   out. fueldump's river: the eye meets the ice (icelake_top), the ray
+	   through it the sheet four units down, which it passed; the next bounce,
+	   the last, went on to the riverbed, or to the snowy bank under both
+	   layers without the river_edge_snowy decal on it. So the riverbed showed
+	   at its full brightness where the game takes it down by icelake3.tga, the
+	   river's mottling went flat (pictures/rg8, view 1: the river's spread 10
+	   where the game's is 18), and the banks under the ice were pale strips
+	   where the game shows mud.
+	   So here, as there, each such layer the ray meets is passed without
+	   spending a bounce: its colour - its base, which is the image for a filter
+	   sheet and 1 - the image for a darkening decal (material.c) - at the
+	   pixel's footprint on it, and the ray traced on from just past it with the
+	   same mask, THROUGH_MULTIPLY_WALK deep; past the last it stops on one,
+	   which is drawn as before. The colour goes on the path, so all that is
+	   behind the layer takes it - the surface reached, its glow, the sky - as
+	   the game multiplied what it had drawn behind; and it goes on after this
+	   leg's effects and Flow march (below), which are in front of the layer,
+	   packed as the camera ray's tint is, so one register rides through them.
+	   NOT the camera ray's re-trace past a decal's edge (D3_DECAL_SUPPORT): a
+	   filter sheet has nothing within units of it, and that test would throw
+	   it away. A ray that meets a decal within 0.01 of a wall it ends against
+	   can see past the wall here - a dot, where the camera ray drew a line.
+	   Not on the last bounce, whose ray meets no see-through face: at
+	   pt_reflect_refract 1 there is no walk. pt_through_multiply 0 = as before. */
+#define THROUGH_MULTIPLY_WALK 4
+	uint through_tint = 0xffffffffu;   // none
+	if (global_ubo.pt_through_multiply != 0 && global_ubo.pt_d3_decal_multiply != 0 && !flush_hit)
+	{
+		vec3 tint = vec3(1);
+		const float walk_t_min = reflection_ray.t_min;
+		// the angle a pixel spans, as primary_rays.rgen stored it for the footprint
+		const float pixel_cone = texelFetch(TEX_PT_BOUNCE_THROUGHPUT, ipos, 0).a;
+		for (int i = 0; i < THROUGH_MULTIPLY_WALK; i++)
+		{
+			if (!found_intersection(ray_payload_geometry))
+				break;
+			// the material alone first: most hits are no such layer
+			const uint row = (get_hit_material_id(ray_payload_geometry) & MATERIAL_INDEX_MASK) * MATERIAL_UINTS;
+			if ((light_buffer.material_table[row + 13] & MATERIAL_W13_MULTIPLY_DECAL) == 0u)
+				break;
+			const float dist = ray_payload_geometry.hit_distance;
+			const uint tex = light_buffer.material_table[row] & 0xffffu;
+			if (tex != 0u)
+			{
+				const Triangle t = get_hit_triangle(ray_payload_geometry);
+				const vec2 uv = t.tex_coords * get_hit_barycentric(ray_payload_geometry);
+				const vec3 n = cross(t.positions[1] - t.positions[0], t.positions[2] - t.positions[0]);
+				const vec2 u1 = t.tex_coords[1] - t.tex_coords[0];
+				const vec2 u2 = t.tex_coords[2] - t.tex_coords[0];
+				const float world_area = max(length(n), 1e-8);
+				const float slant = max(abs(dot(n / world_area, reflection_ray.direction)), 0.2);
+				// the pixel's footprint there in picture widths, as primary_rays.rgen's
+				// decal_lod reads it: the cone over the whole path so far
+				const float footprint = (optical_path_length + dist) * pixel_cone / slant
+					* sqrt(abs(u1.x * u2.y - u1.y * u2.x) / world_area);
+				const vec2 size = vec2(global_textureSize(tex, 0));
+				tint *= clamp(global_textureLod(tex, uv, log2(max(footprint * sqrt(size.x * size.y), 1.0))).rgb,
+					vec3(0), vec3(1));
+			}
+			reflection_ray.t_min = dist + 0.01;
+			trace_geometry_ray(reflection_ray, backface_culling, reflection_cull_mask);
+		}
+		// the effects below are looked for from where the leg starts
+		reflection_ray.t_min = walk_t_min;
+		through_tint = packUnorm4x8(vec4(tint, 1.0));
+	}
+
 	// Add the transparency encountered along the reflection ray
 
 	if (found_intersection(ray_payload_geometry))
@@ -1096,6 +1175,11 @@ main()
 		effects = flow_add_to_effects(effects, reflection_ray, get_rng(RNG_FLOW_JITTER), true,
 			global_ubo.first_person_model != 0 && include_player_model);
 	transparent = alpha_blend_premultiplied(transparent, effects * vec4(throughput, 1));
+
+	// the multiply layers passed above (MULTIPLY LAYERS ON THE RAY THROUGH), on
+	// all that is behind them
+	if (through_tint != 0xffffffffu)
+		throughput *= unpackUnorm4x8(through_tint).rgb;
 
 	// Fetched only now, as in primary_rays.rgen: before the effects and the
 	// march, the whole triangle stayed live through both. Neither touches

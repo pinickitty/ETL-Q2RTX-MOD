@@ -446,6 +446,46 @@ bool BSP_Q3_DecalByStages(const q3shader_t *sh)
     return Cvar_Get("map_et_decal_stages", "1", 0)->integer != 0;
 }
 
+/* A FILTER SHEET (2026-12-17; map_et_filter_multiply, 1 = on, Enemy Territory
+   maps only; 0 = as before). A see-through shader of one image that only
+   multiplies what is behind it by the image's colour - blendFunc filter
+   (GL_DST_COLOR GL_ZERO), or GL_ZERO GL_SRC_COLOR, which is the same sum - and
+   nothing else: no $lightmap, no second stage, nothing that moves. fueldump's
+   frozen river is ice over a sheet of this over its bed:
+   textures/fueldump/icelake_bottom, four units under the ice
+   (textures/fueldump/icelake_top), is icelake3.tga under "blendfunc filter" -
+   the riverbed and the snowy banks under the ice taken down to about two
+   thirds, which is the dark river the game shows under the mottled snow. With
+   one image and no alpha blend it had no stage program, so translate_shaders
+   made it SURF_TRANS66, and seen through the ice - a world face behind a world
+   face - the ray through it passed it whole (reflect_refract.rgen, the
+   same-model rule): the riverbed showed at its full brightness and the river's
+   mottling went flat (pictures/rg8, fueldump view 1: the river's spread 10
+   where the game's is 18). Now it is a multiply, as the darkening decal below
+   is (material.c A FILTER SHEET): the rays that cross it take its colour on
+   what they reach. On the 24 maps this is that shader alone, on 4 faces
+   (review_day/fixes/fix13_scan_filter.py); a grime or shadow overlay of this
+   form on another map turns from a pale veil into the darkening the game
+   draws. Not on Quake III maps, where none has been seen. */
+bool BSP_Q3_FilterSheet(const q3shader_t *sh)
+{
+    if (!q3_liquid_map_is_et || !sh || !sh->translucent || sh->no_draw || sh->alpha_test || sh->sky ||
+        sh->portal || sh->animated || sh->num_stages != 1)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA))
+        return false;
+    const q3stage_t *st = &sh->stages[0];
+    if (st->lightmap || st->white || st->video || st->env_map || !st->map[0] || st->rgbgen_entity)
+        return false;
+    // the image's own colour: no rgbGen vertex, const or wave to multiply in with it
+    if (st->rgbgen != Q3RGB_DEFAULT && st->rgbgen != Q3RGB_IDENTITY)
+        return false;
+    if (!((st->src_blend == Q3BF_DST_COLOR && st->dst_blend == Q3BF_ZERO) ||
+          (st->src_blend == Q3BF_ZERO && st->dst_blend == Q3BF_SRC_COLOR)))
+        return false;
+    return Cvar_Get("map_et_filter_multiply", "1", 0)->integer != 0;
+}
+
 /* A DARKENING DECAL (2026-12-10; map_q3_decal_multiply, 1 = on, 0 = left out
    as before). A decal (polygonOffset) of one image that only darkens what is
    under it - blendFunc GL_ZERO GL_ONE_MINUS_SRC_COLOR, the q3shader.c
