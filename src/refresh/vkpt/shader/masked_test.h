@@ -131,8 +131,13 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 	   alphaTest read it. */
 	if (triangle.instance_index != ~0u)
 	{
+		/* (Not an Enemy Territory model's own light, which uses the same fields
+		   - main.c q3_model_light_instance, constants.h Q3_MODEL_LIGHT_FLAG.
+		   Taken for a burn, its light values were read as a burn picture and an
+		   edge, and every cut-out surface of every ET model was cut away whole:
+		   goldrush's Jagdpanther had no road wheels or sprockets, 2026-12-17.) */
 		const uint burn = instance_buffer.model_instances[triangle.instance_index].instance_pad0;
-		if (burn != 0u)
+		if (burn != 0u && (burn & Q3_MODEL_LIGHT_FLAG) == 0u)
 		{
 			const vec3 bw = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 			const vec2 burn_st = triangle.tex_coords * bw;
