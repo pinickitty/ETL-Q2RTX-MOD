@@ -1121,6 +1121,13 @@ main()
 			env *= global_ubo.pt_sky_brightness;
 		else
 			env *= global_ubo.pt_physical_sky_brightness;
+		/* Cards past the sky brush here too (glow_past_sky). Inside an oval on
+		   etl_beach's searchlight beams the eye met the beam's near wall first,
+		   the ray through it met the sky, and the far wall past the sky was
+		   lost: a dark ellipse where each cone crosses the sky's plane
+		   (2026-12-17). */
+		if (global_ubo.pt_effects_past_sky > 0 && found_intersection(ray_payload_geometry))
+			env += glow_past_sky(reflection_ray, ray_payload_geometry.hit_distance);
 		
 		transparent = alpha_blend(transparent, vec4(env * throughput, 1));
 		opaque_overlay = vec4(opaque_overlay.rgb + env * throughput, 1);

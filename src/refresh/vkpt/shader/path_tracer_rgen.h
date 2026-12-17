@@ -2335,6 +2335,46 @@ sample_emissive_texture(uint material_id, MaterialInfo minfo, vec2 tex_coord, ve
 	return vec3(0);
 }
 
+/* GLOW PAST THE SKY (pt_effects_past_sky, Enemy Territory). The game draws its
+   sky behind everything, so a card that stands out past the map's sky brush
+   still shows - etl_beach's three searchlight beams (textures/sfx/beam_dusty2)
+   rise from the bunkers to z 2500 through a sky at 1792, and were cut off where
+   they met it. Where the eye's ray meets the sky, the see-through geometry past
+   it is looked at (trace_caustic_hit, two surfaces at most) and each glowing
+   kind-TRANSPARENT surface's emissive map, times its emissive factor, is added:
+   an additive card, as the game adds it. ray_payload_geometry is the sky's
+   again on return. Called by primary_rays.rgen where the eye's ray meets the
+   sky, and by reflect_refract.rgen where a ray seen through something (a
+   beam's near wall) or reflected does. */
+vec3 glow_past_sky(Ray ray, float t_sky)
+{
+	const RayPayloadGeometry sky_hit = ray_payload_geometry;
+	Ray r = ray;
+	r.t_min = t_sky + 0.01;
+	r.t_max = PRIMARY_RAY_T_MAX;
+	vec3 sum = vec3(0);
+	for (int k = 0; k < 2; k++)
+	{
+		trace_caustic_hit(r);
+		if (!found_intersection(ray_payload_geometry))
+			break;
+		const Triangle t = get_hit_triangle(ray_payload_geometry);
+		if ((t.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT && t.emissive_factor > 0.0)
+		{
+			const MaterialInfo mi = get_material_info(t.material_id);
+			if (mi.emissive_texture != 0u)
+			{
+				const vec2 uv = t.tex_coords * get_hit_barycentric(ray_payload_geometry);
+				sum += sample_emissive_texture(t.material_id, mi, uv, vec2(0), vec2(0), 0.0) * t.emissive_factor;
+			}
+		}
+		r.t_min = ray_payload_geometry.hit_distance + 0.01;
+	}
+	ray_payload_geometry = sky_hit;
+	return sum;
+}
+
+
 vec3 get_emissive_shell(uint material_id)
 {
 	vec3 c = vec3(0);
