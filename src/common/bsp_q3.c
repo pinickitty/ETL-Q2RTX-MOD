@@ -743,6 +743,45 @@ static bool orient_triangle(const q3vtx_t **a, const q3vtx_t **b, const q3vtx_t 
     return true;
 }
 
+/* THE BSP'S OWN WINDING (2026-12-17). The game draws and culls a face, a model
+   soup or a foliage mesh by its index order and never looks at the vertex
+   normals; orient_triangle above turned a triangle round whenever its normals
+   pointed the other way. Many map models (.ase rocks, telephones, ivy...) have
+   such normals on many faces - etl_bergen's distant island 146 of its 305
+   triangles, up to 1360 triangles on etl_warbell - and primary and sky-portal
+   rays cull back faces, so faces the game draws facing the eye vanished:
+   bergen's island top showed the fogged sea through it, etl_ice's mountain a
+   pink wedge of the portal's sky. Now the stored order is kept (it agrees with
+   the plane normal on 46700 of 46710 planar triangles of etl_bergen), and a
+   triangle whose normals point against it has them turned instead, for this
+   copy of it, so it shades as the face that is drawn. Patches keep
+   orient_triangle: their tessellation has no winding of its own.
+   map_q3_keep_winding 0 = the old way, for A/B. */
+static bool keep_winding(void)
+{
+    return Cvar_Get("map_q3_keep_winding", "1", 0)->integer != 0;
+}
+
+static bool face_triangle(q3vtx_t *v)
+{
+    vec3_t e1, e2, n, vn;
+
+    VectorSubtract(v[1].xyz, v[0].xyz, e1);
+    VectorSubtract(v[2].xyz, v[0].xyz, e2);
+    CrossProduct(e2, e1, n);
+
+    if (VectorLength(n) < 0.001f)
+        return false;
+
+    VectorAdd(v[0].normal, v[1].normal, vn);
+    VectorAdd(vn, v[2].normal, vn);
+    if (DotProduct(vn, n) < 0) {
+        for (int k = 0; k < 3; k++)
+            VectorInverse(v[k].normal);
+    }
+    return true;
+}
+
 static bool add_clip_plane(cplane_t *planes, int *count, const vec3_t normal, float dist)
 {
     for (int i = 0; i < *count; i++) {
@@ -1314,6 +1353,7 @@ static int build_trisurf(q3load_t *L, int surfnum)
             return Q_ERR_SUCCESS;
     }
 
+    const bool keep = keep_winding();
     range->firsttri = L->tris.count;
     for (int i = 0; i < ni; i += 3) {
         q3vtx_t v[3];
@@ -1328,7 +1368,7 @@ static int build_trisurf(q3load_t *L, int surfnum)
                 VectorMA(v[k].xyz, lift, v[k].normal, v[k].xyz);
         }
         const q3vtx_t *a = &v[0], *b = &v[1], *c = &v[2];
-        if (!orient_triangle(&a, &b, &c))
+        if (keep ? !face_triangle(v) : !orient_triangle(&a, &b, &c))
             continue;
         q3tri_t *tri = array_push(&L->tris);
         tri->v[0] = *a;
@@ -1378,6 +1418,7 @@ static int build_foliage(q3load_t *L, int surfnum)
             return Q_ERR_SUCCESS;
     }
 
+    const bool keep = keep_winding();
     range->firsttri = L->tris.count;
     for (int n = 0; n < ninst; n++) {
         const float *origin = L->verts[fv + nv + n].xyz;
@@ -1392,7 +1433,7 @@ static int build_foliage(q3load_t *L, int surfnum)
                 VectorAdd(v[k].xyz, origin, v[k].xyz);
             }
             const q3vtx_t *a = &v[0], *b = &v[1], *c = &v[2];
-            if (!orient_triangle(&a, &b, &c))
+            if (keep ? !face_triangle(v) : !orient_triangle(&a, &b, &c))
                 continue;
             q3tri_t *tri = array_push(&L->tris);
             tri->v[0] = *a;
