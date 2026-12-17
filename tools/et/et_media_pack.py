@@ -114,6 +114,9 @@ VARIANT = re.compile(r"_(landmine|nofoliage|axis|allied|slick|ladder|nodraw|noim
 SAME = {frozenset(p) for p in (("rubble", "gravel"), ("rubble", "rock"), ("gravel", "rock"), ("gravel", "dirt"),
         ("grass", "dirt"), ("gravel", "sand"), ("grass", "foliage"), ("carpet", "cloth"), ("roof", "tile"),
         ("gravel", "concrete"), ("rubble", "concrete"), ("rubble", "brick"), ("rubble", "dirt"), ("glass", "lamp"))}
+# no shine at all, its bumps kept: the mapper's word, over the table's (LOOK). Erdenberg's
+# rock and ground: the sky's light lay over them like a thin haze (its maker's choice, 2026-12-17)
+DULL = ("textures/erd_terrain/", "textures/erdenberg/")
 # what rests on these is asked of the vision model, if it has been run
 ASK_VISION = ("folder", "picture's name", "picture's folder", "default", "")
 VISION = {"stone": "rock"}          # its word -> ours
@@ -499,6 +502,10 @@ def build(game, outdir):
     for r in sorted(rows, key=lambda r: r["name"]):
         area += int(r["area"])
         sh, mat, entry = shaders.get(r["name"]), r["material"], []
+
+        def shine(m, dull=r["name"].startswith(DULL)):
+            return 0 if dull else LOOK[m][3]
+
         # "tile" is the shiniest there is; on the vision model's word alone it was
         # etl_sp_delivery's concrete ceilings, which mirrored the lamps under them
         if mat == "tile" and r["evidence"] == "vision":
@@ -531,11 +538,11 @@ def build(game, outdir):
                 got = maps_of(pic, m)
                 if got:
                     entry += ["stage%d_texture_normals %s" % (i, got[0]), "stage%d_texture_roughness %s" % (i, got[1]),
-                              "stage%d_specular_factor %g" % (i, LOOK[m][3])]
+                              "stage%d_specular_factor %g" % (i, shine(m))]
         elif pics:
             got = maps_of(pics[0][0], mat)
             if got:
-                entry = ["texture_normals " + got[0], "texture_roughness " + got[1], "specular_factor %g" % LOOK[mat][3],
+                entry = ["texture_normals " + got[0], "texture_roughness " + got[1], "specular_factor %g" % shine(mat),
                          "metalness_factor 0"]
         if entry:
             lines += ["", r["name"] + ":"] + ["\t" + e for e in entry]
