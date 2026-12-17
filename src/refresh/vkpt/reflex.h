@@ -90,6 +90,11 @@ void Reflex_SetMarkerForFrame(VkLatencyMarkerNV marker, uint64_t present_id);
 // The presentID for the frame being built, to tag its present with.
 uint64_t Reflex_CurrentPresentID(void);
 
+// The id to put on a present: the current one the first time it is asked for, 0 (no id)
+// after that. A present must carry a LARGER id than any before it on the swapchain, and
+// frames drawn without a Reflex_SleepAndBeginFrame (map loading) would repeat the last.
+uint64_t Reflex_ClaimPresentID(void);
+
 // Tells the driver that `queue` is presenting outside the normal render loop, which is
 // what the frame generation present thread does. Without this the driver reads those
 // presents as application render submissions and its pacing maths goes wrong.

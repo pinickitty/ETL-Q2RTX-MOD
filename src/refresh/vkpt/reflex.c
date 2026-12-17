@@ -613,6 +613,19 @@ uint64_t Reflex_CurrentPresentID(void)
     return reflex_present_id;
 }
 
+/* PRESENT IDS NEVER REPEAT (2026-12-17). Only Reflex_SleepAndBeginFrame advances the
+   id, and the loading screens present without it, so their presents repeated the last
+   id - VUID-VkPresentIdKHR-presentIds-04999, a few times every map load. */
+static uint64_t reflex_present_id_claimed = 0;
+
+uint64_t Reflex_ClaimPresentID(void)
+{
+    if (reflex_present_id == 0 || reflex_present_id <= reflex_present_id_claimed)
+        return 0;
+    reflex_present_id_claimed = reflex_present_id;
+    return reflex_present_id;
+}
+
 void Reflex_SleepAndBeginFrame(void)
 {
     /* Ahead of the mode, which reads the answer for the VRR cap. */

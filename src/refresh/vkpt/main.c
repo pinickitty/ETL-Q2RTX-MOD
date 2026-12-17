@@ -8931,51 +8931,55 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 		VkImageSubresourceRange reflectRange = subresource_range_reflect;
 		VkImageSubresourceRange specularRange = subresource_range_reflect;
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_REFLECT_MOTION], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		/* These images live in GENERAL (created so, and every barrier below returns
+		   them to it), so they are cleared in GENERAL: the clears named
+		   TRANSFER_DST_OPTIMAL without a transition into it, which the validation
+		   layer reports every frame (VUID-vkCmdDraw-None-09600). */
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_REFLECT_MOTION], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_REFLECT_MOTION],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_ALBEDO], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_ALBEDO], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_ALBEDO],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
 		// VKPT_IMG_PT_RAY_LENGTH is no longer cleared or written: its only reader
 		// (indirect_lighting.rgen) has been commented out for a long time.
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_ROUGHNESS], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_ROUGHNESS], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_ROUGHNESS],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_NORMAL], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_NORMAL], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_NORMAL],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
@@ -8984,72 +8988,72 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 
 
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_SPECULAR_ALBEDO], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_SPECULAR_ALBEDO], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_SPECULAR_ALBEDO],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_BEFORE_TRANSPARENT], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_BEFORE_TRANSPARENT], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_BEFORE_TRANSPARENT],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_RAYLENGTH_DIFFUSE], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_RAYLENGTH_DIFFUSE], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_RAYLENGTH_DIFFUSE],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_RAYLENGTH_SPECULAR], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_RAYLENGTH_SPECULAR], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_RAYLENGTH_SPECULAR],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_REFLECTED_ALBEDO], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &reflectRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_PT_REFLECTED_ALBEDO], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &reflectRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_PT_REFLECTED_ALBEDO],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 
-		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_DLSS_RAYLENGTH_SPECULAR], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &emptyColor, 1, &specularRange);
+		vkCmdClearColorImage(trace_cmd_buf, qvk.images[VKPT_IMG_DLSS_RAYLENGTH_SPECULAR], VK_IMAGE_LAYOUT_GENERAL, &emptyColor, 1, &specularRange);
 
 		IMAGE_BARRIER(trace_cmd_buf,
 			.image = qvk.images[VKPT_IMG_DLSS_RAYLENGTH_SPECULAR],
 			.subresourceRange = subresource_range_reflect,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			);
 		
@@ -10895,7 +10899,7 @@ R_EndFrame_RTX(void)
 
 	/* Tag the present with this frame's Reflex id so the driver can tie it back to
 	   the markers above. Harmless when Reflex is off. */
-	uint64_t reflex_present_id = Reflex_CurrentPresentID();
+	uint64_t reflex_present_id = Reflex_ClaimPresentID();   // 0 when already sent
 	VkPresentIdKHR present_id_info = {
 		.sType          = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
 		.swapchainCount = 1,
@@ -11278,7 +11282,7 @@ R_EndFrame_RTX(void)
 		uint64_t real_target_us = base_us + (uint64_t)(slot * (double)fg_generated_count);
 		if (!FGPresent_Enqueue(qvk.swap_chain, qvk.current_swap_chain_image_index,
 			qvk.semaphores_present[qvk.current_swap_chain_image_index], real_target_us,
-			min_gap_us, Reflex_CurrentPresentID(), qvk.frame_counter, fg_timeline_value,
+			min_gap_us, reflex_present_id, qvk.frame_counter, fg_timeline_value,
 			fg_generated_count, fg_group_size, fg_pace))
 		{
 			fg_presented_by_thread = false;   // fall through to the inline present below
