@@ -79,6 +79,7 @@ extern mtexinfo_t nulltexinfo;
 static cvar_t *map_q3_curve_error;
 static cvar_t *map_q3_curve_clip_error;
 
+#define Q3_MAX_LIGHTMAP_PAGES   4096    // a lightmapNum past this is taken for none
 #define Q3_CURVE_MAX_STEPS      24      // per bezier span, per direction
 #define Q3_CURVE_MAX_CONTROL    129     // control points per patch side
 #define Q3_FACET_THICKNESS      2.0f    // depth of a curve facet's collision slab
@@ -120,6 +121,7 @@ static void array_free(q3array_t *a)
 typedef struct {
     vec3_t  xyz;
     vec2_t  st;
+    vec2_t  lm;         // where on its lightmap page, 0..1 (THE LIGHTMAP AT EACH FACE)
     vec3_t  normal;
     float   alpha;      // the drawvert's colour alpha, 0..1: alphaGen vertex
     float   light;      // how much of the light under it shows, 0..1 (A DECAL'S OWN LIGHT)
@@ -129,6 +131,8 @@ typedef struct {
 
 typedef struct {
     q3vtx_t v[3];
+    int     lightmap;   // its lightmap page, -1 none (build_surfaces)
+    int     surface;    // the file's surface it is of
     int     shader;
     byte    foliage;    // 1 + its place's number & 3 for a foliage mesh's (build_foliage), else 0: mface_t.q3_foliage
 } q3tri_t;
@@ -844,6 +848,8 @@ static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height
                     VectorMA(out->xyz, w, cp->xyz, out->xyz);
                     out->st[0] += w * cp->st[0];
                     out->st[1] += w * cp->st[1];
+                    out->lm[0] += w * cp->lightmap[0];
+                    out->lm[1] += w * cp->lightmap[1];
                     VectorMA(out->normal, w, cp->normal, out->normal);
                     out->alpha += w * cp->color[3] * (1.0f / 255);
                 }
@@ -1182,6 +1188,8 @@ static void vertex_from_draw(const q3drawvert_t *dv, q3vtx_t *out)
     VectorCopy(dv->xyz, out->xyz);
     out->st[0] = dv->st[0];
     out->st[1] = dv->st[1];
+    out->lm[0] = dv->lightmap[0];
+    out->lm[1] = dv->lightmap[1];
     VectorCopy(dv->normal, out->normal);
     out->alpha = dv->color[3] * (1.0f / 255);
     out->light = 1.0f;
@@ -1252,6 +1260,69 @@ static void read_lightmap_tga(const char *path, q3lightmap_t *lm)
         }
     }
     FS_FreeFile(data);
+}
+
+// where a map's own lightmap pages are: maps/et/<x>.bsp -> maps/<x>, as the map's
+// file is renamed as its pk3 loads and its lightmaps' folder is not
+static void lightmap_folder(const char *mapname, char *base, size_t size)
+{
+    Q_strlcpy(base, mapname, size);
+    char *dot = strrchr(base, '.');
+    if (dot)
+        *dot = 0;
+    if (!Q_strncasecmp(base, "maps/et/", 8))
+        memmove(base + 5, base + 8, strlen(base + 8) + 1);
+}
+
+/* THE LIGHTMAP PAGES, FOR THE RENDERER (2026-12-17; vkpt bsp_mesh.c THE
+   LIGHTMAPS THEMSELVES): read again when it asks, not kept here - an etl_ map's
+   are eleven pages of 2048 x 2048, 138MB. The file is read again only for
+   the pages it holds itself. */
+void BSP_Q3_LoadLightmaps(const bsp_t *bsp, byte **pages, int *w, int *h)
+{
+    const int count = bsp ? min(bsp->q3_numlightmaps, Q3_MAX_LIGHTMAP_PAGES) : 0;
+    const size_t size = Q3_LIGHTMAP_SIZE * Q3_LIGHTMAP_SIZE * 3;
+    byte *file = NULL;
+    const byte *lump = NULL;
+    int internal = 0;
+    char base[MAX_QPATH];
+
+    for (int n = 0; n < count; n++) {
+        pages[n] = NULL;
+        w[n] = h[n] = 0;
+    }
+    if (count <= 0)
+        return;
+    if (bsp->q3_filelightmaps > 0) {
+        const int filelen = FS_LoadFile(bsp->name, (void **)&file);
+        if (file && filelen >= (int)sizeof(q3dheader_t)) {
+            const q3dheader_t *header = (const q3dheader_t *)file;
+            const uint32_t ofs = LittleLong(header->lumps[Q3_LUMP_LIGHTMAPS].fileofs);
+            const uint32_t len = LittleLong(header->lumps[Q3_LUMP_LIGHTMAPS].filelen);
+            if ((uint64_t)ofs + len <= (uint64_t)filelen) {
+                lump = file + ofs;
+                internal = (int)(len / size);
+            }
+        }
+    }
+    lightmap_folder(bsp->name, base, sizeof(base));
+    for (int n = 0; n < count; n++) {
+        q3lightmap_t lm;
+
+        memset(&lm, 0, sizeof(lm));
+        if (n < internal) {
+            lm.rgb = Z_Malloc(size);
+            memcpy(lm.rgb, lump + n * size, size);
+            lm.w = lm.h = Q3_LIGHTMAP_SIZE;
+        } else {
+            read_lightmap_tga(va("%s/lm_%04d.tga", base, n), &lm);
+        }
+        pages[n] = lm.rgb;
+        w[n] = lm.w;
+        h[n] = lm.h;
+    }
+    if (file)
+        FS_FreeFile(file);
 }
 
 // a baked light as the game shows it, 0..1: four times the number, a brighter one
@@ -1492,17 +1563,10 @@ static void build_decal_light(q3load_t *L, const char *mapname)
     const int internal = lump && lumplen > 0 ? lumplen / (Q3_LIGHTMAP_SIZE * Q3_LIGHTMAP_SIZE * 3) : 0;
     for (int i = 0; i < L->numsurfaces; i++)
         numlms = max(numlms, (int)LittleLong(L->surfaces[i].lightmapNum) + 1);
-    if (numlms < 1 || numlms > 4096)
+    if (numlms < 1 || numlms > Q3_MAX_LIGHTMAP_PAGES)
         return;
     lms = Z_Mallocz(sizeof(*lms) * numlms);
-
-    // maps/et/<x>.bsp -> maps/<x>: the map's file is renamed as its pk3 loads, its lightmaps' folder is not
-    Q_strlcpy(base, mapname, sizeof(base));
-    char *dot = strrchr(base, '.');
-    if (dot)
-        *dot = 0;
-    if (!Q_strncasecmp(base, "maps/et/", 8))
-        memmove(base + 5, base + 8, strlen(base + 8) + 1);
+    lightmap_folder(mapname, base, sizeof(base));
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
@@ -1924,6 +1988,8 @@ static void lerp_vertex(const q3vtx_t *a, const q3vtx_t *b, float da, float db, 
     }
     out->st[0] = a->st[0] + f * (b->st[0] - a->st[0]);
     out->st[1] = a->st[1] + f * (b->st[1] - a->st[1]);
+    out->lm[0] = a->lm[0] + f * (b->lm[0] - a->lm[0]);
+    out->lm[1] = a->lm[1] + f * (b->lm[1] - a->lm[1]);
     out->alpha = a->alpha + f * (b->alpha - a->alpha);
     out->light = a->light + f * (b->light - a->light);
     // (one face's corners all have their own light or none: A CUT-OUT'S OWN LIGHT)
@@ -1932,7 +1998,8 @@ static void lerp_vertex(const q3vtx_t *a, const q3vtx_t *b, float da, float db, 
     memcpy(out->tuft, a->tuft, sizeof(out->tuft));
 }
 
-static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
+// (the pieces of `from` - its shader, lightmap page and surface)
+static void emit_clipped(q3array_t *out, const q3clippoly_t *p, const q3tri_t *from)
 {
     for (int i = 1; i + 1 < p->numverts; i++) {
         vec3_t e1, e2, n;
@@ -1945,7 +2012,9 @@ static void emit_clipped(q3array_t *out, const q3clippoly_t *p, int shader)
         tri->v[0] = p->v[0];
         tri->v[1] = p->v[i];
         tri->v[2] = p->v[i + 1];
-        tri->shader = shader;
+        tri->shader = from->shader;
+        tri->lightmap = from->lightmap;
+        tri->surface = from->surface;
         tri->foliage = 0;       // clip_world_to_leaves sets it, from the triangle these are pieces of
     }
 }
@@ -1976,12 +2045,12 @@ static int clip_tri_to_leaves(const q3load_t *L, const q3tri_t *tri, q3array_t *
             // (LittleLong is unsigned: the cluster goes through an int, or -1 never tests < 0)
             if (leaf >= 0 && leaf < L->numleafs && (int)LittleLong(L->leafs[leaf].cluster) < 0 && L->numclusters > 0)
                 buried++;
-            emit_clipped(out, &p, tri->shader);
+            emit_clipped(out, &p, tri);
             (*pieces)++;
             continue;
         }
         if (p.node >= L->numnodes) {
-            emit_clipped(out, &p, tri->shader);
+            emit_clipped(out, &p, tri);
             (*pieces)++;
             continue;
         }
@@ -2418,6 +2487,20 @@ static int build_surfaces(q3load_t *L)
             // flares, and on the server everything that only draws
             break;
         }
+
+#if USE_REF
+        /* THE LIGHTMAP AT EACH FACE (2026-12-17; vkpt bsp_mesh.c THE LIGHTMAPS
+           THEMSELVES): every triangle drawn of the surface knows its page and
+           the surface it is of; each corner already has its place on the page
+           (q3vtx_t.lm). Foliage has none: a mesh placed many times over is lit
+           at its corners. */
+        const int lightmap = type == Q3_MST_FOLIAGE ? -1 : (int)LittleLong(s->lightmapNum);
+        for (int t = 0; t < L->ranges[i].numtris; t++) {
+            q3tri_t *tri = &ARRAY_AT(L->tris, q3tri_t, L->ranges[i].firsttri + t);
+            tri->lightmap = (lightmap >= 0 && lightmap < Q3_MAX_LIGHTMAP_PAGES) ? lightmap : -1;
+            tri->surface = i;
+        }
+#endif
     }
 
     return Q_ERR_SUCCESS;
@@ -2865,9 +2948,15 @@ static void weld_geometry(q3load_t *L)
 }
 
 // The UV mapping that passes exactly through a triangle's three corners,
-// taken in the triangle's own plane (no component along its normal).
-static void triangle_uv_axis(const q3tri_t *tri, float axis[2][4])
+// taken in the triangle's own plane (no component along its normal): of the
+// texture, or with `lightmap` of the lightmap page (THE LIGHTMAP AT EACH FACE).
+static void triangle_uv_axis(const q3tri_t *tri, bool lightmap, float axis[2][4])
 {
+    const float *uv[3] = {
+        lightmap ? tri->v[0].lm : tri->v[0].st,
+        lightmap ? tri->v[1].lm : tri->v[1].st,
+        lightmap ? tri->v[2].lm : tri->v[2].st
+    };
     double e1[3], e2[3];
     for (int k = 0; k < 3; k++) {
         e1[k] = (double)tri->v[1].xyz[k] - tri->v[0].xyz[k];
@@ -2882,14 +2971,14 @@ static void triangle_uv_axis(const q3tri_t *tri, float axis[2][4])
     for (int c = 0; c < 2; c++) {
         double ax[3] = { 0, 0, 0 };
         if (ok) {
-            double d1 = (double)tri->v[1].st[c] - tri->v[0].st[c];
-            double d2 = (double)tri->v[2].st[c] - tri->v[0].st[c];
+            double d1 = (double)uv[1][c] - uv[0][c];
+            double d2 = (double)uv[2][c] - uv[0][c];
             double alpha = (a22 * d1 - a12 * d2) / det;
             double beta = (a11 * d2 - a12 * d1) / det;
             for (int k = 0; k < 3; k++)
                 ax[k] = alpha * e1[k] + beta * e2[k];
         }
-        double off = tri->v[0].st[c];
+        double off = uv[0][c];
         for (int k = 0; k < 3; k++) {
             axis[c][k] = (float)ax[k];
             off -= ax[k] * tri->v[0].xyz[k];
@@ -3076,6 +3165,18 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     bsp->extended = true;
     bsp->q3 = true;
     bsp->et = LittleLong(L.header->version) == ET_BSPVERSION;
+    // the lightmap pages its surfaces name, and those of them in the file (BSP_Q3_LoadLightmaps)
+    bsp->q3_numlightmaps = 0;
+    for (int i = 0; i < L.numsurfaces; i++) {
+        const int n = (int)LittleLong(L.surfaces[i].lightmapNum);
+        if (n >= 0 && n < Q3_MAX_LIGHTMAP_PAGES)
+            bsp->q3_numlightmaps = max(bsp->q3_numlightmaps, n + 1);
+    }
+    {
+        int lmlen = 0;
+        get_lump(&L, Q3_LUMP_LIGHTMAPS, 1, &lmlen);
+        bsp->q3_filelightmaps = lmlen > 0 ? lmlen / (128 * 128 * 3) : 0;
+    }
 #if USE_REF
     if (bsp->et)
         Com_Printf("Enemy Territory map: %d surfaces, %d triangles, %d foliage meshes placed%s\n",
@@ -3397,7 +3498,12 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         out->texinfo = bsp->texinfo + tri->shader;
         out->q3_foliage = tri->foliage;
         out->uv_mapped = true;
-        triangle_uv_axis(tri, out->uv_axis);
+        triangle_uv_axis(tri, false, out->uv_axis);
+        // (THE LIGHTMAP AT EACH FACE: the page + 1, and its mapping as the texture's)
+        out->q3_lightmap = tri->lightmap >= 0 ? tri->lightmap + 1 : 0;
+        out->q3_surface = tri->surface;
+        if (out->q3_lightmap)
+            triangle_uv_axis(tri, true, out->lm_axis);
         out->firstbasis = i * 3;
 
         triangle_sdir(tri, sdir);

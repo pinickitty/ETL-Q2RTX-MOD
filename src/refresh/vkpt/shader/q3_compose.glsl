@@ -134,6 +134,123 @@ float q3_game_power(float a, float share)
 	return log(q3_game_light(a, share)) / log(share);
 }
 
+/* THE MAP'S OWN LIGHTMAP AT THE SURFACE SEEN (2026-12-17; pt_q3_lightmap,
+   global_ubo.h q3_lightmap_*; vkpt bsp_mesh.c THE LIGHTMAPS THEMSELVES). Where
+   the eye's ray met a surface that has a lightmap - the world's, or a brush
+   entity's, which is a range of the world's own primitives from its
+   render_prim_offset - its place on the page, put together from the
+   primitive's corners by the hit's barycentrics. Both are the visibility
+   buffer's, which reflect_refract.rgen leaves as what is seen through glass or
+   water. `at`: that place in the pages' picture, in texels; `cell`: the page's
+   square there, its two corners. False: no lightmap there - a model, a
+   surface the compiler lit at its corners, a map with none made. */
+bool q3_lightmap_place(ivec2 ipos, out vec2 at, out vec4 cell)
+{
+	at = vec2(0.0);
+	cell = vec4(0.0);
+	if (global_ubo.pt_q3_lightmap <= 0.0 || global_ubo.q3_lightmap_images.x < 0.5)
+		return false;
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	uint prim = vis.y;
+	if (vis.x != ~0u)
+	{
+		if (vis.x >= MAX_MODEL_INSTANCES
+			|| instance_buffer.model_instances[vis.x].source_buffer_idx != VERTEX_BUFFER_WORLD
+			|| instance_buffer.model_instances[vis.x].render_buffer_idx != VERTEX_BUFFER_WORLD)
+			return false;
+		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+	}
+	if (float(prim) >= global_ubo.q3_lightmap_images.w)
+		return false;
+	// (four texels a primitive: its page + 1, then each corner's place, 16 bits a way)
+	const uint data = uint(global_ubo.q3_lightmap_images.y + 0.5);
+	const uint data_w = max(uint(global_ubo.q3_lightmap_images.z + 0.5), 1u);
+	uint word[4];
+	for (uint k = 0u; k < 4u; k++)
+	{
+		const uint i = prim * 4u + k;
+		word[k] = packUnorm4x8(global_texelFetch(data, ivec2(i % data_w, i / data_w)));
+	}
+	const uint page = word[0] & 0xffffu;
+	if (page == 0u)
+		return false;
+	const vec2 bary = texelFetch(TEX_PT_VISBUF_BARY_A, ipos, 0).xy;
+	const vec2 st = unpackUnorm2x16(word[1]) * (1.0 - bary.x - bary.y)
+		+ unpackUnorm2x16(word[2]) * bary.x + unpackUnorm2x16(word[3]) * bary.y;
+	const float side = global_ubo.q3_lightmap_layout.x;
+	const float across = max(global_ubo.q3_lightmap_layout.y, 1.0);
+	const vec2 corner = vec2(mod(float(page - 1u), across), floor(float(page - 1u) / across)) * side;
+	cell = vec4(corner, corner + vec2(side));
+	at = corner + clamp(st, vec2(0.0), vec2(1.0)) * side;
+	return true;
+}
+
+/* ... its light there: the four texels round `at`, each by its share, of them
+   those that a surface was drawn on alone (their fourth number is not 0 - the
+   compiler leaves black between its surfaces, and read through it darkened
+   every surface's edge). The game reads the page so, smooth and clamped at its
+   edge. rgb: the light as the game shows it, 1 = full light, times a - how much
+   of the four's share was a surface's; as the volume's pictures are, so that
+   rgb / a is the light and a how far it is known. */
+vec4 q3_lightmap_read(uint atlas, vec2 at, vec4 cell)
+{
+	const vec2 p = clamp(at, cell.xy + vec2(0.5), cell.zw - vec2(0.5)) - vec2(0.5);
+	const ivec2 i0 = ivec2(floor(p));
+	const ivec2 last = ivec2(cell.zw) - ivec2(1);
+	const vec2 f = p - vec2(i0);
+	vec4 sum = vec4(0.0);
+	for (int k = 0; k < 4; k++)
+	{
+		const ivec2 o = ivec2(k & 1, k >> 1);
+		const vec4 t = global_texelFetch(atlas, min(i0 + o, last));
+		if (t.a > 0.0)
+			sum += vec4(t.rgb, 1.0) * ((o.x != 0) ? f.x : 1.0 - f.x) * ((o.y != 0) ? f.y : 1.0 - f.y);
+	}
+	return sum;
+}
+
+/* ... and the least and the most of it round about (pt_q3_lightmap_edge): `peak`
+   (the light at `at`, its brightest channel), the texel nearest `at`, and the
+   texels `reach` away from that one along the page's two ways - along the
+   surface - each by its brightest channel. Only those of the same surface of the
+   file as the texel nearest `at` count: the page has other surfaces' texels
+   right beside its own, as bright or as dark as they happen to be. False when
+   that texel is none's. */
+bool q3_lightmap_edges(uint atlas, vec2 at, vec4 cell, float reach, float peak, out float e_lo, out float e_hi)
+{
+	e_lo = e_hi = peak;
+	const ivec2 first = ivec2(cell.xy), last = ivec2(cell.zw) - ivec2(1);
+	const ivec2 c = clamp(ivec2(floor(at)), first, last);
+	const vec4 here = global_texelFetch(atlas, c);
+	if (here.a <= 0.0)
+		return false;
+	const int r = clamp(int(reach + 0.5), 1, 16);
+	for (int k = 0; k < 5; k++)
+	{
+		const ivec2 q = c + ((k == 1) ? ivec2(r, 0) : (k == 2) ? ivec2(-r, 0) : (k == 3) ? ivec2(0, r) : (k == 4) ? ivec2(0, -r) : ivec2(0));
+		if (any(lessThan(q, first)) || any(greaterThan(q, last)))
+			continue;
+		const vec4 t = (k == 0) ? here : global_texelFetch(atlas, q);
+		if (abs(t.a - here.a) > 0.5 / 255.0)
+			continue;
+		const float t_peak = max(t.r, max(t.g, t.b));
+		e_lo = min(e_lo, t_peak);
+		e_hi = max(e_hi, t_peak);
+	}
+	return true;
+}
+
+/* How much the trace decides where the lightmap steps from e_lo to e_hi round a
+   surface (pt_q3_bake_fill_edge on the volume, pt_q3_lightmap_edge on the
+   lightmap itself): where the light grid's light there comes from open sky
+   (`way_open`), the step is a third and more, and the light is bright. Why each,
+   in q3_compose_light: WHERE THE LIGHTMAP HAS AN EDGE. */
+float q3_bake_edge_gate(float way_open, float e_lo, float e_hi)
+{
+	return smoothstep(0.3, 0.7, way_open) * smoothstep(1.3, 1.8, e_hi / max(e_lo, 1e-4))
+		* smoothstep(0.6, 0.9, e_hi * global_ubo.q3_bake_origin.w);
+}
+
 // how much of a light the map never had (global_ubo.h q3_flash) could reach `on`
 float q3_flash_leave(vec3 on, vec3 normal)
 {
@@ -335,6 +452,25 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				+ kw.y * mix(global_textureLod(ky, Q3_BAKE_UV(kg.x, kr.y, k0), 0.0), global_textureLod(ky, Q3_BAKE_UV(kg.x, kr.y, k1), 0.0), kf)
 				+ kw.z * global_textureLod(kz, Q3_BAKE_UV(kg.x, kg.y, kr.z), 0.0);
 	#undef Q3_BAKE_UV
+			/* ... OR, WHERE THE SURFACE SEEN HAS ONE, ITS OWN LIGHTMAP (pt_q3_lightmap;
+			   THE MAP'S OWN LIGHTMAP, above): the texels where the ray met it, as
+			   the game shows them, instead of the lightmaps gathered round about -
+			   a point every 21 to 72 units, which kept nothing smaller than two of
+			   them: etl_bergen's sunlit rectangle in the bunk room, the stripes its
+			   glass roof throws, etl_ice's fir shadow on the cliff (2026-12-17).
+			   Everything below - the curve, the least and the most, the trace
+			   deciding at an edge - is done to it as it was to the volume's. */
+			const uint lm_atlas = uint(global_ubo.q3_lightmap_images.x + 0.5);
+			vec2 lm_at;
+			vec4 lm_cell;
+			bool lm_seen = q3_lightmap_place(ipos, lm_at, lm_cell);
+			if (lm_seen)
+			{
+				const vec4 lm_had = q3_lightmap_read(lm_atlas, lm_at, lm_cell);
+				lm_seen = lm_had.a > 0.02;
+				if (lm_seen)
+					had = lm_had;
+			}
 			if (had.a > 0.02)
 			{
 				own_hue = had.rgb / had.a;
@@ -350,7 +486,26 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				   here: the floor is the bake x the lesser, the ceiling the
 				   bake x the greater. On even ground both are 1. */
 				float edge_lo = 1.0, edge_hi = 1.0;
-				if (global_ubo.pt_q3_bake_fill_edge > 0.0)
+				if (lm_seen)
+				{
+					/* (On the lightmap's own texels: pt_q3_lightmap_edge of them to
+					   each side, of the same surface. The gate is the volume's,
+					   below - the sun's or the sky's light, a hard step, bright -
+					   and keeps the traced sun's sharp shadows where the texels
+					   would be blocks: 4 units on the etl_ maps, 16 on the stock
+					   ones. etl_bergen's roof stripes, 0.41 to 0.56 of full light,
+					   are under its brightness and stay the lightmap's.) */
+					const float ec_peak = max(had.r, max(had.g, had.b)) / had.a;
+					float e_lo, e_hi;
+					if (global_ubo.pt_q3_lightmap_edge > 0.0 && ec_peak > 0.0
+						&& q3_lightmap_edges(lm_atlas, lm_at, lm_cell, global_ubo.pt_q3_lightmap_edge, ec_peak, e_lo, e_hi))
+					{
+						const float e_gate = q3_bake_edge_gate(way_open, e_lo, e_hi);
+						edge_lo = mix(1.0, clamp(e_lo / ec_peak, 0.0, 1.0), e_gate);
+						edge_hi = mix(1.0, clamp(e_hi / ec_peak, 1.0, 16.0), e_gate);
+					}
+				}
+				else if (global_ubo.pt_q3_bake_fill_edge > 0.0)
 				{
 					vec3 es = min(vec3(1.0), global_ubo.pt_q3_bake_fill_edge * global_ubo.q3_bake_cell.xyz);
 					bool ex = kw.x >= kw.y && kw.x >= kw.z, ey = !ex && kw.y >= kw.z;
@@ -398,8 +553,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 						   on its floor are the mapper's lights at the windows -
 						   0.1 to 0.3 of full, of which the trace has less: the
 						   floor went from 0.90 of the game's to 0.87.) */
-						float e_gate = smoothstep(0.3, 0.7, way_open) * smoothstep(1.3, 1.8, e_hi / max(e_lo, 1e-4))
-							* smoothstep(0.6, 0.9, e_hi * global_ubo.q3_bake_origin.w);
+						float e_gate = q3_bake_edge_gate(way_open, e_lo, e_hi);
 						edge_lo = mix(1.0, clamp(e_lo / ec_peak, 0.0, 1.0), e_gate);
 						edge_hi = mix(1.0, clamp(e_hi / ec_peak, 1.0, 16.0), e_gate);
 					}

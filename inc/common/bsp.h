@@ -153,6 +153,14 @@ typedef struct mface_s {
     // not divide by the image size. texinfo->axis is unused when uv_mapped.
     bool            uv_mapped;
     float           uv_axis[2][4];
+    // ... and its lightmap, where the file gives it one (bsp_q3.c THE LIGHTMAP
+    // AT EACH FACE): the page + 1 (0 = none), the surface of the file the
+    // triangle was cut from (its texels on the page are that surface's own),
+    // and where on the page in lm_axis above - u = DotProduct(point,
+    // lm_axis[0]) + lm_axis[0][3] in 0..1 of the page, not luxels (v likewise;
+    // lm_width stays 0)
+    int             q3_lightmap;
+    int             q3_surface;
 
 #if REF_GL
     int             texnum[2];
@@ -447,6 +455,10 @@ typedef struct bsp_s {
     const byte      *q3_lightgrid;
     vec3_t          q3_lightgrid_origin, q3_lightgrid_size;
     int             q3_lightgrid_bounds[3];
+    // how many lightmap pages its surfaces name (the highest lightmapNum + 1, 0
+    // none), and how many of the first are in the file itself; the rest are
+    // maps/<map>/lm_NNNN.tga (BSP_Q3_LoadLightmaps)
+    int             q3_numlightmaps, q3_filelightmaps;
     // the least light the map's compiler left anywhere: the worldspawn's
     // "_minlight" or "ambient", the larger, in q3map_sun's units (bsp_q3.c)
     float           q3_minlight;
@@ -508,6 +520,13 @@ void BSP_Q3_Init(void);
 // from its light grid: 0 .. about 380, where 64 and over is a surface shown at
 // its texture's full brightness. Below 0: the map has no grid, or none there.
 float BSP_Q3LightLevel(const bsp_t *bsp, const vec3_t p);
+#if USE_REF
+// A Quake III or Enemy Territory map's lightmap pages, all bsp->q3_numlightmaps
+// of them, as the game reads them - the file's own (128 x 128) or the
+// compiler's maps/<map>/lm_NNNN.tga: pages[n] RGB, w[n] x h[n], top row first,
+// Z_Malloc'd (the caller frees them); NULL where a page can't be read.
+void BSP_Q3_LoadLightmaps(const bsp_t *bsp, byte **pages, int *w, int *h);
+#endif
 
 // A Doom 3 flicker: light style `style` is D3Material_Level(material, time,
 // parms) / full - the glow's own expression, or the expression of the light

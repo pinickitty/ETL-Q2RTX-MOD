@@ -8694,6 +8694,7 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 
 	vkpt_physical_sky_update_ubo(ubo, &sun_light, render_world);
 	vkpt_q3_sky_upload(ubo, fd->time);
+	vkpt_q3_lightmap_upload(ubo);	// an Enemy Territory map's lightmaps at the surface seen (pt_q3_lightmap)
 	// a Quake 1 sky's light: its scale, which the shader multiplies the clouds
 	// by, times pt_q1_sky_light (the cloud height's size; prepare_ubo divides
 	// both back out of the sky as seen)

@@ -702,6 +702,9 @@ typedef struct bsp_mesh_s {
 void bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name);
 void bsp_mesh_destroy(bsp_mesh_t *wm);
 void bsp_mesh_register_textures(bsp_t *bsp);
+// an Enemy Territory map's own lightmaps at the surface the eye sees (bsp_mesh.c
+// THE LIGHTMAPS THEMSELVES, pt_q3_lightmap): their two pictures into the UBO
+void vkpt_q3_lightmap_upload(QVKUniformBuffer_t *ubo);
 void bsp_mesh_animate_light_polys(bsp_mesh_t *wm);
 uint32_t encode_normal(const vec3_t normal);
 

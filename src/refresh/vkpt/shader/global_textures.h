@@ -553,6 +553,18 @@ global_textureGrad(uint idx, vec2 tex_coord, vec2 d_x, vec2 d_y)
 	return textureGrad(GLOBAL_TEX(idx), tex_coord, d_x, d_y);
 }
 
+/* One texel exactly, unfiltered, from mip 0: a picture made as data rather than
+   to be looked at (q3_compose.glsl THE MAP'S OWN LIGHTMAP: which primitive is on
+   which lightmap page, and which surface each texel is of). Not through a
+   sampler, so pt_nearest and the mip chain have no say. */
+vec4
+global_texelFetch(uint idx, ivec2 texel)
+{
+	if(idx >= NUM_GLOBAL_TEXTUES)
+		return vec4(0);
+	return texelFetch(GLOBAL_TEX(idx), texel, 0);
+}
+
 ivec2
 global_textureSize(uint idx, int level)
 {

@@ -1608,6 +1608,333 @@ face_borders_contents(bsp_t *bsp, const mface_t *surf, int model_idx, int conten
 	return false;
 }
 
+/*
+THE LIGHTMAPS THEMSELVES, AT THE SURFACE THE EYE SEES (2026-12-17; pt_q3_lightmap,
+shader q3_compose.glsl, bsp_q3.c THE LIGHTMAP AT EACH FACE).
+
+An Enemy Territory surface shows its lightmap: the least light it shows and the
+most are that, under pt_q3_bake_fill_only 1 and pt_q3_bake_fill_most 1 (et.cfg).
+But what was read was the lightmaps GATHERED into a volume (client
+dynamiclights.c CL_ETBakeFill), one point every 21 to 72 units and six ways a
+surface can face, and anything the lightmap has that is smaller than two of
+those points was averaged away: etl_bergen's sunlit rectangle in the bunk room
+(the lightmap 1.00 inside, 0.50 out, one texel between - 4 units), the stripes
+the girders of its glass roof throw on the floor below (0.41 to 0.56, 20 units
+apart), etl_ice's fir tree's shadow on the cliff, a tenth of the lamps' pools.
+Lit against shaded, the game 2.05 on bergen's view 4 and the lightmap 2.76,
+the volume 2.18 and this renderer 1.66: it followed the volume.
+
+So the lightmap itself, read where the eye's ray met the surface. Two pictures,
+made here as the mesh is:
+
+ * THE PAGES, side by side in squares, as the game shows them: four times the
+   file's number, a brighter one scaled back to full light by its brightest
+   channel (R_ColorShiftLightingBytes), 255 = full light. A texel's fourth
+   number is which surface of the file it is of - its number mod 255, + 1 -
+   and 0 where no surface was drawn on the page: every lightmapped triangle is
+   drawn onto its page, half a texel wider all round (q3_lightmap_mark). The
+   compiler leaves the rest black, and read through, that black darkened the
+   edge of every surface by up to half a texel; and the trace decides where the
+   lightmap has an edge only from texels of the same surface (q3_compose.glsl
+   THE MAP'S OWN LIGHTMAP).
+
+ * THE PRIMITIVES, four texels each, by the number the primary ray leaves in
+   the visibility buffer (a brush entity's from its render_prim_offset): its
+   page + 1 (0 = none), then each corner's place in the page's square, 16 bits
+   a way. The shader puts the corners together by the hit's barycentrics.
+
+A door's or a lift's lightmap goes where it goes (the volume had it where its
+model's file has it, round the world's origin), a curve's is where it is drawn.
+
+The volume stays for what has no lightmap - models, what the compiler lit at its
+corners, surfaces with "surfaceparm nolightmap" - and for the bounces.
+
+The cost is memory: etl_bergen's eleven pages of 2048 x 2048 are 201MB on the
+GPU and as much in memory beside it (r_images keeps an image's pixels). Where the
+pages are more than pt_q3_lightmap_budget million texels (64: all of the 24 maps
+whole) they are halved until they are not. Made only where pt_q3_lightmap is on
+when the map loads; it can be turned off and on again while the map is played.
+*/
+#define Q3_LM_DATA_WIDTH    4096    // the primitives' picture: four texels each, a thousand a row
+#define Q3_LM_MAX_SIDE      16384   // neither picture wider or taller
+#define Q3_LM_MAX_SCALE     3       // halved at most three times
+
+static struct {
+	int         atlas, data;            // the two pictures (r_images), 0 = none
+	int         cell, across;           // a page's square in the first and how many in a row
+	int         width, height;
+	uint32_t    num_prims;
+	// while the mesh is made
+	int         num_pages, side, scale; // the largest page's side; how many times halved
+	byte        **pages;                // the file's, RGB (BSP_Q3_LoadLightmaps)
+	int         *page_w, *page_h;
+	uint32_t    *prims;                 // the second picture's pixels, four words a primitive
+	int         prim_rows;
+} q3_lm;
+
+static void
+q3_lightmap_free_pages(void)
+{
+	for (int n = 0; n < q3_lm.num_pages; n++)
+		Z_Free(q3_lm.pages[n]);
+	Z_Free(q3_lm.pages);
+	Z_Free(q3_lm.page_w);
+	Z_Free(q3_lm.page_h);
+	q3_lm.pages = NULL;
+	q3_lm.page_w = q3_lm.page_h = NULL;
+	q3_lm.num_pages = 0;
+}
+
+// Before the faces are cut into primitives: the pages read and laid out
+static void
+q3_lightmap_begin(const bsp_t *bsp, uint32_t max_prims)
+{
+	q3_lightmap_free_pages();
+	Z_Free(q3_lm.prims);
+	memset(&q3_lm, 0, sizeof(q3_lm));
+
+	if (!bsp->et || bsp->q3_numlightmaps <= 0 || Cvar_VariableValue("pt_q3_lightmap") <= 0.f || !max_prims)
+		return;
+
+	const int n = bsp->q3_numlightmaps;
+	q3_lm.pages = Z_Mallocz(sizeof(byte *) * n);
+	q3_lm.page_w = Z_Mallocz(sizeof(int) * n);
+	q3_lm.page_h = Z_Mallocz(sizeof(int) * n);
+	q3_lm.num_pages = n;
+	BSP_Q3_LoadLightmaps(bsp, q3_lm.pages, q3_lm.page_w, q3_lm.page_h);
+
+	int side = 0, loaded = 0;
+	for (int i = 0; i < n; i++)
+		if (q3_lm.pages[i]) {
+			side = max(side, max(q3_lm.page_w[i], q3_lm.page_h[i]));
+			loaded++;
+		}
+
+	const double budget = 1e6 * max(0.f, Cvar_Get("pt_q3_lightmap_budget", "64", 0)->value);
+	q3_lm.side = side;
+	for (q3_lm.scale = 0; loaded && q3_lm.scale <= Q3_LM_MAX_SCALE; q3_lm.scale++) {
+		q3_lm.cell = side >> q3_lm.scale;
+		// (as few squares as hold the pages, no wider or taller than a picture may be,
+		// the squarer of two alike: etl_ice's five pages are one row, not two of three)
+		int best = 0, best_rows = 0;
+		for (int a = 1; a <= n && q3_lm.cell >= 16; a++) {
+			const int r = (n + a - 1) / a;
+			if ((int64_t)a * q3_lm.cell > Q3_LM_MAX_SIDE || (int64_t)r * q3_lm.cell > Q3_LM_MAX_SIDE)
+				continue;
+			if (!best || a * r < best * best_rows || (a * r == best * best_rows && abs(a - r) < abs(best - best_rows))) {
+				best = a;
+				best_rows = r;
+			}
+		}
+		if (!best)
+			continue;
+		q3_lm.across = best;
+		q3_lm.width = best * q3_lm.cell;
+		q3_lm.height = best_rows * q3_lm.cell;
+		if ((double)q3_lm.width * q3_lm.height <= budget)
+			break;
+	}
+	q3_lm.prim_rows = (int)(((uint64_t)max_prims * 4 + Q3_LM_DATA_WIDTH - 1) / Q3_LM_DATA_WIDTH);
+	if (!loaded || q3_lm.scale > Q3_LM_MAX_SCALE || q3_lm.prim_rows > Q3_LM_MAX_SIDE) {
+		Com_Printf("Enemy Territory map: its lightmaps not read at each surface (%d of %d pages, %u primitives, "
+			"pt_q3_lightmap_budget %.0f)\n", loaded, n, max_prims, budget * 1e-6);
+		q3_lightmap_free_pages();
+		memset(&q3_lm, 0, sizeof(q3_lm));
+		return;
+	}
+	q3_lm.prims = Z_Mallocz((size_t)Q3_LM_DATA_WIDTH * q3_lm.prim_rows * 4);
+}
+
+// a place on the page, 0..1, as 16 bits of the page's square
+static inline uint32_t
+q3_lightmap_unorm16(float v, int page_side)
+{
+	v = max(0.f, min(v, 1.f)) * (float)page_side / (float)q3_lm.side;
+	return (uint32_t)(max(0.f, min(v, 1.f)) * 65535.f + 0.5f);
+}
+
+// The primitives just made of a face: where on its page each corner is (the
+// second picture). Every one is written, as none: a face's slots can have held
+// those of one moved to a model (deformVertexes) before.
+static void
+q3_lightmap_prims(const mface_t *surf, const VboPrimitive *prims, uint32_t first, uint32_t count)
+{
+	const int page = surf->q3_lightmap - 1;
+	const bool has = page >= 0 && page < q3_lm.num_pages && q3_lm.pages[page];
+
+	for (uint32_t k = 0; k < count; k++) {
+		const uint64_t at = (uint64_t)(first + k) * 4;
+		if (at + 4 > (uint64_t)Q3_LM_DATA_WIDTH * q3_lm.prim_rows)
+			return;
+		uint32_t *out = q3_lm.prims + at;
+		memset(out, 0, 4 * sizeof(uint32_t));
+		if (!has)
+			continue;
+		const float *corner[3] = { prims[k].pos0, prims[k].pos1, prims[k].pos2 };
+		out[0] = (uint32_t)page + 1;
+		for (int c = 0; c < 3; c++) {
+			const float s = DotProduct(corner[c], surf->lm_axis[0]) + surf->lm_axis[0][3];
+			const float t = DotProduct(corner[c], surf->lm_axis[1]) + surf->lm_axis[1][3];
+			out[1 + c] = q3_lightmap_unorm16(s, q3_lm.page_w[page]) | (q3_lightmap_unorm16(t, q3_lm.page_h[page]) << 16);
+		}
+	}
+}
+
+// One lightmapped triangle drawn onto its page in the first picture (its corners
+// in the page's texels, as halved): `mark` into the fourth number of every texel
+// whose middle is no more than half a texel outside it, where none is yet.
+static void
+q3_lightmap_mark(byte *px, int ox, int oy, int w, int h, const float c[3][2], byte mark)
+{
+	const float area2 = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
+	float lo[2], hi[2];
+
+	for (int k = 0; k < 2; k++) {
+		lo[k] = min(c[0][k], min(c[1][k], c[2][k])) - 1.f;
+		hi[k] = max(c[0][k], max(c[1][k], c[2][k])) + 1.f;
+	}
+	const int x0 = max(0, (int)floorf(lo[0])), x1 = min(w - 1, (int)ceilf(hi[0]));
+	const int y0 = max(0, (int)floorf(lo[1])), y1 = min(h - 1, (int)ceilf(hi[1]));
+
+	if (fabsf(area2) < 1e-6f) {
+		// (no area on the page: the texel under its middle)
+		const int x = (int)((c[0][0] + c[1][0] + c[2][0]) / 3.f), y = (int)((c[0][1] + c[1][1] + c[2][1]) / 3.f);
+		if (x >= 0 && y >= 0 && x < w && y < h && !px[((size_t)(oy + y) * q3_lm.width + ox + x) * 4 + 3])
+			px[((size_t)(oy + y) * q3_lm.width + ox + x) * 4 + 3] = mark;
+		return;
+	}
+	const float sign = area2 > 0.f ? 1.f : -1.f;
+	float en[3][2], ed[3];
+	for (int e = 0; e < 3; e++) {
+		const float *a = c[e], *b = c[(e + 1) % 3];
+		const float dx = b[0] - a[0], dy = b[1] - a[1], len = sqrtf(dx * dx + dy * dy);
+		// (inward, a texel long; an edge of no length is no limit)
+		en[e][0] = len > 1e-6f ? -dy * sign / len : 0.f;
+		en[e][1] = len > 1e-6f ? dx * sign / len : 0.f;
+		ed[e] = en[e][0] * a[0] + en[e][1] * a[1];
+	}
+	for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++) {
+			const float qx = x + 0.5f, qy = y + 0.5f;
+			if (en[0][0] * qx + en[0][1] * qy - ed[0] < -0.5f || en[1][0] * qx + en[1][1] * qy - ed[1] < -0.5f
+				|| en[2][0] * qx + en[2][1] * qy - ed[2] < -0.5f)
+				continue;
+			byte *texel = px + ((size_t)(oy + y) * q3_lm.width + ox + x) * 4;
+			if (!texel[3])
+				texel[3] = mark;
+		}
+}
+
+// After the mesh: the two pictures made and registered (q3_lm.atlas, .data)
+static void
+q3_lightmap_end(const bsp_t *bsp, uint32_t num_prims)
+{
+	static int serial;
+
+	if (!q3_lm.prims)
+		return;
+
+	byte *px = Z_Mallocz((size_t)q3_lm.width * q3_lm.height * 4);
+	const int sh = q3_lm.scale;
+
+	// which surface each texel is of: every face with a lightmap drawn onto its page
+	int faces = 0;
+	for (int i = 0; i < bsp->numfaces; i++) {
+		const mface_t *f = bsp->faces + i;
+		const int page = f->q3_lightmap - 1;
+		if (page < 0 || page >= q3_lm.num_pages || !q3_lm.pages[page] || f->numsurfedges != 3)
+			continue;
+		const int pw = q3_lm.page_w[page] >> sh, ph = q3_lm.page_h[page] >> sh;
+		float c[3][2];
+		for (int k = 0; k < 3; k++) {
+			const msurfedge_t *se = f->firstsurfedge + k;
+			const float *p = se->edge->v[se->vert]->point;
+			c[k][0] = (DotProduct(p, f->lm_axis[0]) + f->lm_axis[0][3]) * pw;
+			c[k][1] = (DotProduct(p, f->lm_axis[1]) + f->lm_axis[1][3]) * ph;
+		}
+		q3_lightmap_mark(px, (page % q3_lm.across) * q3_lm.cell, (page / q3_lm.across) * q3_lm.cell, pw, ph, c,
+			(byte)(f->q3_surface % 255 + 1));
+		faces++;
+	}
+
+	// the light, as the game shows it, where a surface is - the mean of the texels halved together
+	const int step = 1 << sh;
+	for (int page = 0; page < q3_lm.num_pages; page++) {
+		const byte *in = q3_lm.pages[page];
+		if (!in)
+			continue;
+		const int W = q3_lm.page_w[page], pw = W >> sh, ph = q3_lm.page_h[page] >> sh;
+		const int ox = (page % q3_lm.across) * q3_lm.cell, oy = (page / q3_lm.across) * q3_lm.cell;
+		for (int y = 0; y < ph; y++)
+			for (int x = 0; x < pw; x++) {
+				byte *out = px + ((size_t)(oy + y) * q3_lm.width + ox + x) * 4;
+				if (!out[3])
+					continue;
+				int sum[3] = { 0, 0, 0 };
+				for (int j = 0; j < step; j++)
+					for (int i = 0; i < step; i++) {
+						const byte *c = in + ((size_t)(y * step + j) * W + x * step + i) * 3;
+						int r = c[0] << 2, g = c[1] << 2, b = c[2] << 2;
+						const int peak = max(r, max(g, b));
+						if (peak > 255) {
+							r = r * 255 / peak;
+							g = g * 255 / peak;
+							b = b * 255 / peak;
+						}
+						sum[0] += r;
+						sum[1] += g;
+						sum[2] += b;
+					}
+				for (int k = 0; k < 3; k++)
+					out[k] = (byte)((sum[k] + step * step / 2) / (step * step));
+			}
+	}
+	q3_lightmap_free_pages();
+
+	serial++;
+	q3_lm.atlas = R_RegisterRawImage(va("**etlightmap%d**", serial), q3_lm.width, q3_lm.height, px, IT_SPRITE, IF_NO_MIPMAPS);
+	if (!q3_lm.atlas)
+		Z_Free(px);
+	q3_lm.data = R_RegisterRawImage(va("**etlmprims%d**", serial), Q3_LM_DATA_WIDTH, q3_lm.prim_rows, (byte *)q3_lm.prims,
+		IT_SPRITE, IF_NO_MIPMAPS);
+	if (!q3_lm.data)
+		Z_Free(q3_lm.prims);
+	q3_lm.prims = NULL;
+	q3_lm.num_prims = num_prims;
+	if (!q3_lm.atlas || !q3_lm.data) {
+		q3_lm.atlas = q3_lm.data = 0;
+		return;
+	}
+	Com_Printf("Enemy Territory map: its lightmaps at each surface, %d faces on %d x %d pages%s in one %d x %d picture, "
+		"%u primitives\n", faces, q3_lm.side, q3_lm.side, sh ? va(" (halved %d times)", sh) : "",
+		q3_lm.width, q3_lm.height, num_prims);
+}
+
+// (the pictures are freed with the map they were made for)
+static bool
+q3_lightmap_live(int image, const char *prefix)
+{
+	return image > 0 && image < MAX_RIMAGES && r_images[image].registration_sequence
+		&& !strncmp(r_images[image].name, prefix, strlen(prefix));
+}
+
+void
+vkpt_q3_lightmap_upload(QVKUniformBuffer_t *ubo)
+{
+	Vector4Clear(ubo->q3_lightmap_images);
+	Vector4Clear(ubo->q3_lightmap_layout);
+	if (!q3_lightmap_live(q3_lm.atlas, "**etlightmap") || !q3_lightmap_live(q3_lm.data, "**etlmprims"))
+		return;
+	ubo->q3_lightmap_images[0] = (float)q3_lm.atlas;
+	ubo->q3_lightmap_images[1] = (float)q3_lm.data;
+	ubo->q3_lightmap_images[2] = (float)Q3_LM_DATA_WIDTH;
+	ubo->q3_lightmap_images[3] = (float)q3_lm.num_prims;
+	ubo->q3_lightmap_layout[0] = (float)q3_lm.cell;
+	ubo->q3_lightmap_layout[1] = (float)q3_lm.across;
+	ubo->q3_lightmap_layout[2] = (float)q3_lm.width;
+	ubo->q3_lightmap_layout[3] = (float)q3_lm.height;
+}
+
 static void
 collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, int (*filter)(int, int))
 {
@@ -1954,6 +2281,10 @@ collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, 
 				s_deform_faces[surf - bsp->faces] = 1;
 			continue;
 		}
+
+		// where on its lightmap page each corner is (THE LIGHTMAPS THEMSELVES)
+		if (q3_lm.prims)
+			q3_lightmap_prims(surf, surface_prims, *prim_ctr, prims_in_surface);
 
 		*prim_ctr += prims_in_surface;
 	}
@@ -4020,6 +4351,9 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	Z_Free(s_deform_faces);
 	s_deform_faces = bsp->numfaces > 0 ? Z_Mallocz(bsp->numfaces) : NULL;
 
+	// an Enemy Territory map's lightmap pages, laid out before its faces are cut (THE LIGHTMAPS THEMSELVES)
+	q3_lightmap_begin(bsp, wm->num_primitives_allocated);
+
 	uint32_t first_prim = prim_ctr;
 	collect_surfaces(&prim_ctr, wm, bsp, -1, filter_static_opaque);
 	vkpt_append_model_geometry(&wm->geom_opaque, prim_ctr - first_prim, first_prim, "bsp");
@@ -4078,6 +4412,9 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	}
 
 	wm->num_primitives = prim_ctr;
+
+	// ... and its two pictures made of them
+	q3_lightmap_end(bsp, wm->num_primitives);
 
 	vkpt_q3_deform_build();
 
