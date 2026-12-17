@@ -456,6 +456,40 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 #undef Q3_LIGHT_TIMES
 }
 
+/* THE SHINE UNDER THE LIGHT'S RULES (pt_q3_shine_held, global_ubo.h): what is
+   left of a surface's shine where the map's rules left `light_mul` of the
+   traced light. The rules - no more than the lightmap has, the game's curve -
+   were done to the diffuse light alone, and the shine of the same lamps stayed
+   as strong as in full light: a tenth of full light shows at 0.006 under the
+   curve, and concrete's faint sheen on it was a seventh of the picture
+   (etl_sp_delivery's dark room, its ceiling round the lamps). Not a metal's,
+   which has no other colour than its shine. */
+float q3_shine_left(vec3 light_mul, float metallic)
+{
+	if (global_ubo.pt_q3_shine_held <= 0.0 || global_ubo.pt_maxlight <= 0.0)
+		return 1.0;
+	float left = clamp(dot(light_mul, vec3(1.0 / 3.0)), 0.0, 1.0);
+	return mix(1.0, left, min(global_ubo.pt_q3_shine_held, 1.0) * clamp(1.0 - metallic, 0.0, 1.0));
+}
+
+/* ... AND THE SHINE'S OWN LIMIT (pt_q3_shine_most, global_ubo.h): the share of
+   `shine` - what the surface's shine adds to the picture - that is kept, so
+   that it adds no more than this share of `lit`, the surface's own diffuse
+   light as it is shown (after the rules and the curve, in the picture's
+   numbers). Looked at along a surface even rough concrete reflects much of a
+   lamp beside it, and the lamps guessed from the light grid hang beside
+   etl_sp_delivery's ceiling: its dark room was 1.15 of the game's, 1.04
+   without the surface pack, and the ceiling's shine alone made the difference
+   (1.35 -> 1.04 with it off). Held to the lightmap's light instead, before the
+   curve, it was forty times too loose to matter. Not a metal's. */
+float q3_shine_cap(vec3 shine, vec3 lit, float metallic)
+{
+	if (global_ubo.pt_q3_shine_most <= 0.0 || global_ubo.pt_maxlight <= 0.0 || metallic > 0.5)
+		return 1.0;
+	float peak = max(shine.r, max(shine.g, shine.b)), most = global_ubo.pt_q3_shine_most * max(lit.r, max(lit.g, lit.b));
+	return peak > most ? most / max(peak, 1e-8) : 1.0;
+}
+
 /* A GLOW OVER A LIT SURFACE, AS THE GAME ADDS IT (pt_q3_glow_add, global_ubo.h):
    what there is to add to the picture, over the surface's light and its glow
    put together as light. A lit window or a lamp's glass is three layers in the

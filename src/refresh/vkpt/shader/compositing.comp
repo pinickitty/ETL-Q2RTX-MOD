@@ -187,6 +187,13 @@ main()
 		high_freq *= light_mul;
 		mean_lf = mean_lf * light_mul + light_add;
 		mean_hf *= light_mul;
+		float shine_left = q3_shine_left(light_mul, metal_rough.r);
+		vec3 cap_albedo, cap_refl;
+		get_reflectivity(base_color, metal_rough.r, cap_albedo, cap_refl);
+		shine_left *= q3_shine_cap(modulate_specular(cap_refl, mean_spec * shine_left * global_ubo.flt_scale_spec) * throughput,
+			composite_color_without_transparent(base_color, metal_rough.r, throughput, mean_lf, mean_hf, vec3(0.0)), metal_rough.r);
+		specular *= shine_left;
+		mean_spec *= shine_left;
 	}
 
 	// Composite

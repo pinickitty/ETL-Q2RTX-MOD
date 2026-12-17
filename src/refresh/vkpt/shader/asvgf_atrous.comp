@@ -402,6 +402,11 @@ main()
 				projected_lf * global_ubo.flt_scale_lf + filtered_hf * global_ubo.flt_scale_hf, light_mul, light_add);
 			projected_lf = projected_lf * light_mul + light_add / max(global_ubo.flt_scale_lf, 1e-3);
 			filtered_hf *= light_mul;
+			filtered_spec *= q3_shine_left(light_mul, metallic);
+			vec3 cap_albedo, cap_refl;
+			get_reflectivity(base_color.rgb, metallic, cap_albedo, cap_refl);
+			filtered_spec *= q3_shine_cap(modulate_specular(cap_refl, filtered_spec * global_ubo.flt_scale_spec) * texelFetch(TEX_PT_THROUGHPUT, ipos, 0).rgb,
+				composite_color_without_transparent(base_color.rgb, metallic, texelFetch(TEX_PT_THROUGHPUT, ipos, 0).rgb, projected_lf, filtered_hf, vec3(0.0)), metallic);
 		}
 
 		// Load the other image channels
