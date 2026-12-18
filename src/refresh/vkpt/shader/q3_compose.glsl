@@ -134,6 +134,31 @@ float q3_game_power(float a, float share)
 	return log(q3_game_light(a, share)) / log(share);
 }
 
+/* ... AND A LIGHT'S COLOUR GIVEN IN THE COMPILER'S NUMBERS, AS LIGHT (2026-12-18;
+   pt_q3_hue_exact, global_ubo.h). `hue`: its channels as shares of its
+   brightest, which is `share` of full light; `base_color`: the surface's texture,
+   as light. 0: the power above for the three channels, the texture's brightest
+   channel's at that share - right where the screen's curve is a power, and the
+   dim channels of a coloured light on a texture as dim in them lie low on it,
+   near its straight part, where that power takes too much: et_mor's lamp-lit
+   rooms (an amber lightmap, 1 0.7 0.4, on orange plaster and sand) showed blue
+   at 16.8 where the game shows 24.8, green 47.0 for 50.2. Above 0: each channel
+   by its own texture channel, as the game has it - after the curve on the
+   composed light (q3_compose_light, below, channel by channel too) a surface lit
+   by this alone shows decode(encode(texture) x share x hue) in each channel. */
+vec3 q3_game_hue(vec3 hue, vec3 base_color, float share)
+{
+	if (global_ubo.pt_q3_hue_exact <= 0.0 || global_ubo.pt_light_exact <= 0.0)
+		return pow(hue, vec3(q3_game_power(max(base_color.r, max(base_color.g, base_color.b)), share)));
+	share = clamp(share, 0.0, 1.0);
+	hue = clamp(hue, vec3(0.0), vec3(1.0));
+	const vec3 whole = vec3(q3_game_light(base_color.r, share), q3_game_light(base_color.g, share),
+		q3_game_light(base_color.b, share));
+	const vec3 part = vec3(q3_game_light(base_color.r, share * hue.r), q3_game_light(base_color.g, share * hue.g),
+		q3_game_light(base_color.b, share * hue.b));
+	return part / max(whole, vec3(1e-8));
+}
+
 /* THE MAP'S OWN LIGHTMAP AT THE SURFACE SEEN (2026-12-17; pt_q3_lightmap,
    global_ubo.h q3_lightmap_*; vkpt bsp_mesh.c THE LIGHTMAPS THEMSELVES). Where
    the eye's ray met a surface that has a lightmap - the world's, or a brush
@@ -422,14 +447,13 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		vec3 fill = dir * max(facing * global_ubo.q3_fill_origin.w, hard) * (255.0 / 128.0) * global_ubo.pt_maxlight;
 		// (the hue a cut-out's own light is given, below: the grid's here, the lightmaps' where they are known)
 		vec3 own_hue = amb + fill;
-		// (their colours are in the compiler's numbers: as light, under the curve below)
-		float hue_a = max(base_color.r, max(base_color.g, base_color.b));
+		// (their colours are in the compiler's numbers: as light, under the curve below - q3_game_hue)
 		float fill_peak = max(fill.r, max(fill.g, fill.b));
 		if (global_ubo.pt_light_curve > 0.0 && fill_peak > 0.0)
-			fill = pow(fill / fill_peak, vec3(q3_game_power(hue_a, fill_peak / global_ubo.pt_maxlight))) * fill_peak;
+			fill = q3_game_hue(fill / fill_peak, base_color, fill_peak / global_ubo.pt_maxlight) * fill_peak;
 		float amb_peak = max(amb.r, max(amb.g, amb.b));
 		if (global_ubo.pt_light_curve > 0.0 && amb_peak > 0.0)
-			amb = pow(amb / amb_peak, vec3(q3_game_power(hue_a, amb_peak / global_ubo.pt_maxlight))) * amb_peak;
+			amb = q3_game_hue(amb / amb_peak, base_color, amb_peak / global_ubo.pt_maxlight) * amb_peak;
 		vec3 least = amb + fill;
 		float most_peak = -1.0, most_t = 0.0;
 		// (the most by channel, below 0 = by the brightest alone: pt_q3_bake_fill_most_rgb)
@@ -494,7 +518,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				// (its colour is in the compiler's numbers, as the grid's is)
 				float baked_peak = max(baked.r, max(baked.g, baked.b));
 				if (global_ubo.pt_light_curve > 0.0 && baked_peak > 0.0)
-					baked = pow(baked / baked_peak, vec3(q3_game_power(hue_a, baked_peak / global_ubo.pt_maxlight))) * baked_peak;
+					baked = q3_game_hue(baked / baked_peak, base_color, baked_peak / global_ubo.pt_maxlight) * baked_peak;
 				/* ... AND WHERE THE LIGHTMAP HAS AN EDGE, THE TRACE DECIDES
 				   (pt_q3_bake_fill_edge, global_ubo.h). The least and the most
 				   of the bake a little way to each side along the surface - in
@@ -629,7 +653,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					* own_share * global_ubo.pt_q3_own_light * global_ubo.pt_maxlight;
 				const float own_peak = max(own.r, max(own.g, own.b));
 				if (global_ubo.pt_light_curve > 0.0 && own_peak > 0.0)
-					own = pow(own / own_peak, vec3(q3_game_power(hue_a, own_peak / global_ubo.pt_maxlight))) * own_peak;
+					own = q3_game_hue(own / own_peak, base_color, own_peak / global_ubo.pt_maxlight) * own_peak;
 				least = own;
 				most_peak = -1.0;
 				most_t = 0.0;
@@ -657,7 +681,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			vec3 baked = tuft * global_ubo.q3_bake_origin.w * global_ubo.pt_maxlight;
 			float baked_peak = max(baked.r, max(baked.g, baked.b));
 			if (global_ubo.pt_light_curve > 0.0 && baked_peak > 0.0)
-				baked = pow(baked / baked_peak, vec3(q3_game_power(hue_a, baked_peak / global_ubo.pt_maxlight))) * baked_peak;
+				baked = q3_game_hue(baked / baked_peak, base_color, baked_peak / global_ubo.pt_maxlight) * baked_peak;
 			least = (global_ubo.q3_bake_cell.w > 0.5) ? baked : max(amb + fill, baked);
 			// (whatever most the rules above found here was another surface's, or another rule's)
 			most_peak = -1.0;
@@ -733,10 +757,9 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			vec3 model_light = min(vec3(amb_rg, amb_b_dir_r.x)
 				+ vec3(amb_b_dir_r.y, dir_gb) * max(dot(normal, way), 0.0), vec3(1.0))
 				* global_ubo.pt_q3_model_light * global_ubo.pt_maxlight;
-			const float hue_m = max(base_color.r, max(base_color.g, base_color.b));
 			const float model_peak = max(model_light.r, max(model_light.g, model_light.b));
 			if (global_ubo.pt_light_curve > 0.0 && model_peak > 0.0)
-				model_light = pow(model_light / model_peak, vec3(q3_game_power(hue_m, model_peak / global_ubo.pt_maxlight))) * model_peak;
+				model_light = q3_game_hue(model_light / model_peak, base_color, model_peak / global_ubo.pt_maxlight) * model_peak;
 			Q3_LIGHT_ADD(max(model_light - lit, vec3(0.0)))
 			/* ... AND THE MOST (pt_q3_model_light_most, global_ubo.h), as a
 			   lightmap is to what has one, with the same leave for the lights the
@@ -770,9 +793,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		   lightmap: etl_beach's leaves. global_ubo.h q3_minlight_color) */
 		if (global_ubo.q3_minlight_color.w > 0.0 && global_ubo.pt_light_curve > 0.0 && global_ubo.pt_maxlight > 0.0)
 		{
-			float floor_a = max(base_color.r, max(base_color.g, base_color.b));
-			vec3 floor3 = global_ubo.pt_minlight * pow(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
-				vec3(q3_game_power(floor_a, global_ubo.pt_minlight / global_ubo.pt_maxlight)));
+			vec3 floor3 = global_ubo.pt_minlight * q3_game_hue(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
+				base_color, global_ubo.pt_minlight / global_ubo.pt_maxlight);
 			Q3_LIGHT_ADD(max(floor3 - lit, vec3(0.0)))
 		}
 		else

@@ -427,10 +427,51 @@ static bool lightmap_filter_after(const q3shader_t *q3, int after)
    added on top after the light was applied, Quake III's stand-in for a shine.
    The path tracer reflects for real, so the stage is not drawn. Before a
    lightmap multiply it is part of the surface colour and stays. */
-static bool env_is_highlight(const q3shader_t *q3, int i)
+static bool env_after_light(const q3shader_t *q3, int i)
 {
     const q3stage_t *st = &q3->stages[i];
     return st->env_map && !st->lightmap && has_lightmap_stage(q3) && !lightmap_filter_after(q3, i);
+}
+
+static bool env_added_as_drawn(const q3shader_t *q3, int i);
+
+static bool env_is_highlight(const q3shader_t *q3, int i)
+{
+    return env_after_light(q3, i) && !env_added_as_drawn(q3, i);
+}
+
+/* A REFLECTION MAP ADDED AS THE GAME ADDS IT (map_et_env_added, 0; 2026-12-18).
+   Such a stage ADDED over an Enemy Territory surface's lit picture (blendFunc
+   GL_ONE GL_ONE, after the lightmap) is a picture the game adds in the screen's
+   numbers, unlit, read where the view's reflection points. Made a highlight
+   above, it is not drawn, and the path tracer's own reflection stands for it:
+   a gloss (pt_q3_env_shine), which in a dim room reflects little and is held
+   to a tenth of the surface's own light (pt_q3_shine_most). venice's library
+   floors are that (textures/venice_floor_c1/office_wood_floor and
+   office_tile_floor: the lightmap, floor_c06 or marblefloor_c04 multiplied in,
+   envmap_gold_c1 added, tcMod scale 1 1, so a program with a gloss today):
+   the gold adds about 7 5 4 of 255 to the game's floor (read at each corner
+   and drawn across, as the game reads it), and without it ours was 0.79 of
+   the game's there, 50 23 9 where it shows 58 31 15; with it a model of the
+   game's arithmetic gives 58 32 17 (review_day/fixes/b3_dark/envmodel2.py).
+   View 1 was 0.925 of the game's light, the darkest of the 140. 1: drawn, as
+   the added stage of the surface's program it is: what it gives is its glow
+   (q3_stages.glsl C00), which the picture adds in its numbers as the game does
+   (pt_q3_glow_add), read as the game reads it (pt_q3_env_as_game); and it
+   stands for no gloss (has_env: a shine would draw it as its average) and is
+   no light (an env stage is never the shader's glow stage). Only GL_ONE
+   GL_ONE: on the 28 maps only those two venice floors have it over a lightmap
+   (the pianos' GL_ONE_MINUS_DST_ALPHA GL_ONE stay as they are). Not on a
+   shader that is a light (q3map_surfacelight): drawn, the stage would count
+   as the program's own glow, and the lamp would shine with the reflection
+   map alone instead of its lit picture (Q3P_PROG_SELF_LIT, below). Read as the
+   program is built (a map load, 'mat reload'). 0 = a highlight, as before. */
+static bool env_added_as_drawn(const q3shader_t *q3, int i)
+{
+    const q3stage_t *st = &q3->stages[i];
+    return env_after_light(q3, i) && st->src_blend == Q3BF_ONE && st->dst_blend == Q3BF_ONE &&
+           q3->surface_light <= 0 &&
+           BSP_Q3_IsEnemyTerritory() && Cvar_Get("map_et_env_added", "0", 0)->integer != 0;
 }
 
 /* Quake III faking the shadows of clouds going over: a sky's cloud image
@@ -966,7 +1007,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
             ps->flags |= Q3P_STAGE_ENV;
             if (env_stage_moves(st))
                 ps->flags |= Q3P_STAGE_ENV_EFFECT;
-            else
+            // (one added as the game adds it is drawn, and stands for no gloss)
+            else if (!env_added_as_drawn(q3, i))
                 p->has_env = true;
             // never drawn; under pt_q3_env_shine it still says where the gloss is
             if (env_is_highlight(q3, i))
