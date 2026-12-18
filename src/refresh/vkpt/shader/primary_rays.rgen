@@ -373,6 +373,45 @@ bool q3_sheet_by_coverage(uint material_id)
 	return blended;
 }
 
+/* pt_q3_pane_in_numbers (global_ubo.h): ... and whether it is A PANE BY THE GAME'S
+   CORNER LIGHT (bsp_q3.c) the game blends by its coverage, which the test above leaves
+   out for its glow: every stage it draws takes the corner light (Q3P_STAGE_CORNER_LIGHT,
+   drawn unlit where the hit carries that light - the caller's test) and is laid over
+   what is behind it by its alpha, and no glow of another kind is added (a .mat
+   entry's glow, a stage<N>_emissive_factor, q3map_surfacelight). Its glow is then the
+   image x the corner light x its alpha, on both fields as the split weights it: the
+   layer itself, which the combine pass takes back out of the two. One plain blend
+   (blendFunc blend, or the same turned round): ONE / ONE_MINUS_SRC_ALPHA's glow is not
+   its alpha x a layer. Every corner-lit pane on the 28 maps is one stage of
+   blendFunc blend. */
+bool q3_pane_by_coverage(uint material_id)
+{
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return false;
+	uint base = prog - 1u;
+	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
+	if ((header & (Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)) != 0u)
+		return false;
+	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
+	bool drawn = false;
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		uint flags = info.x >> 16;
+		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT)) != 0u)
+			continue;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		if ((flags & Q3P_STAGE_CORNER_LIGHT) == 0u
+			|| !((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
+				|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)))
+			return false;
+		drawn = true;
+	}
+	return drawn;
+}
+
 bool decal_flag(uint tint, uint flag) { return (tint & flag) == 0u; }
 
 // the mip of a decal's map, its footprint being in map widths per pixel at 1 x 1 texel
@@ -2235,6 +2274,24 @@ main()
 				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
 					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + triangle.alpha)));
 				primary_emissive /= triangle.alpha;
+			}
+			/* pt_q3_pane_in_numbers (global_ubo.h): a pane by the game's corner light
+			   that the game blends by its coverage (q3_pane_by_coverage), at a hit that
+			   carries that light (THE CORNER CHANNEL, constants.h) - the test above
+			   refuses it for its glow. Its alpha rides the same channel further down
+			   (REFLECTED_ALBEDO_Q3_PANE_BIAS), and the combine pass takes the glow back
+			   out of the two fields and puts them together in the screen's numbers.
+			   Only a TRANSPARENT one: its field 0 is the pane itself, with no
+			   reflect/refract pass there, and its field 1 goes on through it. */
+			else if (global_ubo.pt_q3_pane_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
+			    && q3_surface_alpha >= 0.0 && !is_blood(triangle.material_id)
+			    && (triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT
+			    && q3_corner_pane_light(dot(triangle.custom_w, bary)) >= 0.0
+			    && q3_pane_by_coverage(triangle.material_id))
+			{
+				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
+				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
+					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_PANE_BIAS + triangle.alpha)));
 			}
 		}
 		else

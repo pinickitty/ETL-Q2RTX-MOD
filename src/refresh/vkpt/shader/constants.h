@@ -492,6 +492,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // steps of 1/512 there.
 #define REFLECTED_ALBEDO_Q3_SPLIT_BIAS 2.0
 
+// pt_q3_pane_in_numbers: ... and a pane by the game's corner light further down,
+// -(4 + alpha), -5..-4, so that the combine pass tells the two apart (the layers' range
+// ends at -3, the panes' starts at -4; -3.5 is the line between). Steps of 1/256 there.
+#define REFLECTED_ALBEDO_Q3_PANE_BIAS 4.0
+
 // DLSS_RESPONSIVITY between primary_rays.rgen and checkerboard_interleave.comp (DLSS
 // split fields only). primary_rays writes field 0's PRIMARY surface verdict there:
 // the responsivity it wants (0..1, pt_dlss_animated_responsive), plus this bias when

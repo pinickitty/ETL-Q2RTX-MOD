@@ -348,8 +348,16 @@ float reflection_light_share(ivec2 opos, float fallback)
 // REFLECTED_ALBEDO_Q3_SPLIT_BIAS), or -1 where the channel holds none
 float q3_split_alpha(float encoded)
 {
-    return (encoded <= -REFLECTED_ALBEDO_Q3_SPLIT_BIAS)
+    return (encoded <= -REFLECTED_ALBEDO_Q3_SPLIT_BIAS && encoded > 0.5 - REFLECTED_ALBEDO_Q3_PANE_BIAS)
         ? clamp(-encoded - REFLECTED_ALBEDO_Q3_SPLIT_BIAS, 0.0, 1.0) : -1.0;
+}
+
+// ... and a pane's by the game's corner light (pt_q3_pane_in_numbers, constants.h
+// REFLECTED_ALBEDO_Q3_PANE_BIAS), or -1
+float q3_pane_alpha(float encoded)
+{
+    return (encoded <= 0.5 - REFLECTED_ALBEDO_Q3_PANE_BIAS)
+        ? clamp(-encoded - REFLECTED_ALBEDO_Q3_PANE_BIAS, 0.0, 1.0) : -1.0;
 }
 
 /* pt_q3_split_in_numbers (global_ubo.h): A SEE-THROUGH LAYER PUT TOGETHER WITH WHAT IS
@@ -382,15 +390,60 @@ float q3_split_alpha(float encoded)
    the layer here the sum is left as it was: all of it where the fog is whole, where it
    is the fog and right, and between the two near what the game shows (the blend under
    the fog, then the fog over it). etl_warbell's blue rock and pond and etl_bergen's sea
-   are such sheets in such a fog. */
-vec3 q3_split_in_numbers(ivec2 p, float alpha)
+   are such sheets in such a fog.
+
+   A PANE BY THE GAME'S CORNER LIGHT (`pane`, pt_q3_pane_in_numbers; bsp_q3.c,
+   primary_rays.rgen q3_pane_by_coverage). The layer is not lit here: it is its image x
+   the corner light, which the pane gives off as glow G = a x the layer, and the split
+   weights that glow on both fields as any glow - so field 0 is a x G, field 1 is
+   (1 - a) x (G + B), and the sum G + (1 - a) x B is a x the layer + (1 - a) x B, as
+   for any layer. So each pixel's glow is taken back out first, G = field 0 / a, and
+   then a x A is G and (1 - a) x B is field 1 - (1 - a) x G; the rest is as above.
+   The layer A is the glow as the stage drew it: correct_emissive took 0.001 of full
+   light off every glow (EMISSIVE_TRANSFORM_BIAS), nothing to the sum as light, but
+   on a dark pane much of the layer's numbers - capuzzo's 0.0023 of full light at its
+   corners' 0.34 was 0.0013 - so it is given back to the layer where any is left, and
+   the ratio is on the sum the fields hold (so up to that much over 1). capuzzo's window
+   (textures/sfx/tramglass2, dark glass at an alpha of 0.445 over the sunlit yard)
+   showed the yard at 85 of 255 where the game shows 74 (view 3). A reflection the
+   pane's material has (a surface pack's normal map: villwin_c12m) is on field 0
+   alone and is taken for glow: the sum stays what it was, and it is blended as part
+   of the layer, a little lighter than as light over the blend.
+   The fog: field 0 is the glow with no noise, its own mean, so the map's fog
+   compositing laid over it is taken off again first (q3_compose_fog, run backwards
+   with the share and colour at this pixel - the pane is flat, the 5 x 5 at one
+   depth); left on, a pane in fog took the fog's light for its own and what is behind
+   it lost as much. Then the sum is left as it was by the fog's share, as above. */
+vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
 {
     float white = global_ubo.pt_maxlight * STORAGE_SCALE_HDR;
     if (!(white > 0.0) || alpha <= 1.0 / 256.0 || alpha >= 255.0 / 256.0)
         return vec3(1.0);
 
+    // a pane: the map's fog over field 0 here, as compositing.comp laid it
+    // (q3_compose_fog) - its share, 0 where there is none, and its colour in the
+    // screen's numbers x that share - to take off the glow again (below)
+    float pane_fog_f = 0.0;
+    vec3 pane_fog_n = vec3(0.0);
+    if(pane && q3_fog_exact_on())
+    {
+        float fog_depth = imageLoad(IMG_PT_VIEW_DEPTH_A, p).x;
+        vec3 fog_dir = imageLoad(IMG_PT_VIEW_DIRECTION, p).xyz;
+        if(fog_depth >= 0.0 && dot(fog_dir, fog_dir) > 0.0)
+        {
+            vec3 fog_color;
+            pane_fog_f = clamp(q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color), 0.0, 1.0);
+            pane_fog_n = linear_to_srgb(clamp(fog_color * global_ubo.pt_fog_q3_level / max(global_ubo.pt_maxlight, 1e-3),
+                vec3(0.0), vec3(64.0))) * pane_fog_f;
+        }
+        // (all fog: the sum as it was, as at the end)
+        if(pane_fog_f >= 1.0)
+            return vec3(1.0);
+    }
+
     vec3 sum_layer = vec3(0.0);
     vec3 sum_behind = vec3(0.0);
+    vec3 sum_held = vec3(0.0);      // a pane's glow as the fields hold it (below)
     float sum_a = 0.0;
     float sum_1_a = 0.0;
     for(int oy = -2; oy <= 2; oy++)
@@ -407,7 +460,9 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha)
             vec4 c_a = imageLoad(IMG_ASVGF_COLOR, q);
             if(bitCount(int(c_a.a) & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
                 continue;
-            float a_q = q3_split_alpha(imageLoad(IMG_PT_REFLECTED_ALBEDO, q).a);
+            // (a pane gathers panes, a layer layers: the fields hold them differently)
+            float encoded = imageLoad(IMG_PT_REFLECTED_ALBEDO, q).a;
+            float a_q = pane ? q3_pane_alpha(encoded) : q3_split_alpha(encoded);
             if(a_q < 0.0)
                 continue;
             vec3 c_b = imageLoad(IMG_ASVGF_COLOR, q + ivec2(global_ubo.pt_field_offset, 0)).rgb;
@@ -415,8 +470,30 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha)
             if(!(all(greaterThanEqual(c_a.rgb, vec3(-1e6))) && all(lessThan(c_a.rgb, vec3(1e6)))
                 && all(greaterThanEqual(c_b, vec3(-1e6))) && all(lessThan(c_b, vec3(1e6)))))
                 continue;
-            sum_layer += clamp(c_a.rgb, vec3(0.0), vec3(8.0 * white));
-            sum_behind += clamp(c_b, vec3(0.0), vec3(8.0 * white));
+            vec3 layer_q = clamp(c_a.rgb, vec3(0.0), vec3(8.0 * white));
+            vec3 behind_q = clamp(c_b, vec3(0.0), vec3(8.0 * white));
+            if(pane)
+            {
+                // (an alpha this small says too little of the glow: its step is 1/256)
+                if(a_q < 1.0 / 64.0)
+                    continue;
+                // field 0 without the map's fog, q3_compose_fog backwards
+                if(pane_fog_f > 0.0)
+                    layer_q = srgb_to_linear(max((linear_to_srgb(min(layer_q / white, vec3(64.0))) - pane_fog_n)
+                        / (1.0 - pane_fog_f), vec3(0.0))) * white;
+                // the glow, a x the layer; what is left of field 1 is (1 - a) x what is
+                // behind (held at 0 on the mean, not the sample: field 0's noise, a
+                // reflection's, would lift it)
+                vec3 glow = layer_q / a_q;
+                behind_q -= (1.0 - a_q) * glow;
+                // ... and the layer as its stage drew it, before correct_emissive took
+                // EMISSIVE_TRANSFORM_BIAS off the glow (q3_stages.glsl) - where any is left
+                vec3 bias_back = vec3(-EMISSIVE_TRANSFORM_BIAS * STORAGE_SCALE_HDR * global_ubo.flt_scale_overlay);
+                layer_q = glow + mix(vec3(0.0), bias_back, greaterThan(glow, vec3(0.0)));
+                sum_held += glow;
+            }
+            sum_layer += layer_q;
+            sum_behind += behind_q;
             sum_a += a_q;
             sum_1_a += 1.0 - a_q;
         }
@@ -425,7 +502,7 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha)
         return vec3(1.0);
 
     vec3 layer = sum_layer / (sum_a * white);
-    vec3 behind = sum_behind / (sum_1_a * white);
+    vec3 behind = max(sum_behind / (sum_1_a * white), vec3(0.0));
     vec3 layer_in = min(layer, vec3(1.0));
     vec3 behind_in = min(behind, vec3(1.0));
     vec3 blended = srgb_to_linear(alpha * linear_to_srgb(layer_in) + (1.0 - alpha) * linear_to_srgb(behind_in))
@@ -434,6 +511,17 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha)
     vec3 ratio;
     for(int c = 0; c < 3; c++)
         ratio[c] = (as_light[c] > 1e-6) ? clamp(blended[c] / as_light[c], 0.0, 1.0) : 1.0;
+    /* A pane: the sum the ratio scales is the fields', which hold the glow with the
+       bias off - so the blend is had as the sum held x the sum with it given back over
+       the sum held: at most what the bias took off, brighter than the fields only
+       where the pane's own layer gets it back (a dark pane over a dark room). */
+    if(pane)
+    {
+        vec3 as_held = alpha * sum_held / (sum_a * white) + (1.0 - alpha) * behind;
+        for(int c = 0; c < 3; c++)
+            if(as_held[c] > 1e-6)
+                ratio[c] *= as_light[c] / as_held[c];
+    }
 
     // the map's fog over field 0, as compositing.comp found it (q3_compose_fog)
     if(q3_fog_exact_on())
@@ -552,10 +640,17 @@ void combine_fullres_fields(ivec2 opos)
            all on field 0. */
         float q3_alpha = (global_ubo.pt_q3_split_in_numbers != 0 || global_ubo.pt_q3_sheet_in_numbers != 0)
             ? q3_split_alpha(fresnel_encoded) : -1.0;
+        // pt_q3_pane_in_numbers: a pane by the game's corner light, further down the channel
+        bool q3_pane = false;
+        if(q3_alpha < 0.0 && global_ubo.pt_q3_pane_in_numbers != 0)
+        {
+            q3_alpha = q3_pane_alpha(fresnel_encoded);
+            q3_pane = q3_alpha >= 0.0;
+        }
         if(q3_alpha >= 0.0)
         {
             q3_in_numbers = true;
-            q3_ratio = q3_split_in_numbers(p_reflect, q3_alpha);
+            q3_ratio = q3_split_in_numbers(p_reflect, q3_alpha, q3_pane);
             color *= q3_ratio;
         }
 
