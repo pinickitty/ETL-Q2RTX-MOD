@@ -290,7 +290,8 @@ bool vkpt_q3_sky_levels(float env_scale, float *light_mul, float *seen_mul);
 bool vkpt_q3_exposure(float *lo, float *hi);
 // An Enemy Territory map's least light ("_minlight" / "ambient", bsp_q3.c), and
 // what the shader's floor is for it (pt_q3_minlight; 0 = none): global_ubo.h pt_minlight.
-void vkpt_q3_set_minlight(float units, const vec3_t color);
+// bytes: the floor as the compiler stored it (bsp.h q3_minbytes, pt_q3_minlight_bytes).
+void vkpt_q3_set_minlight(float units, const vec3_t color, const vec3_t bytes);
 float vkpt_q3_minlight(void);
 void vkpt_q3_minlight_color(vec4_t out);    // its colour, w 1 when there is one (global_ubo.h q3_minlight_color)
 float vkpt_q3_compose_curve(void);  // ... AND WHERE: ON THE COMPOSED LIGHT (q3stages.c)

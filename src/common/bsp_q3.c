@@ -3170,6 +3170,42 @@ static void find_sky_room(const q3load_t *L, bsp_t *bsp)
 }
 #endif
 
+/*
+THE MAP'S LEAST LIGHT AS STORED (2026-12-18). The compiler worked the floor out
+in fractions - "_minlight" x "_color", each channel in floats (q3map2 light.c
+LightWorld) - but stored it in bytes, and a float goes into a byte cut to the
+whole number below (light_ydnar.c ColorToBytes). The lightmaps hold it so
+(lightmaps_ydnar.c StoreSurfaceLightmaps), and the corners of a face whose
+lightmap was taken over by them: stiglitz_b1's 18 x 0.73 0.70 0.58 is 13 12 10
+in every texel at the floor, not 13.14 12.6 10.44; venice's and oasis's 20 x
+0.8 0.84 0.9 is 16 16 18, capuzzo's 24 22 19. (The light grid and the faces lit
+by their corners take "_mingridlight" and "_minvertexlight" the same way, where
+a map sets them.) Worked here as the compiler did, in floats and
+with ET's settings (gamma 1, compensate 1, no exposure), they are the least
+texel of the lightmaps of each of our 20 maps whose lightmaps reach the floor
+(pirates' do not). A "_color" that does not read as three numbers has 0 for the
+missing ones, and none at all is white, as the compiler's.
+*/
+static void minlight_as_stored(const char *minlight, const char *color, vec3_t out)
+{
+    double c[3] = { 0.0, 0.0, 0.0 };
+    float sample[3], peak = 0.f;
+    const float f = (float)atof(minlight);
+
+    if (color)
+        sscanf(color, "%lf %lf %lf", &c[0], &c[1], &c[2]);
+    if ((float)c[0] == 0.f && (float)c[1] == 0.f && (float)c[2] == 0.f)
+        c[0] = c[1] = c[2] = 1.0;
+    for (int i = 0; i < 3; i++) {
+        const float m = (float)c[i] * f;
+        // (through the compiler's gamma of 1: / 255, then x 255 back)
+        sample[i] = m > 0.f ? (float)((double)(m / 255.0f) * 255.0f) : 0.f;
+        peak = max(peak, sample[i]);
+    }
+    for (int i = 0; i < 3; i++)
+        out[i] = floorf(peak > 255.f ? sample[i] * (255.0f / peak) : sample[i]);
+}
+
 int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 {
     q3load_t L;
@@ -3788,6 +3824,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
        units a room's walls are within it everywhere: half, flat. */
     bsp->q3_minlight = 0;
     VectorSet(bsp->q3_mincolor, 1.f, 1.f, 1.f);
+    VectorClear(bsp->q3_minbytes);
     VectorClear(bsp->q3_addlight);
     VectorClear(bsp->q3_flood_rgb);
     bsp->q3_floodlight = 0;
@@ -3826,6 +3863,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
                 bsp->q3_minlight = min(bsp->q3_minlight * peak, 64.f);
             }
         }
+        // ... and as the compiler stored it (pt_q3_minlight_bytes, vkpt q3stages.c)
+        if (value[0])
+            minlight_as_stored(value[0], value[3], bsp->q3_minbytes);
         if (value[4]) {
             float f[5] = { 0.f, 0.f, 0.f, 1024.f, 128.f };
 

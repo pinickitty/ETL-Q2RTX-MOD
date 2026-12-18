@@ -13444,7 +13444,7 @@ vkpt_begin_registration(const char *name)
 	}
 	bsp_world_model = bsp;
 	vkpt_fog_set_world(bsp);  // a Quake III map's fog brushes
-	vkpt_q3_set_minlight(bsp->et ? bsp->q3_minlight : 0.f, bsp->q3_mincolor);    // an Enemy Territory map's least light
+	vkpt_q3_set_minlight(bsp->et ? bsp->q3_minlight : 0.f, bsp->q3_mincolor, bsp->q3_minbytes);    // an Enemy Territory map's least light
 	vkpt_flow_set_bsp(bsp);   // the view's PVS: Flow skips effects out of sight
 	vkpt_q1_sun_load(bsp->q1 ? bsp->entitystring : NULL);  // a Quake 1 map's sun
 	// Map load: the map's cfgs and BSP file, its textures (read and decoded on

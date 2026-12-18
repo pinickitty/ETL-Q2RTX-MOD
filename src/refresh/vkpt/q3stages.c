@@ -2700,6 +2700,7 @@ static cvar_t *cvar_pt_q3_sun;
 static cvar_t *cvar_pt_q3_sun_scale;
 static cvar_t *cvar_pt_env_srgb;        // the sky cube decoded from sRGB (global_ubo.h)
 static cvar_t *cvar_pt_q3_minlight;     // an ET map's least light, x this (THE MAP'S LEAST LIGHT)
+static cvar_t *cvar_pt_q3_minlight_bytes; // ... in the bytes its compiler stored (q3_minlight_level)
 static cvar_t *cvar_pt_q3_light_curve;  // the game's light as light (THE GAME'S LIGHT AS LIGHT)
 static cvar_t *cvar_pt_q3_maxlight;     // the game's full light as a ceiling (vkpt_q3_maxlight)
 static cvar_t *cvar_pt_q3_outdoor;      // the light grid's measure of the open ground's light (dynamiclights.c)
@@ -3151,6 +3152,7 @@ static void q3_sky_cvars(void)
     cvar_pt_q3_outdoor_sun = Cvar_Get("pt_q3_outdoor_sun", "0", 0);
     cvar_pt_q3_outdoor_sky = Cvar_Get("pt_q3_outdoor_sky", "0", 0);
     cvar_pt_q3_minlight = Cvar_Get("pt_q3_minlight", "0", 0);
+    cvar_pt_q3_minlight_bytes = Cvar_Get("pt_q3_minlight_bytes", "0", 0);
     // (here, not where they are first read - a frame is drawn after the map's
     // cfg has run, and "mapcvar" sets nothing it does not know: the first map
     // of a session had neither)
@@ -3972,19 +3974,50 @@ float vkpt_q3_maxlight(void)
    the compiler had it, 0 none. */
 static float q3_minlight_units;
 static vec3_t q3_minlight_rgb = { 1.f, 1.f, 1.f };
+static vec3_t q3_minlight_bytes;
+
+/* ... IN THE COMPILER'S WHOLE NUMBERS (2026-12-18, pt_q3_minlight_bytes). The
+   floor above is "_minlight" x "_color" in fractions; the compiler stored it in
+   bytes, each channel cut to the whole number below (bsp_q3.c THE MAP'S LEAST
+   LIGHT AS STORED), and the game shows those. Where a lightmap sits at its
+   floor the fractions lifted the channels the cut had taken from: stiglitz_b1's
+   13 12 10 came out as 13.14 12.6 10.44 - green and blue about 5% over the
+   lightmap on two thirds of its cave (views 3 and 4) - and venice's and oasis's
+   green 16 as 16.8, capuzzo's 22 as 22.5. 1 = the level and the colour from the
+   stored bytes, so that a lightmap at the floor is not lifted at all; 0 = the
+   fractions, as before. Live. */
+static float q3_minlight_level(vec3_t rgb)
+{
+    if (!cvar_pt_q3_minlight_bytes)
+        cvar_pt_q3_minlight_bytes = Cvar_Get("pt_q3_minlight_bytes", "0", 0);
+    if (cvar_pt_q3_minlight_bytes->integer > 0 && q3_minlight_units > 0.f) {
+        const float peak = max(q3_minlight_bytes[0], max(q3_minlight_bytes[1], q3_minlight_bytes[2]));
+
+        // (a floor under 1 in every channel was stored as none)
+        if (peak <= 0.f) {
+            VectorSet(rgb, 1.f, 1.f, 1.f);
+            return 0.f;
+        }
+        VectorScale(q3_minlight_bytes, 1.f / peak, rgb);
+        return min(peak, 64.f);
+    }
+    VectorCopy(q3_minlight_rgb, rgb);
+    return q3_minlight_units;
+}
 
 void vkpt_q3_minlight_color(vec4_t out)
 {
-    VectorCopy(q3_minlight_rgb, out);
-    out[3] = q3_minlight_units > 0.f ? 1.f : 0.f;
+    out[3] = q3_minlight_level(out) > 0.f ? 1.f : 0.f;
 }
 
-void vkpt_q3_set_minlight(float units, const vec3_t color)
+void vkpt_q3_set_minlight(float units, const vec3_t color, const vec3_t bytes)
 {
     q3_minlight_units = max(0.f, units);
     VectorCopy(color, q3_minlight_rgb);
+    VectorCopy(bytes, q3_minlight_bytes);
     if (q3_minlight_units > 0.f)
-        Com_Printf("Enemy Territory map: least light %.0f of 255 (the worldspawn's _minlight)\n", q3_minlight_units);
+        Com_Printf("Enemy Territory map: least light %.0f of 255 (the worldspawn's _minlight), stored as %.0f %.0f %.0f\n",
+                   q3_minlight_units, bytes[0], bytes[1], bytes[2]);
 }
 
 float vkpt_q3_minlight(void)
@@ -3998,7 +4031,8 @@ float vkpt_q3_minlight(void)
        that share of full light (64 units), not 18 / 64 of it - which would
        show the texture at over half. */
     // (with the curve on the composed light, the floor goes under the light before it)
-    const float share = powf(min(q3_minlight_units / 64.f, 1.f), q3_light_compose() ? 1.f : q3_light_curve() > 0.f ? q3_light_curve() : 2.2f);
+    vec3_t rgb;
+    const float share = powf(min(q3_minlight_level(rgb) / 64.f, 1.f), q3_light_compose() ? 1.f : q3_light_curve() > 0.f ? q3_light_curve() : 2.2f);
     return share * 64.f * max(0.f, cvar_pt_q3_minlight->value) * max(0.f, cvar_pt_q3_sun_scale->value) / M_PI;
 }
 
