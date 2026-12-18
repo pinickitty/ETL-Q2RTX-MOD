@@ -1818,6 +1818,106 @@ float q3_lightfilter_reached(float through, bool found, Triangle t, uint water_i
 	return through;
 }
 
+/* A SEE-THROUGH LAYER'S LIGHTMAP ON WHAT IS BEHIND IT (pt_q3_through_lightmap,
+   global_ubo.h; 2026-12-18). An Enemy Territory see-through program whose
+   '$lightmap' stage multiplies the screen (blendFunc filter: GL_DST_COLOR
+   GL_ZERO or GL_ZERO GL_SRC_COLOR) multiplies by the layer's lightmap not only
+   its own stages but all that was drawn behind it: fueldump's frozen river
+   (textures/fueldump/icelake_top) shows its riverbed x the ice's lightmap.
+   q3_stages.glsl lights the layer's own colour by the light at the layer and
+   leaves what it lets through at 1 there, so the field through it got the
+   riverbed's light alone. `material_id`: the layer's; `vis` and `bary`: the
+   visibility buffer's primitive and barycentrics there, which are the layer's
+   until reflect_refract.rgen writes what it reaches. The lightmap texels round
+   the place on the page as q3_compose.glsl q3_lightmap_place and
+   q3_lightmap_read find them (bsp_mesh.c THE LIGHTMAPS THEMSELVES), 1 = full
+   light, as light (the game multiplies its numbers, and the field is light) -
+   once for each such stage. 1 where the layer has none, or no page is known
+   there (pt_q3_lightmap 0, a model). The game multiplies the numbers of what is
+   behind, and x the lightmap as light is that only nearly: something very dark
+   behind (fueldump's riverbed, a tenth of full on the screen) comes out a
+   little darker than the game's, under a hundredth of the river's light. */
+vec3 q3_through_lightmap(uint material_id, uvec2 vis, vec2 bary)
+{
+	if (global_ubo.pt_q3_lightmap <= 0.0 || global_ubo.q3_lightmap_images.x < 0.5)
+		return vec3(1.0);
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return vec3(1.0);
+	uint base = prog - 1u;
+	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
+	// (only a program whose own stages let what is behind it show: a face made
+	// see-through any other way has nothing drawn behind its lightmap stage)
+	if ((header & Q3P_PROG_TRANSLUCENT) == 0u)
+		return vec3(1.0);
+	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
+	float times = 0.0;
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		uint flags = info.x >> 16;
+		if ((flags & Q3P_STAGE_LIGHTMAP) == 0u || (flags & Q3P_STAGE_NO_IMAGE) != 0u)
+			continue;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		if ((src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_ZERO) || (src_f == Q3P_BF_ZERO && dst_f == Q3P_BF_SRC_COLOR))
+			times += 1.0;
+	}
+	if (times <= 0.0)
+		return vec3(1.0);
+
+	// the primitive: the world's, or a brush entity's range of them
+	uint prim = vis.y;
+	if (vis.x != ~0u)
+	{
+		if (vis.x >= MAX_MODEL_INSTANCES
+			|| instance_buffer.model_instances[vis.x].source_buffer_idx != VERTEX_BUFFER_WORLD
+			|| instance_buffer.model_instances[vis.x].render_buffer_idx != VERTEX_BUFFER_WORLD)
+			return vec3(1.0);
+		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+	}
+	if (float(prim) >= global_ubo.q3_lightmap_images.w)
+		return vec3(1.0);
+	// its page + 1, then each corner's place, 16 bits a way
+	const uint data = uint(global_ubo.q3_lightmap_images.y + 0.5);
+	const uint data_w = max(uint(global_ubo.q3_lightmap_images.z + 0.5), 1u);
+	uint word[4];
+	for (uint k = 0u; k < 4u; k++)
+	{
+		const uint i = prim * 4u + k;
+		word[k] = packUnorm4x8(global_texelFetch(data, ivec2(i % data_w, i / data_w)));
+	}
+	const uint page = word[0] & 0xffffu;
+	if (page == 0u)
+		return vec3(1.0);
+	const vec2 st = unpackUnorm2x16(word[1]) * (1.0 - bary.x - bary.y)
+		+ unpackUnorm2x16(word[2]) * bary.x + unpackUnorm2x16(word[3]) * bary.y;
+	const float side = global_ubo.q3_lightmap_layout.x;
+	const float across = max(global_ubo.q3_lightmap_layout.y, 1.0);
+	const vec2 corner = vec2(mod(float(page - 1u), across), floor(float(page - 1u) / across)) * side;
+	const vec4 cell = vec4(corner, corner + vec2(side));
+	const vec2 at = corner + clamp(st, vec2(0.0), vec2(1.0)) * side;
+
+	// the four texels round it that a surface was drawn on, each by its share
+	const uint atlas = uint(global_ubo.q3_lightmap_images.x + 0.5);
+	const vec2 p = clamp(at, cell.xy + vec2(0.5), cell.zw - vec2(0.5)) - vec2(0.5);
+	const ivec2 i0 = ivec2(floor(p));
+	const ivec2 last = ivec2(cell.zw) - ivec2(1);
+	const vec2 f = p - vec2(i0);
+	vec4 sum = vec4(0.0);
+	for (int k = 0; k < 4; k++)
+	{
+		const ivec2 o = ivec2(k & 1, k >> 1);
+		const vec4 t = global_texelFetch(atlas, min(i0 + o, last));
+		if (t.a > 0.0)
+			sum += vec4(t.rgb, 1.0) * ((o.x != 0) ? f.x : 1.0 - f.x) * ((o.y != 0) ? f.y : 1.0 - f.y);
+	}
+	if (sum.a <= 0.02)
+		return vec3(1.0);
+	const vec3 light = srgb_to_linear(clamp(sum.rgb / sum.a, vec3(0.0), vec3(1.0)));
+	return (times > 1.0) ? pow(light, vec3(times)) : light;
+}
+
 // `anchor`: the light's centre - see caustic_light_anchor. Pass the ray's own far
 // end to work the caustic out where the shadow ray goes (the pt_caustic_anchor 0 way).
 // `light_index`: the light's, -1 for the sun. `photon_share` comes back as the part

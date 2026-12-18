@@ -1214,6 +1214,19 @@ main()
 		throughput *= q3_lightfilter_reached(lightfilter_through, found_intersection(ray_payload_geometry),
 			triangle, imageLoad(IMG_PT_VISBUF_PRIM_A, ipos).x);
 
+	/* ... and x the layer's own lightmap where its program multiplies what is
+	   behind it by that (pt_q3_through_lightmap, path_tracer_rgen.h
+	   q3_through_lightmap): the field that went through a see-through Quake III
+	   layer (kind TRANSPARENT here, the layer's material and its place still in
+	   the visibility buffer), on all of the rest of the path, as the lightfilter's
+	   share above. Also where the layer's alpha is 0 there and the whole pixel
+	   went through unsplit (primary_rays.rgen): the game's filter stage does not
+	   ask the alpha. Not the layer's own glow on this field (primary_rays.rgen
+	   put it in the overlay already), nor the effects met on the way, above. */
+	if (global_ubo.pt_q3_through_lightmap != 0 && primary_is_transparent)
+		throughput *= q3_through_lightmap(material_id, imageLoad(IMG_PT_VISBUF_PRIM_A, ipos).xy,
+			imageLoad(IMG_PT_VISBUF_BARY_A, ipos).xy);
+
 	if(!found_intersection(ray_payload_geometry) || is_sky(triangle.material_id))
 	{
 		// Reflection ray hit the sky - store an empty surface into the G-buffer,
