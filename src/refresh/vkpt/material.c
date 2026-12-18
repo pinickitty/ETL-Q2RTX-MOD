@@ -172,6 +172,8 @@ void MAT_Init()
 	// the same for the added env stage of a floor (q3stages.c, map_et_env_added), read when
 	// the map's programs are built
 	Cvar_Get("map_et_env_added", "0", 0);
+	// ... and for a map's sky room (cameras.c, pt_q3_sky_room), which capuzzo's cfg turns on
+	Cvar_Get("pt_q3_sky_room", "0", 0);
 	// ... and how strong it is, from the map's own lightmaps (bsp_mesh.c A
 	// SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT), likewise
 	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);
