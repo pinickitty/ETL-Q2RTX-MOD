@@ -1989,6 +1989,11 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 
 	publish_sky_state();
 
+	// (pt_q3_minlight_vertex holds a floor only where the map's least light is
+	// set, below; elsewhere 0, as off. 2 and over: also where it is the higher)
+	const float corner_floor = ubo->pt_q3_minlight_vertex;
+	ubo->pt_q3_minlight_vertex = 0.f;
+
 	if(physical_sky_space->integer)
 		ubo->pt_env_scale = 0.3f;
 	else if(vkpt_physical_sky_uses_skybox())
@@ -2016,6 +2021,11 @@ vkpt_physical_sky_update_ubo(QVKUniformBuffer_t * ubo, const sun_light_t* light,
 			ubo->fog_sky_g /= light_mul;
 			ubo->fog_sky_b /= light_mul;
 		}
+
+		// an Enemy Territory map's least light where it was lit at the corners
+		// (pt_q3_minlight_vertex: the cvar's 1 becomes that floor, 0 = as below)
+		if (corner_floor > 0.f)
+			ubo->pt_q3_minlight_vertex = vkpt_q3_minlight_vertex(ubo->pt_minlight, corner_floor >= 1.5f);
 
 		// ...and that is not exposed for as a daylight scene whatever its
 		// light (pt_q3_exposure)

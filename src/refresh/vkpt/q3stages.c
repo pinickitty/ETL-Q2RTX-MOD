@@ -4036,6 +4036,45 @@ float vkpt_q3_minlight(void)
     return share * 64.f * max(0.f, cvar_pt_q3_minlight->value) * max(0.f, cvar_pt_q3_sun_scale->value) / M_PI;
 }
 
+/* ... AND UNDER WHAT ITS COMPILER LIT AT ITS CORNERS (pt_q3_minlight_vertex,
+   global_ubo.h; bsp_q3.c "_minvertexlight"). The same floor for a world
+   surface with no lightmap of its own - a face the compiler gave its corners'
+   colours in place of a lightmap, a misc_model, a surface with no lightmap -
+   from the map's "_minvertexlight", as pt_q3_minlight makes the one above: the
+   compiler stored those corners at that, not at "_minlight" (railgun's hut 16,
+   its lightmaps 22). `above`: also where it is over "_minlight" (goldrush and
+   teuthonia_final, 20 over 15), else only where it is under it. `own`: the
+   pt_minlight cvar's own floor, kept under it as under the one above. 0 where
+   the map has no "_minlight" (no floor above to take the place of: those
+   surfaces as before) or the two are one (nothing to tell apart, nothing read
+   for it); otherwise above 0 - none floored at all is a hair over it, as the
+   shader reads 0 as off. */
+static float q3_minvertexlight_units;
+
+void vkpt_q3_set_minvertexlight(float units)
+{
+    q3_minvertexlight_units = max(0.f, units);
+    if (q3_minlight_units > 0.f && q3_minvertexlight_units != q3_minlight_units)
+        Com_Printf("Enemy Territory map: least light %.0f of 255 where it was lit at the corners (the worldspawn's _minvertexlight)\n",
+            q3_minvertexlight_units);
+}
+
+float vkpt_q3_minlight_vertex(float own, bool above)
+{
+    if (q3_minlight_units <= 0.f)
+        return 0.f;
+    const float corners = above ? q3_minvertexlight_units : min(q3_minvertexlight_units, q3_minlight_units);
+    if (corners == q3_minlight_units)
+        return 0.f;
+    q3_sky_cvars();
+    if (!cvar_pt_q3_minlight)
+        cvar_pt_q3_minlight = Cvar_Get("pt_q3_minlight", "0", 0);
+    // (as vkpt_q3_minlight, above, from the corners' floor)
+    const float share = powf(min(corners / 64.f, 1.f), q3_light_compose() ? 1.f : q3_light_curve() > 0.f ? q3_light_curve() : 2.2f);
+    const float units = share * 64.f * max(0.f, cvar_pt_q3_minlight->value) * max(0.f, cvar_pt_q3_sun_scale->value) / M_PI;
+    return max(max(units, own), 1e-6f);
+}
+
 bool vkpt_q3_exposure(float *lo, float *hi)
 {
     q3_sky_cvars();

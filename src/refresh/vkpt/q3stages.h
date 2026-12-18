@@ -294,6 +294,11 @@ bool vkpt_q3_exposure(float *lo, float *hi);
 void vkpt_q3_set_minlight(float units, const vec3_t color, const vec3_t bytes);
 float vkpt_q3_minlight(void);
 void vkpt_q3_minlight_color(vec4_t out);    // its colour, w 1 when there is one (global_ubo.h q3_minlight_color)
+// ... and under what its compiler lit at its corners ("_minvertexlight", bsp_q3.c):
+// the floor for those (pt_q3_minlight_vertex; `above`: also over "_minlight"), `own` the pt_minlight
+// cvar's; 0 = as the one above
+void vkpt_q3_set_minvertexlight(float units);
+float vkpt_q3_minlight_vertex(float own, bool above);
 float vkpt_q3_compose_curve(void);  // ... AND WHERE: ON THE COMPOSED LIGHT (q3stages.c)
 float vkpt_q3_maxlight(void);       // THE GAME'S FULL LIGHT AS A CEILING (q3stages.c)
 

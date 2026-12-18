@@ -210,6 +210,35 @@ bool q3_lightmap_place(ivec2 ipos, out vec2 at, out vec4 cell)
 	return true;
 }
 
+/* ... OR THAT IT HAS NONE: A SURFACE THE COMPILER LIT AT ITS CORNERS
+   (pt_q3_minlight_vertex, global_ubo.h). True where the surface seen is the
+   world's or a brush entity's and its primitive has no page: a face whose
+   lightmap the compiler swapped for its corners' colours (-approx), a
+   misc_model, a surface with no lightmap. False where that is not known: a
+   model, a primitive past the pictures, pt_q3_lightmap 0. */
+bool q3_lit_at_corners(ivec2 ipos)
+{
+	if (global_ubo.pt_q3_lightmap <= 0.0 || global_ubo.q3_lightmap_images.x < 0.5)
+		return false;
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	uint prim = vis.y;
+	if (vis.x != ~0u)
+	{
+		if (vis.x >= MAX_MODEL_INSTANCES
+			|| instance_buffer.model_instances[vis.x].source_buffer_idx != VERTEX_BUFFER_WORLD
+			|| instance_buffer.model_instances[vis.x].render_buffer_idx != VERTEX_BUFFER_WORLD)
+			return false;
+		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+	}
+	if (float(prim) >= global_ubo.q3_lightmap_images.w)
+		return false;
+	// (its first texel: the page + 1, 0 = none - q3_lightmap_place)
+	const uint data = uint(global_ubo.q3_lightmap_images.y + 0.5);
+	const uint data_w = max(uint(global_ubo.q3_lightmap_images.z + 0.5), 1u);
+	const uint i = prim * 4u;
+	return (packUnorm4x8(global_texelFetch(data, ivec2(i % data_w, i / data_w))) & 0xffffu) == 0u;
+}
+
 /* ... its light there: the four texels round `at`, each by its share, of them
    those that a surface was drawn on alone (their fourth number is not 0 - the
    compiler leaves black between its surfaces, and read through it darkened
@@ -812,6 +841,12 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	// reaches one through the light grid alone, halved, and is in that light)
 	if (global_ubo.pt_minlight > 0.0 && !model_held && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{
+		/* (... and on what the compiler lit at its corners, the floor it gave
+		   those, "_minvertexlight": pt_q3_minlight_vertex, global_ubo.h -
+		   railgun's hut, 16 under the 22 of its lightmaps) */
+		float least_floor = global_ubo.pt_minlight;
+		if (global_ubo.pt_q3_minlight_vertex > 0.0 && q3_lit_at_corners(ipos))
+			least_floor = global_ubo.pt_q3_minlight_vertex;
 		float lit_lum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
 		/* (An Enemy Territory map's floor is each channel's by itself, in the
 		   map's "_color", as the compiler's was: it is in the lightmap already -
@@ -822,12 +857,12 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		   lightmap: etl_beach's leaves. global_ubo.h q3_minlight_color) */
 		if (global_ubo.q3_minlight_color.w > 0.0 && global_ubo.pt_light_curve > 0.0 && global_ubo.pt_maxlight > 0.0)
 		{
-			vec3 floor3 = global_ubo.pt_minlight * q3_game_hue(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
-				base_color, global_ubo.pt_minlight / global_ubo.pt_maxlight);
+			vec3 floor3 = least_floor * q3_game_hue(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
+				base_color, least_floor / global_ubo.pt_maxlight);
 			Q3_LIGHT_ADD(max(floor3 - lit, vec3(0.0)))
 		}
 		else
-			Q3_LIGHT_ADD(vec3(max(global_ubo.pt_minlight - lit_lum, 0.0)))
+			Q3_LIGHT_ADD(vec3(max(least_floor - lit_lum, 0.0)))
 	}
 
 	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light

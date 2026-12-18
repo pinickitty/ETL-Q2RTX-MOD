@@ -473,6 +473,9 @@ typedef struct bsp_s {
     // number below, 0-255: what the lightmaps hold at it (bsp_q3.c
     // minlight_as_stored); 0 0 0 none
     vec3_t          q3_minbytes;
+    // ... and under what it lit at its corners: "_minvertexlight" x "_color",
+    // the same as q3_minlight where the worldspawn has none (bsp_q3.c)
+    float           q3_minvertexlight;
     // the light its compiler added to every surface, in the same units: the
     // worldspawn's "ambient" x "_color" and its "_floodlight" (bsp_q3.c); the
     // floodlight alone, its colour (brightest channel 1) and its intensity

@@ -3886,6 +3886,25 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
                 }
             }
         }
+        /* ... AND THE FLOOR UNDER WHAT IT LIT AT ITS CORNERS (2026-12-18;
+           pt_q3_minlight_vertex). The compiler floors a surface's corner
+           colours at "_minvertexlight" x "_color" - at "_minlight" where the
+           worldspawn names no such key (q3map2 light.c) - and not at
+           "_minlight": a face whose lightmap it swaps for its corners' colours
+           (-approx) is compared with both at "_minlight" and then stored at
+           this (lightmaps_ydnar.c ApproximateLuxel, StoreSurfaceLightmaps).
+           railgun's hut: walls and roof at 16, its lightmaps at 22. */
+        {
+            const char *key = strstr(bsp->entitystring, "\"_minvertexlight\"");
+            const float peak = max(color[0], max(color[1], color[2]));
+
+            bsp->q3_minvertexlight = bsp->q3_minlight;
+            if (key && world_end && key < world_end) {
+                key = strchr(key + 17, '"');
+                if (key && key < world_end)
+                    bsp->q3_minvertexlight = max(0.f, min((float)atof(key + 1) * (peak > 0.f ? peak : 1.f), 64.f));
+            }
+        }
     }
 
     //
