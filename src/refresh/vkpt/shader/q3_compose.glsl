@@ -269,30 +269,49 @@ float q3_flash_leave(vec3 on, vec3 normal)
 	return leave;
 }
 
+/* THE CORNERS OF THE SURFACE SEEN (constants.h THE CORNER CHANNEL): the spare
+   half of the custom field at each corner of the triangle the eye sees at this
+   pixel, false where it saw none. The triangle is the visibility buffer's, read
+   again as A MODEL'S OWN LIGHT reads its instance below: the world's; a brush
+   model's, whose triangles are the world's too (a door, a breakable fence); or
+   a model's, in the buffer its instance is drawn from - a face q3deform.c
+   moves carries its corners' own light there beside its motion (vkpt
+   q3deform.c THE CORNERS' OWN LIGHT), and every other model 0 or a blood
+   film's depth, which no rule below takes for a light. This pass runs after
+   the screen's picture is made and has no other way back to the hit. */
+bool q3_seen_corners(ivec2 ipos, out vec3 w)
+{
+	w = vec3(0.0);
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	// (~0u twice: a pixel the Quake III programs' first pass left to the second, primary_rays.rgen PROGRAM_PIXEL)
+	if (vis.y == ~0u)
+		return false;
+	uint buffer_idx = VERTEX_BUFFER_WORLD;
+	uint prim = vis.y;
+	if (vis.x != ~0u)
+	{
+		if (vis.x >= MAX_MODEL_INSTANCES)
+			return false;
+		buffer_idx = instance_buffer.model_instances[vis.x].render_buffer_idx;
+		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+	}
+	w = vec3(unpackHalf2x16(primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].custom0.y).y,
+		unpackHalf2x16(primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].custom1.y).y,
+		unpackHalf2x16(primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].custom2.y).y);
+	return true;
+}
+
 /* AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (pt_q3_own_light; common bsp_q3.c A
    CUT-OUT'S OWN LIGHT): the light the game shows on the surface the eye sees at
    this pixel, 0..1 of full light by its brightest channel - its triangle's
    corners' (vkpt bsp_mesh.c create_poly, constants.h Q3_OWN_LIGHT_BASE) blended
-   across it as the game blends them - or below 0 where it has none. The
-   triangle is the visibility buffer's, read again as A MODEL'S OWN LIGHT reads
-   its instance below: the world's, or a brush model's, whose triangles are the
-   world's too (a door, a breakable fence). This pass runs after the screen's
-   picture is made and has no other way back to the hit. */
+   across it as the game blends them - or below 0 where it has none. The world's
+   or a brush model's triangle, or a swaying one's model (q3_seen_corners). */
 float q3_own_light_at(ivec2 ipos)
 {
-	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
-	if (vis.y == ~0u)
+	vec3 w;
+	if (!q3_seen_corners(ipos, w))
 		return -1.0;
-	uint prim = vis.y;
-	if (vis.x != ~0u)
-	{
-		if (vis.x >= MAX_MODEL_INSTANCES || instance_buffer.model_instances[vis.x].render_buffer_idx != VERTEX_BUFFER_WORLD)
-			return -1.0;
-		prim += instance_buffer.model_instances[vis.x].render_prim_offset;
-	}
-	const vec3 w = vec3(unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom0.y).y,
-		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom1.y).y,
-		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[prim].custom2.y).y);
 	if (max(w.x, max(w.y, w.z)) > Q3_OWN_LIGHT_BELOW)
 		return -1.0;
 	// (from -4 down it is a foliage tuft's own light, a colour and not a share: q3_tuft_light below)
@@ -310,22 +329,17 @@ float q3_own_light_at(ivec2 ipos)
 /* A TUFT'S OWN LIGHT (bsp_q3.c; map_et_tuft_light): whether what the eye sees
    here is a tuft of an Enemy Territory map's foliage, and its light - 0..1 of
    full light in each channel, as the bake keeps a lightmap's. A tuft is world
-   geometry (IMG_PT_VISBUF_PRIM_A: no instance, then its primitive) and its
+   geometry, or a swaying foliage shader's model (q3_seen_corners), and its
    triangle carries the light in its corners' custom_w, from -4 down to -7: a
    channel to a corner, -(4 + channel + share x 254 / 256) (bsp_mesh.c). Every
    other use of that half is above -4, and must stay there. */
 bool q3_tuft_light(ivec2 ipos, out vec3 light)
 {
 	light = vec3(0.0);
-	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
-	// (~0u twice: a pixel the Quake III programs' first pass left to the second, primary_rays.rgen PROGRAM_PIXEL)
-	if (vis.x != ~0u || vis.y == ~0u)
+	vec3 w;
+	if (!q3_seen_corners(ipos, w) || w.x > -4.0)
 		return false;
-	if (unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom0.y).y > -4.0)
-		return false;
-	const vec3 w = -vec3(unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom0.y).y,
-		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom1.y).y,
-		unpackHalf2x16(primitive_buffers[VERTEX_BUFFER_WORLD].primitives[vis.y].custom2.y).y);
+	w = -w;
 	for (int k = 0; k < 3; k++)
 	{
 		const float channel = floor(w[k]);

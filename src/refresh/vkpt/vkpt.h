@@ -1810,6 +1810,11 @@ typedef struct maliasmesh_s {
 	// the file, which split faces are named by ('mat split_face_emissive'); NULL
 	// for every other model
 	int             *d3_file_tris;
+	// a world face q3deform.c moves: each vertex's own light (bsp_mesh.c
+	// create_poly corner_fade), a half float, the same in every frame, which
+	// vertex_buffer.c puts in the spare half of the triangles' custom fields;
+	// NULL for every other model
+	uint16_t        *corner_w;
 } maliasmesh_t;
 
 // needed for model.c

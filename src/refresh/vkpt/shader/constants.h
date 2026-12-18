@@ -173,7 +173,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    light belongs to what the pane itself shows, so it stays out of their way
    up here. Half a unit or more between each two, so that half floats (steps
    of a 512th from 2 to 4, finer than the byte the light was kept in) never
-   carry one into the next. */
+   carry one into the next. A face q3deform.c moves keeps that own light, and
+   nothing else of the channel, on its model's triangles, where the same half
+   is spare beside the motion (vertex_buffer.c, instance_geometry.comp). */
 #define Q3_CORNER_PANE          2.0     // a pane's light L is held as this + L
 #define Q3_CORNER_PANE_MIN      1.5     // ... at or above this
 
@@ -410,7 +412,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 // AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (common bsp_q3.c, vkpt bsp_mesh.c
 // create_poly, q3_compose.glsl q3_own_light_at): the spare half of a world
-// face's corner (Triangle.custom_w) holds the light the game shows at that
+// face's corner (Triangle.custom_w) - or of its model's, where q3deform.c moves
+// it (THE CORNERS' OWN LIGHT there) - holds the light the game shows at that
 // corner, 0..1 of full light by its brightest channel, as Q3_OWN_LIGHT_BASE
 // minus it - from -2 for none to -3 for full. That is below the half's every
 // other use: 0..1 is 1 - the corner's alpha (alphaGen vertex), -1..0 a decal's

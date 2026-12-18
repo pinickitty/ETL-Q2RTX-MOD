@@ -2485,6 +2485,16 @@ stage_mesh_primitives(uint8_t* staging_data, int* p_write_ptr, float** p_vertex_
 				dst->custom2[0] = m->blend_indices[i2];
 				dst->custom2[1] = m->blend_weights[i2];
 			}
+			/* a world face q3deform.c moves: its corners' own light, in the spare
+			   half of each corner's custom field as the world's triangles have it
+			   (bsp_mesh.c create_poly), the same in every frame;
+			   instance_geometry.comp carries it on beside the motion */
+			else if (m->corner_w)
+			{
+				dst->custom0[1] = (uint32_t)m->corner_w[m->indices[tri * 3 + 0]] << 16;
+				dst->custom1[1] = (uint32_t)m->corner_w[m->indices[tri * 3 + 1]] << 16;
+				dst->custom2[1] = (uint32_t)m->corner_w[m->indices[tri * 3 + 2]] << 16;
+			}
 
 			dst->emissive_and_alpha = 0x3c003c00; // (1.0f, 1.0f)
 			dst->cluster = -1;

@@ -242,7 +242,9 @@ create_poly(
 	   bsp_q3.c A CUT-OUT'S OWN LIGHT), the light the game shows at the corner as
 	   Q3_OWN_LIGHT_BASE minus it (constants.h), which q3_compose.glsl reads back
 	   through the visibility buffer. Its shader never reads the corners' alpha
-	   and a decal has a lightmap, so it takes the place of both.
+	   and a decal has a lightmap, so it takes the place of both. A face that
+	   moves takes it, and a tuft's below, along to its model (q3deform.c THE
+	   CORNERS' OWN LIGHT).
 	   From -4 down to -7: a foliage tuft's own light (bsp->corner_tuft, bsp_q3.c A TUFT'S
 	   OWN LIGHT), one channel to a corner, -(4 + channel + share x 254 / 256):
 	   the same over the whole triangle, so whichever way round the corners
@@ -1414,16 +1416,15 @@ static uint32_t *s_face_instance_hash = NULL;
    (give_lights_to_deform) instead of staying in the world's list. */
 static byte *s_deform_faces = NULL;
 
-/* A SWAYING CUT-OUT WITH ITS OWN LIGHT STAYS STILL (pt_q3_own_light_still, read
-   at map load; 1 = on). A face q3deform.c moves is drawn as a model, whose
-   triangles carry their motion where the world's carry the corners' spare half
-   (create_poly corner_fade), so a cut-out with its own light (bsp_q3.c A
-   CUT-OUT'S OWN LIGHT) would lose it there: raid_final's trees
-   (textures/plants_soc/tree01_leaves, deformVertexes wave 16 sin 0 1 0 .2) and
-   any swaying plant a map has as a model (models/mapobjects/plants_sd/catail2).
-   Such a face stays in the world, still, and keeps its light; the game sways it
-   by a unit or so. Lightmapped faces of the same shader still move. 0 = it moves
-   as before and is lit by the path tracer's light. */
+/* A SWAYING CUT-OUT WITH ITS OWN LIGHT MAY BE HELD STILL (pt_q3_own_light_still,
+   read at map load; 0 = it sways, as in the game). A face q3deform.c moves is
+   drawn as a model, and a cut-out with its own light (bsp_q3.c A CUT-OUT'S OWN
+   LIGHT) - raid_final's trees (textures/plants_soc/tree01_leaves,
+   deformVertexes wave 16 sin 0 1 0 .2), any swaying plant a map has as a model
+   (models/mapobjects/plants_sd/catail2) - takes its corners' light along, in
+   the spare half beside the model triangles' motion (q3deform.c THE CORNERS'
+   OWN LIGHT). 1 = such a face stays in the world, still, as it once had to
+   for its light; lightmapped faces of the same shader move either way. */
 static bool own_light_stays(const bsp_t *bsp, const mface_t *surf)
 {
 	static cvar_t *still;
@@ -1431,7 +1432,7 @@ static bool own_light_stays(const bsp_t *bsp, const mface_t *surf)
 	if (!bsp->corner_own || surf < bsp->faces || surf - bsp->faces >= bsp->numfaces)
 		return false;
 	if (!still)
-		still = Cvar_Get("pt_q3_own_light_still", "1", 0);
+		still = Cvar_Get("pt_q3_own_light_still", "0", 0);
 	return still->integer != 0 && bsp->corner_own[surf->firstbasis] != 0;
 }
 
@@ -2278,7 +2279,8 @@ collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, 
 
 		/* deformVertexes: a Quake III face that moves is drawn as a model
 		   (q3deform.c). Its triangles - the front ones; the model's material is
-		   two-sided by itself - go there, and the world keeps none of them. */
+		   two-sided by itself - go there, their corners' own light with them,
+		   and the world keeps none of them. */
 		if (model_idx < 0 && vkpt_q3_deform_wants(surf_material, material_id, surf_flags)
 			&& !own_light_stays(bsp, surf))
 		{

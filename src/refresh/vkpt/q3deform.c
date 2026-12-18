@@ -19,6 +19,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "vkpt.h"
 #include "material.h"
 #include "q3deform.h"
+#include "conversion.h"
 #include "common/q3shader.h"
 
 /* QUAKE III SURFACES THAT MOVE (deformVertexes wave / bulge / move).
@@ -68,7 +69,20 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    Collision is untouched; as in Quake III the deformation is only drawn. Not
    moved: liquids, lights that bend, see-through surfaces other than pure
    additive glows (the bot lamps' jets), brush models. pt_q3_deform 0
-   (read at map load) leaves them all in the world, still, as before. */
+   (read at map load) leaves them all in the world, still, as before.
+
+   THE CORNERS' OWN LIGHT goes along. An Enemy Territory cut-out the game
+   lights by its corners alone, and a tuft of its foliage, carry that light in
+   the spare half of each corner's custom field (bsp_mesh.c create_poly
+   corner_fade, constants.h THE CORNER CHANNEL), which q3_compose.glsl reads
+   back through the visibility buffer. A model's triangles have the same half
+   free beside their motion, so each vertex keeps its corner's
+   (maliasmesh_t.corner_w): vertex_buffer.c puts it in the model's triangles,
+   instance_geometry.comp carries it into the frame's, and a swaying tree or
+   plant is lit as the game lights it while it sways: without it raid_final's
+   trees swayed at the trace's dark level (2026-12-17). Only those two lights
+   come: the half's other uses - the vertex alpha, a decal's or a pane's light
+   - a moved face never had here, and still has not. */
 
 #ifndef Vector2Copy
 #define Vector2Copy(a, b)       ((b)[0] = (a)[0], (b)[1] = (a)[1])
@@ -95,6 +109,7 @@ typedef struct {
 	const q3shader_t        *shader;
 	int                     cluster;
 	uint32_t                texture_flags;  // the face's, as collect_surfaces made them (TEXTURE_FLAG_ET_FOLIAGE)
+	uint16_t                corner_w[3];    // its corners' own light, as halves; 0 = none (THE CORNERS' OWN LIGHT)
 } deform_tri_t;
 
 static deform_tri_t *s_tris = NULL;
@@ -347,6 +362,16 @@ static void decode_normal(uint32_t enc, vec3_t n)
 		VectorSet(n, 0.f, 0.f, 1.f);
 }
 
+/* A corner's own light, as the world's triangle has it: the half in the spare
+   w of its custom field (custom_zw: z | w << 16; bsp_mesh.c create_poly). Kept
+   where it is a cut-out's own light or a foliage tuft's - at or under
+   Q3_OWN_LIGHT_BELOW, constants.h - and 0 for any other use of that half. */
+static uint16_t corner_own_light(uint32_t custom_zw)
+{
+	const uint16_t w = (uint16_t)(custom_zw >> 16);
+	return (halfToFloat(w) <= (float)Q3_OWN_LIGHT_BELOW) ? w : 0;
+}
+
 void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count)
 {
 	if (!s_collecting || count <= 0)
@@ -382,6 +407,9 @@ void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *
 		t->shader = q3;
 		t->cluster = p->cluster;
 		t->texture_flags = p->texture_flags;
+		t->corner_w[0] = corner_own_light(p->custom0[1]);
+		t->corner_w[1] = corner_own_light(p->custom1[1]);
+		t->corner_w[2] = corner_own_light(p->custom2[1]);
 	}
 }
 
@@ -398,12 +426,14 @@ typedef struct {
 	int         smooth;     // smoothing group
 	vec3_t      pos, normal, tangent;
 	vec2_t      uv;
+	uint16_t    corner_w;   // its corner's own light (THE CORNERS' OWN LIGHT)
 } weld_vert_t;
 
 typedef struct {
 	const pbr_material_t *material;
 	int         cluster;
 	int         num_verts, num_tris;
+	bool        own_light;  // a vertex of it has its corner's own light
 } weld_mesh_t;
 
 typedef struct {
@@ -510,9 +540,11 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 
 	/* WELDING. A mesh's vertex is a corner with the same position, texture
 	   coordinate, normal and tangent (bit for bit: a curve's tessellated corners
-	   are shared exactly). A smoothing group is a position on the weld grid with
-	   normals within ~37 degrees - so a hard edge keeps two - and it is what a
-	   frame's face normals are averaged over, across meshes. */
+	   are shared exactly) - and own light: two faces' corners that meet with
+	   different light stay two vertices, which the deformation moves alike. A
+	   smoothing group is a position on the weld grid with normals within ~37
+	   degrees - so a hard edge keeps two - and it is what a frame's face normals
+	   are averaged over, across meshes. */
 	const int max_verts = num_tris * 3;
 	weld_vert_t *verts = Z_Malloc(sizeof(weld_vert_t) * max_verts);
 	int num_verts = 0;
@@ -539,6 +571,7 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 			h = hash_floats(t->uv[c], 2, h);
 			h = hash_floats(t->normal[c], 3, h);
 			h = hash_floats(t->tangent[c], 3, h);
+			h = (h ^ t->corner_w[c]) * 16777619u;
 			const int bucket = (int)(h & (uint32_t)(vert_table_size - 1));
 
 			int v;
@@ -546,7 +579,8 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 			{
 				const weld_vert_t *w = verts + v;
 				if (w->mesh == m && VectorCompare(w->pos, t->pos[c]) && w->uv[0] == t->uv[c][0] && w->uv[1] == t->uv[c][1]
-					&& VectorCompare(w->normal, t->normal[c]) && VectorCompare(w->tangent, t->tangent[c]))
+					&& VectorCompare(w->normal, t->normal[c]) && VectorCompare(w->tangent, t->tangent[c])
+					&& w->corner_w == t->corner_w[c])
 					break;
 			}
 
@@ -560,6 +594,9 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 				VectorCopy(t->normal[c], w->normal);
 				VectorCopy(t->tangent[c], w->tangent);
 				Vector2Copy(t->uv[c], w->uv);
+				w->corner_w = t->corner_w[c];
+				if (w->corner_w)
+					meshes[m].own_light = true;
 				vert_next[v] = vert_head[bucket];
 				vert_head[bucket] = v;
 
@@ -605,6 +642,8 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 		hunk += ALIGN(sizeof(int) * meshes[m].num_tris * 3, 64);
 		hunk += ALIGN(sizeof(vec3_t) * nv, 64) * 3;      // positions, normals, tangents
 		hunk += ALIGN(sizeof(vec2_t) * nv, 64);          // tex_coords
+		if (meshes[m].own_light)
+			hunk += ALIGN(sizeof(uint16_t) * meshes[m].num_verts, 64);  // corner_w, one for every frame
 	}
 
 	char name[MAX_QPATH];
@@ -650,6 +689,8 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 		mesh->tex_coords = MOD_Malloc(sizeof(vec2_t) * nv);
 		if (!mesh->indices || !mesh->positions || !mesh->normals || !mesh->tangents || !mesh->tex_coords)
 			goto fail;
+		if (meshes[m].own_light && !(mesh->corner_w = MOD_Malloc(sizeof(uint16_t) * mesh->numverts)))
+			goto fail;
 		mesh->materials[0] = (pbr_material_t *)meshes[m].material;
 		mesh->numskins = 1;
 		clusters[m] = meshes[m].cluster;
@@ -665,6 +706,14 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 		for (int c = 0; c < 3; c++)
 			idx[c] = verts[corner_vert[i * 3 + c]].local;
 		meshes[m].num_tris++;
+	}
+
+	// each vertex's own light, the same in every frame (THE CORNERS' OWN LIGHT)
+	for (int v = 0; v < num_verts; v++)
+	{
+		maliasmesh_t *mesh = model->meshes + verts[v].mesh;
+		if (mesh->corner_w)
+			mesh->corner_w[verts[v].local] = verts[v].corner_w;
 	}
 
 	/* THE FRAMES. Frame k is the deformation at k/frames of the period. Each
@@ -778,13 +827,20 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 	   The places' numbers are not kept: they would split each cluster's mesh
 	   in four, past DEFORM_MAX_MESHES on a map like etl_braundorf. So every
 	   tuft of one lasts as far as the game's even places do; the game drops
-	   its odd places sooner. */
+	   its odd places sooner. Each tuft's own light comes along in its corners
+	   (THE CORNERS' OWN LIGHT, at the top). */
 	dm->texture_flags = TEXTURE_FLAG_ET_FOLIAGE;
+	int own_tris = 0;
 	for (int i = 0; i < num_tris; i++)
-		dm->texture_flags &= s_tris[tri_index[i]].texture_flags;
+	{
+		const deform_tri_t *t = s_tris + tri_index[i];
+		dm->texture_flags &= t->texture_flags;
+		if (t->corner_w[0] || t->corner_w[1] || t->corner_w[2])
+			own_tris++;
+	}
 
-	Com_DPrintf("q3deform: %s: %d triangles, %d meshes, %d frames over %.2f s, %.1f MB%s\n",
-		q3->name, num_tris, num_meshes, frames, period, per_frame * frames / (1024.0 * 1024.0),
+	Com_DPrintf("q3deform: %s: %d triangles (%d with their own light), %d meshes, %d frames over %.2f s, %.1f MB%s\n",
+		q3->name, num_tris, own_tris, num_meshes, frames, period, per_frame * frames / (1024.0 * 1024.0),
 		dm->texture_flags ? ", foliage" : "");
 	goto done;
 

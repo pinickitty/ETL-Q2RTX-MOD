@@ -66,6 +66,8 @@ get_iqm_triangle(uint model_id, uint prim_id, int matrix_offset)
 	t.cluster = prim.cluster;
 	t.instance_index = 0;
 	t.instance_prim = 0;
+	// (the custom fields hold the bones here: no corner light, as before)
+	t.custom_w = vec3(0.0);
 	
 	vec2 emissive_and_alpha = unpackHalf2x16(prim.emissive_and_alpha);
 	t.emissive_factor = emissive_and_alpha.x;
@@ -299,6 +301,11 @@ main()
 			t.texture_flags = t_a_curr.texture_flags;
 			t.emissive_factor = t_a_curr.emissive_factor;
 			t.alpha = t_a_curr.alpha;
+			// the corners' own light of a face q3deform.c moves, the same in every
+			// frame (vertex_buffer.c), and only what is one (constants.h
+			// Q3_OWN_LIGHT_BELOW): 0 on every other model - one that keeps its
+			// bones in the field but has no poses to bend by comes this way too
+			t.custom_w = mix(vec3(0.0), t_a_curr.custom_w, lessThanEqual(t_a_curr.custom_w, vec3(Q3_OWN_LIGHT_BELOW)));
 		}
 
 		t.cluster = mi.cluster;

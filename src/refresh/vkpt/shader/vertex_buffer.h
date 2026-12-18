@@ -637,9 +637,12 @@ struct Triangle
 	uint   instance_prim;
 	float  emissive_factor;
 	float  alpha;
-	// The w half of each vertex's custom field, which motion leaves unused. Only
-	// a blood film writes it: its depth (blood.c write_film_geometry). Never
-	// stored back - store_triangle writes 0, as it always has.
+	// The w half of each vertex's custom field, which motion leaves unused: a
+	// world face's corner channel (constants.h THE CORNER CHANNEL), the own light
+	// a face q3deform.c moves takes along to its model (vertex_buffer.c), a blood
+	// film's depth (blood.c write_film_geometry). store_triangle writes it back
+	// beside the motion, so whatever is stored must have it set
+	// (instance_geometry.comp: 0 on every other model).
 	vec3   custom_w;
 };
 
@@ -781,9 +784,10 @@ store_triangle(Triangle t, uint buffer_idx, uint prim_id)
 	prim.pos1 = t.positions[1];
 	prim.pos2 = t.positions[2];
 
-	prim.custom0 = packHalf4x16(vec4(t.positions_prev[0] - t.positions[0], 0));
-	prim.custom1 = packHalf4x16(vec4(t.positions_prev[1] - t.positions[1], 0));
-	prim.custom2 = packHalf4x16(vec4(t.positions_prev[2] - t.positions[2], 0));
+	// the motion, and in the spare half the corner's own light (Triangle.custom_w)
+	prim.custom0 = packHalf4x16(vec4(t.positions_prev[0] - t.positions[0], t.custom_w[0]));
+	prim.custom1 = packHalf4x16(vec4(t.positions_prev[1] - t.positions[1], t.custom_w[1]));
+	prim.custom2 = packHalf4x16(vec4(t.positions_prev[2] - t.positions[2], t.custom_w[2]));
 
 	prim.normals.x = encode_normal(t.normals[0]);
 	prim.normals.y = encode_normal(t.normals[1]);
