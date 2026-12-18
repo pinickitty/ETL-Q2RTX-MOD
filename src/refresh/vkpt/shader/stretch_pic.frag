@@ -37,16 +37,37 @@ layout(set = 2, binding = 2, std140) uniform UBO {
 	float tm_hdr_saturation_scale;
 	float ui_hdr_video_gamma;
 	float ui_hdr_gamma;     // tm_hdr_sdr_gamma: the whole UI as an SDR monitor shows it; 0 = off
+#ifndef VKPT_D3D12
+	// bits 8 and 9 both (R_2D_ADD_NUMBERS): the 3D view the final blit copied
+	// (0 TAA_OUTPUT, 1 DLSS_OUTPUT; -1 none), the part it covered and the
+	// screen it covered (draw.c StretchPic_UBO_t)
+	int numbers_source;
+	int numbers_src_width, numbers_src_height;
+	int numbers_out_width, numbers_out_height;
+#endif
 };
 
 layout(location = 0) in vec4 color;
 layout(location = 1) in flat uint tex_id;
 layout(location = 2) in vec2 tex_coord;
 layout(location = 3) in flat vec4 tex_rect;
-layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive; bit 9: multiply
+layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive; bit 9: multiply; 8 and 9: added in display numbers
 layout(location = 5) in flat uint base_id;    // bit 4's base texture
 
 layout(location = 0) out vec4 outColor;
+
+#ifndef VKPT_D3D12
+// the 3D view at this pixel, as the final blit put it on the swapchain (its
+// texel: the plain blit's nearest; Lanczos' resampling is not redone)
+vec3
+numbers_view()
+{
+	const ivec2 size = ivec2(numbers_src_width, numbers_src_height);
+	const vec2 scale = vec2(size) / vec2(max(ivec2(numbers_out_width, numbers_out_height), ivec2(1)));
+	const ivec2 p = clamp(ivec2(gl_FragCoord.xy * scale), ivec2(0), max(size - 1, ivec2(0)));
+	return numbers_source == 1 ? texelFetch(TEX_DLSS_OUTPUT, p, 0).rgb : texelFetch(TEX_TAA_OUTPUT, p, 0).rgb;
+}
+#endif
 
 void
 main()
@@ -150,10 +171,32 @@ main()
 		if (spec_tone_mapping_hdr != 0 && (pic_flags & 1u) != 0u && ui_hdr_video_gamma > 0)
 			t.rgb = pow(linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))), vec3(ui_hdr_video_gamma));
 
+		/* Added in the display numbers (bits 8 and 9 both, R_2D_ADD_NUMBERS):
+		   Enemy Territory's coronas, which GL1 adds to the finished picture as
+		   numbers (GL_SRC_ALPHA GL_ONE: picture x colour x alpha). The colour
+		   came as numbers (stretch_pic.vert); the picture's are its sampled light
+		   encoded again. Written: the light that takes what is under it to its
+		   numbers plus these, through the additive blend - over a lit wall far
+		   more than the same numbers added as light. Two that overlap each add
+		   to the view as it was, a little less than the game's sum. With no
+		   view to read (HDR, the CRT, frame generation, D3D12) added in light. */
+		if ((pic_flags & 768u) == 768u) {
+			const vec3 add = clamp(c.rgb * linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))) * (c.a * t.a), vec3(0), vec3(1));
+#ifndef VKPT_D3D12
+			if (spec_tone_mapping_hdr == 0 && numbers_source >= 0) {
+				const vec3 under = clamp(numbers_view(), vec3(0), vec3(1));
+				outColor = vec4(max(srgb_to_linear(min(linear_to_srgb(under) + add, vec3(1))) - under, vec3(0)), 0.0);
+				return;
+			}
+#endif
+			c = vec4(1.0);
+			t = vec4(srgb_to_linear(add), 1.0);
+		}
+
 		c *= t;
-		// multiply (bit 9): what is behind times this grey - black at alpha
+		// multiply (bit 9 alone): what is behind times this grey - black at alpha
 		// 1 - grey through the premultiplied blend (linear, as the blend is)
-		if ((pic_flags & 512u) != 0u) {
+		if ((pic_flags & 768u) == 512u) {
 			outColor = vec4(0.0, 0.0, 0.0, clamp(1.0 - dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
 			return;
 		}

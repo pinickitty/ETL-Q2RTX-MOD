@@ -61,6 +61,11 @@ enum {
 // the binoculars' and scopes' masks, R_2D_MULTIPLY): stretch_pic.frag writes black
 // at alpha 1 - grey, which the premultiplied blend makes behind * grey
 #define STRETCH_PIC_FLAG_MULTIPLY (1u << 24)
+// both of those: added to the finished picture's display numbers (R_2D_ADD_NUMBERS,
+// Enemy Territory's coronas as GL1 adds them): stretch_pic.vert leaves the colour
+// as numbers, stretch_pic.frag reads the 3D view under it (numbers_source below)
+// and writes the light that takes it to its numbers plus the pic's
+#define STRETCH_PIC_FLAG_ADD_NUMBERS (STRETCH_PIC_FLAG_ADDITIVE | STRETCH_PIC_FLAG_MULTIPLY)
 
 static drawStatic_t draw = {
 	.scale = 1.0f,
@@ -89,7 +94,25 @@ typedef struct {
 	float tm_hdr_saturation_scale;
 	float ui_hdr_video_gamma;
 	float ui_hdr_gamma;
+	// R_2D_ADD_NUMBERS: the 3D view the final blit copied to the swapchain this
+	// frame, as final_blit_sources[] numbers it (0 TAA_OUTPUT, 1 DLSS_OUTPUT), the
+	// part of it the blit covered and the swapchain size it covered; -1 when
+	// there is none to read (no 3D view, HDR, the CRT, frame generation's
+	// several blits). stretch_pic.frag's UBO - keep in sync.
+	int32_t numbers_source;
+	int32_t numbers_src_width, numbers_src_height;
+	int32_t numbers_out_width, numbers_out_height;
+	int32_t numbers_pad[3];
 } StretchPic_UBO_t;
+
+/* The final blit of this frame (note_final_blit): which source, its covered
+   size, and how many blits there were since the 2D layer was last drawn. */
+static int        final_blit_last_source = -1;
+static VkExtent2D final_blit_last_extent;
+static int        final_blit_count;
+// a pic added in display numbers is queued (R_2D_ADD_NUMBERS): only then is
+// the 3D view read, so a frame without one records exactly what it did
+static bool       draw_numbers_queued;
 
 static clipRect_t clip_rect;
 static bool clip_enable = false;
@@ -210,6 +233,22 @@ static const int final_blit_sources[] = {
 	VKPT_IMG_DLSS_FG_OUTPUT4,
 	VKPT_IMG_DLSS_FG_OUTPUT5,
 };
+
+/* Which 3D view went to the swapchain, for a pic added in display numbers
+   (R_2D_ADD_NUMBERS) to read what is under it. Only TAA_OUTPUT and DLSS_OUTPUT
+   (stretch_pic.frag numbers_view); anything else, -1. Counted, so a frame of
+   several blits (frame generation) reads none. */
+static void
+note_final_blit(VkImage image, VkExtent2D extent)
+{
+	final_blit_last_source = -1;
+	for (int i = 0; i < 2; i++) {
+		if (qvk.images[final_blit_sources[i]] == image)
+			final_blit_last_source = i;
+	}
+	final_blit_last_extent = extent;
+	final_blit_count++;
+}
 
 /* One per presented frame, generated frames included, so no two frames on
    screen share a grain pattern. */
@@ -971,6 +1010,8 @@ VkResult
 vkpt_draw_clear_stretch_pics()
 {
 	num_stretch_pics = 0;
+	draw_numbers_queued = false;
+	final_blit_count = 0;
 	return VK_SUCCESS;
 }
 
@@ -986,8 +1027,11 @@ vkpt_draw_stretch_pic_queue(int *count, size_t *record_size, int *max_count)
 static VkResult
 draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 {
-	if (num_stretch_pics == 0)
+	if (num_stretch_pics == 0) {
+		if (!keep_queue)
+			final_blit_count = 0;
 		return VK_SUCCESS;
+	}
 
 	BufferResource_t *buf_spq = buf_stretch_pic_queue + qvk.current_frame_index;
 	StretchPic_t *spq_dev = (StretchPic_t *) buffer_map(buf_spq);
@@ -995,12 +1039,40 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	buffer_unmap(buf_spq);
 	spq_dev = NULL;
 
+	/* R_2D_ADD_NUMBERS: the 3D view under the 2D layer, if this frame blitted
+	   exactly one that stretch_pic.frag can read. Frame generation draws the
+	   layer over several blits from one UBO, so it reads none (added in light). */
+	const int numbers_source = (draw_numbers_queued && final_blit_count == 1 && !qvk.surf_is_hdr && !crt_enabled())
+		? final_blit_last_source : -1;
+
 	BufferResource_t *ubo_res = buf_ubo + qvk.current_frame_index;
 	StretchPic_UBO_t *ubo = (StretchPic_UBO_t *) buffer_map(ubo_res);
 	vkpt_draw_ui_hdr_params(&ubo->ui_hdr_nits, &ubo->tm_hdr_saturation_scale, &ubo->ui_hdr_video_gamma);
 	ubo->ui_hdr_gamma = vkpt_draw_ui_hdr_gamma();
+	ubo->numbers_source = numbers_source;
+	ubo->numbers_src_width = (int32_t)final_blit_last_extent.width;
+	ubo->numbers_src_height = (int32_t)final_blit_last_extent.height;
+	ubo->numbers_out_width = (int32_t)qvk.extent_unscaled.width;
+	ubo->numbers_out_height = (int32_t)qvk.extent_unscaled.height;
 	buffer_unmap(ubo_res);
 	ubo = NULL;
+
+	VkImageSubresourceRange numbers_range = {
+		.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+		.levelCount = 1,
+		.layerCount = 1
+	};
+	// the view was last read by the blit (or written by a shader): sampled here
+	if (numbers_source >= 0) {
+		IMAGE_BARRIER(cmd_buf,
+			.image = qvk.images[final_blit_sources[numbers_source]],
+			.subresourceRange = numbers_range,
+			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL
+		);
+	}
 
 	VkRenderPassBeginInfo render_pass_info = {
 		.sType             = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -1023,8 +1095,23 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	vkCmdDraw(cmd_buf, 4, num_stretch_pics, 0, 0);
 	vkCmdEndRenderPass(cmd_buf);
 
-	if (!keep_queue)
+	// whatever writes the view next waits for that read
+	if (numbers_source >= 0) {
+		IMAGE_BARRIER(cmd_buf,
+			.image = qvk.images[final_blit_sources[numbers_source]],
+			.subresourceRange = numbers_range,
+			.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL
+		);
+	}
+
+	if (!keep_queue) {
 		num_stretch_pics = 0;
+		draw_numbers_queued = false;
+		final_blit_count = 0;
+	}
 	return VK_SUCCESS;
 }
 
@@ -1174,6 +1261,8 @@ final_blit_effects(VkCommandBuffer cmd_buf, VkImage image, int source, VkExtent2
 VkResult
 vkpt_final_blit_simple(VkCommandBuffer cmd_buf, VkImage image, VkExtent2D extent)
 {
+	note_final_blit(image, extent);
+
 	/* Every presented frame passes through here - the real one and each
 	   generated one - so this is the one place grain and the CRT need
 	   adding. */
@@ -1329,6 +1418,9 @@ vkpt_final_blit_simpleDLSS(VkCommandBuffer cmd_buf, VkImage image, VkExtent2D ex
 VkResult
 vkpt_final_blit_filtered(VkCommandBuffer cmd_buf)
 {
+	// (resampled by Lanczos: a pic added in numbers reads the texel under it)
+	note_final_blit(qvk.images[VKPT_IMG_TAA_OUTPUT], qvk.extent_taa_output);
+
 	/* The CRT does its own resampling, so it takes the frame as it is; this
 	   path only runs without DLSS, so that is TAA_OUTPUT. */
 	if (crt_enabled())
@@ -1651,7 +1743,8 @@ static void enqueue_triangle(const model2d_tri_t *tri)
    client/etl.c: its 2D polys, its turned pictures with part of their texture,
    its compass map cut round): corners in the 2D layer's units, as a pic's,
    their texture coordinates and colours (packed as R_SetColor's). Alpha
-   blended (R_2D_ADDITIVE: added; R_2D_MULTIPLY: what is behind times its grey), not clipped. */
+   blended (R_2D_ADDITIVE: added; R_2D_MULTIPLY: what is behind times its grey;
+   R_2D_ADD_NUMBERS: added to the display numbers), not clipped. */
 void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags)
 {
 	model2d_tri_t tri;
@@ -1665,8 +1758,16 @@ void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint
 		tri.t[k] = st[k][1];
 		tri.color[k] = color[k];
 	}
-	tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE | ((flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0)
-	               | ((flags & R_2D_MULTIPLY) ? STRETCH_PIC_FLAG_MULTIPLY : 0);
+	if (flags & R_2D_ADD_NUMBERS) {
+		tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE | STRETCH_PIC_FLAG_ADD_NUMBERS;
+		draw_numbers_queued = true;
+	} else {
+		// both asked for was multiply (stretch_pic.frag tested it first) and stays so:
+		// the two bits together now mean R_2D_ADD_NUMBERS
+		tri.tex_handle = (uint32_t)pic | STRETCH_PIC_FLAG_TRIANGLE
+		               | ((flags & R_2D_MULTIPLY) ? STRETCH_PIC_FLAG_MULTIPLY
+		                  : (flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0);
+	}
 	tri.depth = 0;
 	enqueue_triangle(&tri);
 }

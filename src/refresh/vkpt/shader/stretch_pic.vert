@@ -95,7 +95,10 @@ main()
 		packed = (corner.y == 0.0) ? sp.color1 : (corner.x == 1.0) ? sp.color2 : sp.color;
 	color         = unpackUnorm4x8(packed);
 
-	color = pow(color, vec4(2.4));
+	// added in the display numbers (bits 24 and 25 both, R_2D_ADD_NUMBERS):
+	// its colour and alpha stay numbers, as GL1 multiplies them
+	if (sp.tex_handle == ~0u || (sp.tex_handle & (3u << 24)) != (3u << 24))
+		color = pow(color, vec4(2.4));
 
 	tex_coord     = vec2(sp.s, sp.t) + corner.x * vec2(sp.w_s, sp.uv_skew_t) + corner.y * vec2(sp.uv_skew_s, sp.h_t);
 	tex_id        = sp.tex_handle;

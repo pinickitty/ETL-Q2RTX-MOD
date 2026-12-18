@@ -80,6 +80,7 @@ static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own a
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
+static cvar_t *etl_coronas_numbers; // ... added in the picture's display numbers, this strength (1 the game's); 0 in light - see CORONAS
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
 
 typedef enum {
@@ -2002,6 +2003,19 @@ mean; each lamp within about a fifth. The exact way is to add it where the
 finished picture's display values can be read. Known limit: with DLSS frame generation the 2D
 layer is laid again on the generated frames, so the halos stay where the last
 real frame had them.
+etl_coronas_numbers (2026-12-18, 0 by default) is that way: the halo added to the
+display numbers of the 3D view under it (R_2D_ADD_NUMBERS, vkpt stretch_pic.frag),
+flare5 x the corona's colour x the picture's alpha (0.224 all over) x the fade,
+as GL1's numbers, at this strength (1 the game's; etl_coronas 0 still turns them
+off). In light, the vertex colour and alpha raised to 2.4, the halo came out
+up to 1.8 times the game's at its centre over black, and a seventh of it in the
+glow round it over a lit wall: goldrush view 1's bank front with its three lamps
+was 0.90 of stock's light. Worked out from pictures with and without coronas
+(not yet from a build with this on): 0.97 the game's way, the whole view without
+the tank's smoke 0.980 -> about 0.99-1.00; round 44 halos on ten maps the light
+by each off stock's by 4-6% on average today, 2-3% the game's way. Where the
+renderer has no view to read (HDR, the CRT, frame generation, D3D12) the same
+numbers are added in light.
 */
 #define ETL_CORONA_TRACK    256
 static struct {
@@ -2054,8 +2068,11 @@ void CL_ETL_DrawCoronas(void)
     // ET's time, as GL1 fades by (backEnd.refdef.time); it starts again on a new map
     const int now = view->time;
     const int frame = ++etl_corona_frame;
-    // strength: a factor on the halo, 0..1, apart from the fade (CORONAS)
-    const float strength = min(max(etl_coronas->value, 0.0f), 1.0f);
+    // strength: a factor on the halo, 0..1, apart from the fade (CORONAS); with
+    // etl_coronas_numbers the halo is added to the display numbers at its strength
+    const float numbers = etl_coronas_numbers ? min(max(etl_coronas_numbers->value, 0.0f), 1.0f) : 0.0f;
+    const float strength = numbers > 0.0f ? numbers : min(max(etl_coronas->value, 0.0f), 1.0f);
+    const int blend = numbers > 0.0f ? R_2D_ADD_NUMBERS : R_2D_ADDITIVE;
 
     R_SetScale(1.0f);
     R_SetAlphaScale(1.0f);
@@ -2113,7 +2130,7 @@ void CL_ETL_DrawCoronas(void)
                                 { px + size, py + size }, { px - size, py + size } };
         const float st[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
         const float col[4] = { c->color[0], c->color[1], c->color[2], fade * strength };
-        etl_quad2d(p, st, etl_pack_color(col), etl_flare_pic, R_2D_ADDITIVE);
+        etl_quad2d(p, st, etl_pack_color(col), etl_flare_pic, blend);
         etl.coronas_drawn++;
     }
     R_ClearColor();
@@ -2159,6 +2176,7 @@ void CL_ETL_Init(void)
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
+    etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
