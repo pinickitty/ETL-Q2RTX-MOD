@@ -334,6 +334,45 @@ bool q3_split_by_coverage(uint material_id, vec3 emissive)
 	return false;
 }
 
+/* pt_q3_sheet_in_numbers (global_ubo.h): whether a see-through Quake III program is a
+   sheet shown as it is (q3stages.c A SEE-THROUGH SHEET AS IT IS) laid over what is
+   behind it by its alpha alone - etl_beach's horizon haze. Every stage it draws is a
+   blend by its alpha, and none is lit (the lightmap, our light, a pane's own corner
+   light) or added: all it shows is its glow, the layers x their alphas, so the glow over
+   the alpha is the sheet's colour. One that adds a layer over itself (the siwa_water
+   fountains' ripples) is not: what it adds is no coverage. Nor is one whose .mat entry
+   makes a stage glow (Q3P_PROG_GLOW, Q3P_PROG_STAGE_EMIT): that glow is added too. */
+bool q3_sheet_by_coverage(uint material_id)
+{
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return false;
+	uint base = prog - 1u;
+	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
+	if ((header & (Q3P_PROG_TRANSLUCENT | Q3P_PROG_IMPLICIT_LIT | Q3P_PROG_SELF_LIT
+		| Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)) != Q3P_PROG_TRANSLUCENT)
+		return false;
+	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
+	bool blended = false;
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		uint flags = info.x >> 16;
+		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT)) != 0u)
+			continue;
+		if ((flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT | Q3P_STAGE_CORNER_LIGHT
+			| Q3P_STAGE_ENV | Q3P_STAGE_GLOW)) != 0u)
+			return false;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		if (!((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
+			|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)))
+			return false;
+		blended = true;
+	}
+	return blended;
+}
+
 bool decal_flag(uint tint, uint flag) { return (tint & flag) == 0u; }
 
 // the mip of a decal's map, its footprint being in map widths per pixel at 1 x 1 texel
@@ -2147,6 +2186,17 @@ main()
 		throughput *= split_weight;
 		checkerboard_flags = CHECKERBOARD_FLAG_PRIMARY | CHECKERBOARD_FLAG_REFRACTION;
 
+		/* pt_q3_sheet_in_numbers (global_ubo.h): a sheet shown as it is, laid over what
+		   is behind it by its alpha (q3_sheet_by_coverage). Its glow - added at the end
+		   on both fields, x alpha on this one and x (1 - alpha) on the other - goes all
+		   on the field that stays, and its alpha is parked as for pt_q3_split_in_numbers,
+		   so that field 0 over the alpha is the sheet and field 1 over 1 - alpha what is
+		   behind it, and the combine pass puts the two together in the screen's numbers.
+		   The sum is what it was. */
+		const bool sheet_in_numbers = global_ubo.pt_q3_sheet_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
+			&& q3_surface_alpha > 0.0 && !is_blood(triangle.material_id)
+			&& q3_sheet_by_coverage(triangle.material_id);
+
 		if (!is_odd_checkerboard)
 		{
 			// This field stays on the surface.
@@ -2178,12 +2228,24 @@ main()
 				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
 					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + triangle.alpha)));
 			}
+			// pt_q3_sheet_in_numbers: the sheet's alpha the same way, and all of its glow here
+			else if (sheet_in_numbers)
+			{
+				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
+				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
+					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + triangle.alpha)));
+				primary_emissive /= triangle.alpha;
+			}
 		}
 		else
 		{
 			// This field goes through the surface.
 			material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
 			throughput *= 1.0 - triangle.alpha;
+
+			// pt_q3_sheet_in_numbers: none of the sheet's glow on this one
+			if (sheet_in_numbers)
+				primary_emissive = vec3(0);
 
 			/* ... and past a 'lightfilter' water it sees what was lit through it
 			   (pt_q3_lightfilter, global_ubo.h): battery's rock under the sea, at a
@@ -2225,6 +2287,32 @@ main()
 
 	}
 		
+	/* pt_q3_water_glow (global_ubo.h): the engine's water with a glow of its own -
+	   etl_beach's sea, whose shader adds its picture over it - seen from above it.
+	   1: the glow is the water's body, and comes through the surface as what is under
+	   it does, x (1 - F) - reflect_refract.rgen's F for an eye looking down on the
+	   water, from the same normal - the reflection taking the rest. 2: the glow is all
+	   there is, as the game draws its sea: no reflection, no refraction and none of
+	   our light on it - a glow on a black surface, as a screen's glow is drawn
+	   above. Not a face set upright (glass by now, just above), nor a cloaked player. */
+	if (global_ubo.pt_q3_water_glow > 0.0 && is_water(material_id) && global_ubo.medium == MEDIUM_NONE
+		&& (triangle.texture_flags & TEXTURE_FLAG_CLOAK) == 0
+		&& any(greaterThan(primary_emissive, vec3(0))))
+	{
+		if (global_ubo.pt_q3_water_glow >= 1.5)
+		{
+			primary_roughness = 1;
+			primary_metallic = 1;
+			primary_base_color = vec3(0);
+			material_id = (material_id & ~MATERIAL_KIND_MASK) | MATERIAL_KIND_REGULAR;
+		}
+		else
+		{
+			float n_dot_v = abs(dot(direction, normal));
+			primary_emissive *= 1.0 - (0.1 + 0.9 * pow(1.0 - n_dot_v, 5.0));
+		}
+	}
+
 	// Store the surface parameters into the G-buffer for the lighting shaders
 	if(is_camera(material_id))
 	{

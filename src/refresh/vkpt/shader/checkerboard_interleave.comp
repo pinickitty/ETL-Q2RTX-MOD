@@ -547,8 +547,11 @@ void combine_fullres_fields(ivec2 opos)
         /* pt_q3_split_in_numbers (global_ubo.h): a see-through Quake III layer's alpha
            rides the same channel below zero, which every test above reads as nothing
            recorded - its guides are what they were. Only the colour changes
-           (q3_split_in_numbers), and the colour-before-transparency guide with it. */
-        float q3_alpha = (global_ubo.pt_q3_split_in_numbers != 0) ? q3_split_alpha(fresnel_encoded) : -1.0;
+           (q3_split_in_numbers), and the colour-before-transparency guide with it. A sheet
+           shown as it is parks its alpha the same way (pt_q3_sheet_in_numbers), its glow
+           all on field 0. */
+        float q3_alpha = (global_ubo.pt_q3_split_in_numbers != 0 || global_ubo.pt_q3_sheet_in_numbers != 0)
+            ? q3_split_alpha(fresnel_encoded) : -1.0;
         if(q3_alpha >= 0.0)
         {
             q3_in_numbers = true;
