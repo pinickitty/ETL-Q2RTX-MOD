@@ -203,8 +203,27 @@ main()
 	// the mean light, done to this pixel's and to the mean
 	{
 		vec3 light_mul, light_add;
-		q3_compose_light(ipos, normal, base_color,
-			mean_lf * global_ubo.flt_scale_lf + mean_hf * global_ubo.flt_scale_hf, light_mul, light_add);
+		const vec3 mean_lit = mean_lf * global_ubo.flt_scale_lf + mean_hf * global_ubo.flt_scale_hf;
+		q3_compose_light(ipos, normal, base_color, mean_lit, light_mul, light_add);
+		/* ... AND WHERE THE RULES, NOT THE TRACE, GIVE THE LIGHT, THE MEAN'S NOISE
+		   RATHER THAN THE SAMPLE'S (pt_q3_compose_calm, global_ubo.h; 2026-12-18).
+		   Where the bake's lift gives most of the light, or the most holds the
+		   trace down to the bake, the pixel's own sample is drawn toward the mean
+		   of its neighbours by that share - the light's mean as it was, less of
+		   the trace's noise handed to Ray Reconstruction, which took the noise of
+		   more lights for darkness: etl_warbell's barn (view 4) with the map's
+		   surface lights cast (pt_q3_surfacelight) 0.96 of what it is without
+		   them, 1.02 with A-SVGF, where these rules are done to denoised light. */
+		if (global_ubo.pt_q3_compose_calm > 0.0)
+		{
+			const vec3 traced = max(mean_lit * light_mul, vec3(0.0)), lifted = max(light_add, vec3(0.0));
+			const float traced_peak = max(traced.r, max(traced.g, traced.b));
+			const float all_peak = max(traced.r + lifted.r, max(traced.g + lifted.g, traced.b + lifted.b));
+			const float trace_share = (all_peak > 0.0) ? traced_peak / all_peak : 1.0;
+			const float keep = pow(clamp(min(trace_share, q3_light_held), 0.0, 1.0), global_ubo.pt_q3_compose_calm);
+			low_freq = mean_lf + (low_freq - mean_lf) * keep;
+			high_freq = mean_hf + (high_freq - mean_hf) * keep;
+		}
 		light_add /= max(global_ubo.flt_scale_lf, 1e-3);
 		low_freq = low_freq * light_mul + light_add;
 		high_freq *= light_mul;

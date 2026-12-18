@@ -307,6 +307,9 @@ typedef struct pbr_material_s {
 	// (bsp_mesh.c collect_light_polys). false = the glow, as for any light.
 	bool q3_cast;
 	float q3_cast_rgb[3];
+	// ... and its shader's q3map_surfacelight, which that light is worked out
+	// from (bsp_mesh.c A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT)
+	float q3_cast_value;
 } pbr_material_t;
 
 extern pbr_material_t r_materials[MAX_PBR_MATERIALS];

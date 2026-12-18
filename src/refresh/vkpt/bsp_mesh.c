@@ -1918,6 +1918,327 @@ q3_lightmap_end(const bsp_t *bsp, uint32_t num_prims)
 		q3_lm.width, q3_lm.height, num_prims);
 }
 
+/* A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT (2026-12-18, Enemy
+   Territory; pt_q3_surfacelight_bake; material.c THE LIGHT ITS COMPILER CAST).
+
+   pt_q3_surfacelight casts a face's q3map_surfacelight as q3map2 does with its
+   own numbers: 0.75 x the value x the face's form factor, in the lightmap's
+   units (64 = full light). et_village's lightmaps hold that round its lanterns
+   (0.9 to 1.2 of it), but a map's maker could compile with other numbers, and
+   pirates' hold a fifth to a third of it round its lanterns
+   (models/mt_village/lamp_red, lamp_blue) and a tenth round its windows,
+   etl_warbell's half round its lamp panels (light_xlight_4000) and a tenth
+   round lights_neutral (2026-12-18, measured on their lightmaps with and
+   without rays cast). Cast three to five times too strong,
+   pirates' red lanterns reached the alley wall 250 to 500 units off over the
+   bake there, and the map's rules held the light by its brightest channel:
+   red-magenta where the game shows the wall grey (pt_q3_bake_fill_most_floor);
+   and under DLSS Ray Reconstruction the rooms such lights reach came out
+   darker, the trace over the bake there being more noise than the bake's
+   lift (etl_warbell view 4: 0.96 of what it was with them off, 0.975 at a
+   quarter of the strength, 0.984 at a tenth; 1.02 with A-SVGF - which the
+   strength alone does not mend: pt_q3_compose_calm).
+
+   So the light is measured on the map's own lightmaps, a material at a time:
+   on every lightmapped world face within Q3_CAST_BAKE_REACH of the material's
+   faces, its lightmap at the face's middle (the brightest channel of the
+   light's colour) against what the material's faces would give it there - each
+   0.75 x the value x its area x the cosines / (pi x distance^2), with nothing
+   in the way (no rays here: what is shadowed reads low, so the share errs
+   dim). The line through those points (least squares; where it starts is the
+   map's other light there) is the share of the compiler's light that the map
+   holds - the light's strength x that, at most pt_q3_surfacelight_bake. A
+   material with fewer than Q3_CAST_BAKE_FACES such faces, or whose faces' light
+   goes with it less than Q3_CAST_BAKE_TRUST (their correlation: other lights,
+   shadows), takes the median of the map's others - as does one on the map's
+   doors and other moving parts alone, which has no faces to read here. (Half
+   and more, over 16 faces: etl_warbell's village windows, 25 faces going with
+   it by 0.46, read all of it here and a sixth of it with rays cast; and
+   pirates' windows take the quarter its lanterns and doors have, the strength
+   its alley wall was tried at in the game and came out grey.) Made as the map
+   loads, from the file's pages (the ones pt_q3_lightmap reads, or read here).
+   0 = every light as q3map2's numbers cast it, as before. */
+#define Q3_CAST_BAKE_REACH      128.f   // how far round a light's faces their lightmaps are read
+#define Q3_CAST_BAKE_LEAST      4.f     // ... where the light would give them this at least
+#define Q3_CAST_BAKE_FACES      16      // fewer such faces: the median of the map's other lights
+#define Q3_CAST_BAKE_TRUST      0.5     // ... or their light going with it less than this
+#define Q3_CAST_BAKE_NEAR       8       // the lights of at most this many materials at one face
+#define Q3_CAST_BAKE_CELLS      (1 << 20)
+
+static float q3_cast_bake_shares[MAX_PBR_MATERIALS];
+
+typedef struct {
+	vec3_t  at, normal;
+	float   strength;       // 0.75 x q3map_surfacelight x its area / pi
+	int     material, next;
+} q3_cast_face_t;
+
+// a face of the file - a triangle - its middle and its area
+static float
+q3_cast_face_middle(const mface_t *f, vec3_t at)
+{
+	const float *p[3];
+	vec3_t e1, e2, n;
+
+	for (int k = 0; k < 3; k++) {
+		const msurfedge_t *se = f->firstsurfedge + k;
+		p[k] = se->edge->v[se->vert]->point;
+	}
+	for (int k = 0; k < 3; k++)
+		at[k] = (p[0][k] + p[1][k] + p[2][k]) / 3.f;
+	VectorSubtract(p[1], p[0], e1);
+	VectorSubtract(p[2], p[0], e2);
+	CrossProduct(e1, e2, n);
+	return 0.5f * VectorLength(n);
+}
+
+static void
+q3_cast_face_normal(const mface_t *f, vec3_t normal)
+{
+	VectorCopy(f->plane->normal, normal);
+	if (f->drawflags & DSURF_PLANEBACK)
+		VectorInverse(normal);
+}
+
+// the share of its light a material casts (1 = as q3map2's numbers have it)
+static float
+q3_cast_bake_share(const pbr_material_t *mat)
+{
+	const ptrdiff_t index = mat - r_materials;
+	return (index >= 0 && index < MAX_PBR_MATERIALS) ? q3_cast_bake_shares[index] : 1.f;
+}
+
+static int
+q3_cast_brightest(const pbr_material_t *mat)
+{
+	const float *c = mat->q3_cast_rgb;
+	return (c[0] >= c[1] && c[0] >= c[2]) ? 0 : (c[1] >= c[2]) ? 1 : 2;
+}
+
+// Before the lightmap pages are let go (q3_lightmap_end) and the lights are made
+// of the faces (collect_light_polys)
+static void
+q3_cast_bake_measure(bsp_t *bsp)
+{
+	for (int i = 0; i < MAX_PBR_MATERIALS; i++)
+		q3_cast_bake_shares[i] = 1.f;
+
+	const float most = Cvar_VariableValue("pt_q3_surfacelight_bake");
+	if (!bsp->et || !(most > 0.f) || !(Cvar_VariableValue("pt_q3_surfacelight") > 0.f) || bsp->q3_numlightmaps <= 0)
+		return;
+
+	// the faces that cast such a light (the world's: a brush model's are in its own space here)
+	int count = 0;
+	for (int i = 0; i < bsp->numfaces; i++) {
+		mface_t *f = bsp->faces + i;
+		const pbr_material_t *m = face_effective_material(bsp, f);
+		if (m && m->q3_cast && m->q3_cast_value > 0.f && f->numsurfedges == 3 && !belongs_to_model(bsp, f))
+			count++;
+	}
+	if (!count)
+		return;
+
+	q3_cast_face_t *lights = Z_Malloc(sizeof(*lights) * count);
+	vec3_t lo, hi;
+	int num = 0;
+	ClearBounds(lo, hi);
+	for (int i = 0; i < bsp->numfaces && num < count; i++) {
+		mface_t *f = bsp->faces + i;
+		const pbr_material_t *m = face_effective_material(bsp, f);
+		if (!m || !m->q3_cast || !(m->q3_cast_value > 0.f) || f->numsurfedges != 3 || belongs_to_model(bsp, f)
+			|| m < r_materials || m >= r_materials + MAX_PBR_MATERIALS)
+			continue;
+		q3_cast_face_t *l = lights + num++;
+		const float area = q3_cast_face_middle(f, l->at);
+		q3_cast_face_normal(f, l->normal);
+		l->strength = 0.75f * m->q3_cast_value * area / (float)M_PI;
+		l->material = (int)(m - r_materials);
+		l->next = -1;
+		AddPointToBounds(l->at, lo, hi);
+	}
+
+	// a grid over them, a cell the reach wide (wider where the map is too big for that)
+	float cell = Q3_CAST_BAKE_REACH;
+	int dim[3];
+	for (int tries = 0; ; tries++) {
+		for (int k = 0; k < 3; k++)
+			dim[k] = (int)min((hi[k] - lo[k]) / cell, 65536.f) + 1;
+		if ((int64_t)dim[0] * dim[1] * dim[2] <= Q3_CAST_BAKE_CELLS || tries > 16 || !num)
+			break;
+		cell *= 2.f;
+	}
+	if (!num || (int64_t)dim[0] * dim[1] * dim[2] > Q3_CAST_BAKE_CELLS) {
+		Z_Free(lights);
+		return;
+	}
+	int *first = Z_Malloc(sizeof(int) * dim[0] * dim[1] * dim[2]);
+	for (int i = 0; i < dim[0] * dim[1] * dim[2]; i++)
+		first[i] = -1;
+	for (int i = 0; i < num; i++) {
+		int g[3];
+		for (int k = 0; k < 3; k++)
+			g[k] = min(dim[k] - 1, max(0, (int)((lights[i].at[k] - lo[k]) / cell)));
+		const int c = (g[2] * dim[1] + g[1]) * dim[0] + g[0];
+		lights[i].next = first[c];
+		first[c] = i;
+	}
+
+	// the file's lightmap pages (pt_q3_lightmap's, or read for this)
+	const int num_pages = bsp->q3_numlightmaps;
+	byte **pages = q3_lm.pages;
+	int *page_w = q3_lm.page_w, *page_h = q3_lm.page_h;
+	const bool own_pages = !pages || q3_lm.num_pages != num_pages;
+	if (own_pages) {
+		pages = Z_Mallocz(sizeof(byte *) * num_pages);
+		page_w = Z_Mallocz(sizeof(int) * num_pages);
+		page_h = Z_Mallocz(sizeof(int) * num_pages);
+		BSP_Q3_LoadLightmaps(bsp, pages, page_w, page_h);
+	}
+
+	// each material's sums: faces, x, x^2, y, x y, y^2
+	double (*sums)[6] = Z_Mallocz(sizeof(*sums) * MAX_PBR_MATERIALS);
+	const float reach2 = Q3_CAST_BAKE_REACH * Q3_CAST_BAKE_REACH;
+
+	for (int i = 0; i < bsp->numfaces; i++) {
+		mface_t *f = bsp->faces + i;
+		const int page = f->q3_lightmap - 1;
+		if (page < 0 || page >= num_pages || !pages[page] || page_w[page] <= 0 || page_h[page] <= 0
+			|| f->numsurfedges != 3 || belongs_to_model(bsp, f))
+			continue;
+		const pbr_material_t *fm = face_effective_material(bsp, f);
+		if (fm && fm->q3_cast)
+			continue;
+
+		vec3_t at, normal;
+		q3_cast_face_middle(f, at);
+		q3_cast_face_normal(f, normal);
+		int g[3];
+		bool inside = true;
+		for (int k = 0; k < 3; k++) {
+			g[k] = (int)floorf((at[k] - lo[k]) / cell);
+			inside = inside && g[k] >= -1 && g[k] <= dim[k];
+		}
+		if (!inside)
+			continue;
+
+		// what the lights near it would give it, material by material
+		int near_mat[Q3_CAST_BAKE_NEAR];
+		float near_light[Q3_CAST_BAKE_NEAR];
+		int near = 0;
+		for (int z = g[2] - 1; z <= g[2] + 1; z++)
+			for (int y = g[1] - 1; y <= g[1] + 1; y++)
+				for (int x = g[0] - 1; x <= g[0] + 1; x++) {
+					if (x < 0 || y < 0 || z < 0 || x >= dim[0] || y >= dim[1] || z >= dim[2])
+						continue;
+					for (int e = first[(z * dim[1] + y) * dim[0] + x]; e >= 0; e = lights[e].next) {
+						const q3_cast_face_t *l = lights + e;
+						vec3_t to;
+						VectorSubtract(l->at, at, to);
+						const float d2 = DotProduct(to, to);
+						if (d2 < 1.f || d2 > reach2)
+							continue;
+						const float d = sqrtf(d2);
+						const float from = -DotProduct(l->normal, to) / d, onto = DotProduct(normal, to) / d;
+						if (from <= 0.f || onto <= 0.f)
+							continue;
+						const float light = l->strength * from * onto / d2;
+						int k = 0;
+						while (k < near && near_mat[k] != l->material)
+							k++;
+						if (k == near) {
+							if (near == Q3_CAST_BAKE_NEAR)
+								continue;
+							near_mat[near] = l->material;
+							near_light[near++] = 0.f;
+						}
+						near_light[k] += light;
+					}
+				}
+		if (!near)
+			continue;
+
+		// its lightmap at its middle, as the file has it (64 = full light)
+		const int pw = page_w[page], ph = page_h[page];
+		const float s = DotProduct(at, f->lm_axis[0]) + f->lm_axis[0][3];
+		const float t = DotProduct(at, f->lm_axis[1]) + f->lm_axis[1][3];
+		const int tx = min(pw - 1, max(0, (int)(s * pw))), ty = min(ph - 1, max(0, (int)(t * ph)));
+		const byte *texel = pages[page] + ((size_t)ty * pw + tx) * 3;
+
+		for (int k = 0; k < near; k++) {
+			if (near_light[k] < Q3_CAST_BAKE_LEAST)
+				continue;
+			const double x = near_light[k], y = texel[q3_cast_brightest(r_materials + near_mat[k])];
+			double *sum = sums[near_mat[k]];
+			sum[0] += 1.0;
+			sum[1] += x;
+			sum[2] += x * x;
+			sum[3] += y;
+			sum[4] += x * y;
+			sum[5] += y * y;
+		}
+	}
+
+	// each material's share: the line's slope, 0 to `most`
+	float measured[64];
+	int num_measured = 0, num_materials = 0;
+	// (a material's first number below 0 once it is done: -1 measured, -2 for the median)
+	for (int i = 0; i < num; i++) {
+		const int m = lights[i].material;
+		if (sums[m][0] < 0.0)
+			continue;
+		num_materials++;
+		const double *sum = sums[m];
+		const double den = sum[0] * sum[2] - sum[1] * sum[1], den_y = sum[0] * sum[5] - sum[3] * sum[3];
+		const double cov = sum[0] * sum[4] - sum[1] * sum[3];
+		if (sum[0] >= Q3_CAST_BAKE_FACES && den > 0.0 && den_y > 0.0 && cov >= Q3_CAST_BAKE_TRUST * sqrt(den * den_y)) {
+			const float share = (float)(cov / den);
+			q3_cast_bake_shares[m] = max(0.f, min(share, most));
+			if (num_measured < (int)q_countof(measured))
+				measured[num_measured++] = q3_cast_bake_shares[m];
+			Com_DPrintf("%s: its light %.2f of q3map2's, as its lightmaps have it (%.0f faces, correlation %.2f)\n",
+				r_materials[m].name, q3_cast_bake_shares[m], sum[0], cov / sqrt(den * den_y));
+			sums[m][0] = -1.0;
+		} else {
+			sums[m][0] = -2.0;
+		}
+	}
+	// ... and those with too few faces to tell, the median of the others
+	float median = 1.f;
+	if (num_measured) {
+		for (int a = 1; a < num_measured; a++)
+			for (int b = a; b > 0 && measured[b - 1] > measured[b]; b--) {
+				const float swap = measured[b];
+				measured[b] = measured[b - 1];
+				measured[b - 1] = swap;
+			}
+		median = measured[num_measured / 2];
+	}
+	for (int i = 0; i < num && num_measured; i++) {
+		const int m = lights[i].material;
+		if (sums[m][0] == -2.0) {
+			q3_cast_bake_shares[m] = min(median, most);
+			sums[m][0] = -3.0;
+		}
+	}
+	// ... and those on its doors and other moving parts alone (no face of theirs was read)
+	for (int i = 0; i < MAX_PBR_MATERIALS && num_measured; i++)
+		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f && sums[i][0] == 0.0)
+			q3_cast_bake_shares[i] = min(median, most);
+	Com_Printf("Enemy Territory map: %d surface lights as strong as its lightmaps have them, %d measured, "
+		"median %.2f of q3map2's numbers (pt_q3_surfacelight_bake)\n", num_materials, num_measured, median);
+
+	Z_Free(sums);
+	if (own_pages) {
+		for (int n = 0; n < num_pages; n++)
+			Z_Free(pages[n]);
+		Z_Free(pages);
+		Z_Free(page_w);
+		Z_Free(page_h);
+	}
+	Z_Free(first);
+	Z_Free(lights);
+}
+
 // (the pictures are freed with the map they were made for)
 static bool
 q3_lightmap_live(int image, const char *prefix)
@@ -3494,11 +3815,13 @@ collect_light_polys(bsp_mesh_t *wm, bsp_t *bsp, int model_idx, int* num_lights, 
 
 		/* ... whose light is the material's q3_cast_rgb (light.color = light_color
 		   x emissive_factor below; copy_light then x emissive_factor x light_factor,
-		   1 / R x R), from every part of the face */
+		   1 / R x R), from every part of the face - x the share of it its map's
+		   lightmaps hold (A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE
+		   IT; 1 without pt_q3_surfacelight_bake) */
 		if (compiler_light)
 		{
 			entire_texture_emissive = true;
-			VectorScale(material->q3_cast_rgb, 1.f / emissive_factor, light_color);
+			VectorScale(material->q3_cast_rgb, q3_cast_bake_share(material) / emissive_factor, light_color);
 		}
 
 		int light_style = material_light_style(material, surf);
@@ -4434,6 +4757,10 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	}
 
 	wm->num_primitives = prim_ctr;
+
+	// how strong its surface lights are, while the lightmap pages are still read
+	// (A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT)
+	q3_cast_bake_measure(bsp);
 
 	// ... and its two pictures made of them
 	q3_lightmap_end(bsp, wm->num_primitives);

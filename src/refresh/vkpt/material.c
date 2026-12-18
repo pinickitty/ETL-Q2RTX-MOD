@@ -169,6 +169,9 @@ void MAT_Init()
 	// "mapcvar" sets nothing it does not know, and maps/et.cfg runs before the
 	// first map's materials are made - THE LIGHT ITS COMPILER CAST)
 	Cvar_Get("pt_q3_surfacelight", "1", 0);
+	// ... and how strong it is, from the map's own lightmaps (bsp_mesh.c A
+	// SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT), likewise
+	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);
 
 	load_global_materials();
 
@@ -3181,6 +3184,7 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	mat->q3_cast = base->q3_cast && !MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE)
 		&& !MAT_SPECIFIED(mat, MAT_DEFAULT_RADIANCE) && !MAT_SPECIFIED(mat, MAT_BSP_RADIANCE);
 	memcpy(mat->q3_cast_rgb, base->q3_cast_rgb, sizeof(mat->q3_cast_rgb));
+	mat->q3_cast_value = base->q3_cast_value;
 	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
 	{
 		mat->live_picture = base->live_picture;
@@ -3472,7 +3476,12 @@ static void q3_solid_slot(pbr_material_t* mat, image_t* like, int attr, image_t*
    made, as the light polys are: vid_restart (or a fresh start) after a
    change; "mapcvar pt_q3_surfacelight 0" in maps/et.cfg holds from the first
    map on (the cvar is made in MAT_Init). 'mat print' shows the light as
-   q3map2_light. */
+   q3map2_light.
+   Not every map was compiled with q3map2's own numbers: pirates' lightmaps
+   hold a fifth to a third of this round its lanterns, a tenth round its windows,
+   etl_warbell's a half round its lamp panels, et_village's all of it.
+   pt_q3_surfacelight_bake takes each light down to what its map's lightmaps
+   hold (bsp_mesh.c A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT). */
 #define Q3MAP2_AREA_LIGHT   (3.f * 0.25f)   // formFactorValueScale x areaScale (q3map2.h)
 #define Q3_POLY_LIGHT_COS   0.8f            // the mean root of a polygon light's cosine (light_lists.h)
 
@@ -3553,6 +3562,7 @@ static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imagefl
 	const float radiance = q3->surface_light * Q3MAP2_AREA_LIGHT / (Q3_POLY_LIGHT_COS * (float)M_PI) * sun_scale * share;
 
 	VectorScale(rgb, radiance, mat->q3_cast_rgb);
+	mat->q3_cast_value = q3->surface_light;
 	mat->q3_cast = true;
 }
 

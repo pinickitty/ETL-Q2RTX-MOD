@@ -381,10 +381,16 @@ bool q3_tuft_light(ivec2 ipos, out vec3 light)
    with little noise in it and then done to one with much: they bend and clip,
    and done to raw samples one by one they change how bright the average is.
    Handed the pixel's own light, light x mul + add is exactly the rules' result. */
+// (what the most - the bake's, a cut-out's own, a model's - left of the light at
+// the last call, 1 = all of it; not the game's curve: compositing.comp
+// pt_q3_compose_calm)
+float q3_light_held = 1.0;
+
 void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out vec3 mul, out vec3 add)
 {
 	mul = vec3(1.0);
 	add = vec3(0.0);
+	q3_light_held = 1.0;
 #define Q3_LIGHT_ADD(x) { vec3 q3_more = (x); lit += q3_more; add += q3_more; }
 #define Q3_LIGHT_TIMES(x) { lit *= (x); mul *= (x); add *= (x); }
 
@@ -456,6 +462,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			amb = q3_game_hue(amb / amb_peak, base_color, amb_peak / global_ubo.pt_maxlight) * amb_peak;
 		vec3 least = amb + fill;
 		float most_peak = -1.0, most_t = 0.0;
+		// (the most is the bake's own - not a cut-out's own light's, nor a tuft's: pt_q3_bake_fill_most_floor)
+		bool most_bake = false;
 		// (the most by channel, below 0 = by the brightest alone: pt_q3_bake_fill_most_rgb)
 		vec3 most_rgb = vec3(-1.0);
 		/* ... AND THE LIGHTMAPS THEMSELVES, WHERE THEY ARE KNOWN (q3_bake_*,
@@ -619,6 +627,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					const float most_flash = q3_flash_leave(on, normal);
 					most_peak += most_flash;
 					most_t = smoothstep(0.02, 0.25, had.a);
+					most_bake = true;
 					/* ... CHANNEL BY CHANNEL (pt_q3_bake_fill_most_rgb, global_ubo.h):
 					   each channel held to that channel of the bake, with the same
 					   share over and the same leave for a flash, so that a traced
@@ -658,6 +667,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				most_peak = -1.0;
 				most_t = 0.0;
 				most_rgb = vec3(-1.0);
+				most_bake = false;
 				if (global_ubo.pt_q3_own_light_most > 0.0)
 				{
 					most_peak = own_peak * global_ubo.pt_q3_own_light_most + q3_flash_leave(at - normal * fill_in, normal);
@@ -687,6 +697,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			most_peak = -1.0;
 			most_t = 0.0;
 			most_rgb = vec3(-1.0);
+			most_bake = false;
 			if (global_ubo.q3_bake_images_b.z > 0.0)
 			{
 				most_peak = baked_peak * global_ubo.q3_bake_images_b.z + global_ubo.q3_bake_images_b.w * global_ubo.pt_maxlight
@@ -711,11 +722,26 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			{
 				vec3 held3 = mix(vec3(1.0), min(vec3(1.0), most_rgb / max(now3, vec3(1e-8))), most_t);
 				Q3_LIGHT_TIMES(held3)
+				q3_light_held = min(held3.r, min(held3.g, held3.b));
 			}
 			else if (now_peak > most_peak)
 			{
 				float held = mix(1.0, most_peak / now_peak, most_t);
 				Q3_LIGHT_TIMES(held)
+				q3_light_held = held;
+				/* ... AND NO CHANNEL UNDER ITS LEAST (pt_q3_bake_fill_most_floor,
+				   global_ubo.h; 2026-12-18). One factor for the three took the
+				   channels under the trace's brightest one down with it, and
+				   where the trace is of another hue than the bake, under the
+				   bake: pirates' alley wall, grey-blue in its lightmap, with a
+				   red lantern's light traced over it (pt_q3_surfacelight) kept
+				   its red and lost a tenth of its green and blue - red-magenta
+				   where the game shows it grey. Those channels come back up to
+				   the least, never past the brightest one as held. Only where
+				   the most is the bake's, as pt_q3_bake_fill_most_rgb: a
+				   cut-out's own light and a tuft's keep theirs. */
+				if (global_ubo.pt_q3_bake_fill_most_floor > 0.0 && most_bake)
+					Q3_LIGHT_ADD(max(min(least, vec3(now_peak * held)) - max(lit, vec3(0.0)), vec3(0.0)))
 			}
 		}
 		// (pt_q3_bake_fill_only 2, to look at it: the least light alone, as if nothing were traced)
@@ -773,7 +799,10 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 						* abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x), normal);
 				float now_peak = max(lit.r, max(lit.g, lit.b));
 				if (now_peak > model_most)
+				{
 					Q3_LIGHT_TIMES(model_most / now_peak)
+					q3_light_held *= model_most / now_peak;
+				}
 			}
 		}
 	}
