@@ -432,6 +432,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			amb = pow(amb / amb_peak, vec3(q3_game_power(hue_a, amb_peak / global_ubo.pt_maxlight))) * amb_peak;
 		vec3 least = amb + fill;
 		float most_peak = -1.0, most_t = 0.0;
+		// (the most by channel, below 0 = by the brightest alone: pt_q3_bake_fill_most_rgb)
+		vec3 most_rgb = vec3(-1.0);
 		/* ... AND THE LIGHTMAPS THEMSELVES, WHERE THEY ARE KNOWN (q3_bake_*,
 		   pt_q3_bake_fill; q3stages.c THE LIGHTMAPS AS FILL LIGHT). The map's
 		   lightmap light by place and by the way a surface faces, six
@@ -590,8 +592,17 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 					   gun's flash, an explosion: global_ubo.h q3_flash, q3stages.c.
 					   Unshadowed and doubled, facing it or not by a quarter: this
 					   is leave to be lit, not light.) */
-					most_peak += q3_flash_leave(on, normal);
+					const float most_flash = q3_flash_leave(on, normal);
+					most_peak += most_flash;
 					most_t = smoothstep(0.02, 0.25, had.a);
+					/* ... CHANNEL BY CHANNEL (pt_q3_bake_fill_most_rgb, global_ubo.h):
+					   each channel held to that channel of the bake, with the same
+					   share over and the same leave for a flash, so that a traced
+					   light of another hue cannot lift the channels under the
+					   bake's brightest one. */
+					if (global_ubo.pt_q3_bake_fill_most_rgb > 0.0)
+						most_rgb = baked * edge_hi * global_ubo.q3_bake_images_b.z
+							+ vec3(global_ubo.q3_bake_images_b.w * global_ubo.pt_maxlight + most_flash);
 				}
 			}
 		}
@@ -622,6 +633,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				least = own;
 				most_peak = -1.0;
 				most_t = 0.0;
+				most_rgb = vec3(-1.0);
 				if (global_ubo.pt_q3_own_light_most > 0.0)
 				{
 					most_peak = own_peak * global_ubo.pt_q3_own_light_most + q3_flash_leave(at - normal * fill_in, normal);
@@ -650,6 +662,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			// (whatever most the rules above found here was another surface's, or another rule's)
 			most_peak = -1.0;
 			most_t = 0.0;
+			most_rgb = vec3(-1.0);
 			if (global_ubo.q3_bake_images_b.z > 0.0)
 			{
 				most_peak = baked_peak * global_ubo.q3_bake_images_b.z + global_ubo.q3_bake_images_b.w * global_ubo.pt_maxlight
@@ -664,7 +677,18 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		{
 			vec3 now3 = max(lit, vec3(0.0));
 			float now_peak = max(now3.r, max(now3.g, now3.b));
-			if (now_peak > most_peak)
+			/* (Channel by channel where the bake gave one, pt_q3_bake_fill_most_rgb:
+			   the least is the bake's channel by channel already, and held by its
+			   brightest alone the rest came out whiter than the bake and brighter
+			   - etl_sp_delivery's rail ties in the sun, a bluish lightmap and a
+			   warmer trace, 1.4% over their own lightmap, its grass and mud
+			   1.0 to 1.4%. With the least and the most one, this is the lightmap.) */
+			if (most_rgb.x >= 0.0)
+			{
+				vec3 held3 = mix(vec3(1.0), min(vec3(1.0), most_rgb / max(now3, vec3(1e-8))), most_t);
+				Q3_LIGHT_TIMES(held3)
+			}
+			else if (now_peak > most_peak)
 			{
 				float held = mix(1.0, most_peak / now_peak, most_t);
 				Q3_LIGHT_TIMES(held)
