@@ -69,6 +69,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPEC_Q3_CONSTANT_ID 7
 // spec_q3_program_pass (global_ubo.h): primary_rays' programs in a pass of their own
 #define SPEC_Q3_PROGRAM_PASS_CONSTANT_ID 6
+// spec_filter_in_numbers (global_textures.h): pt_q3_filter_in_numbers' table and decode
+// compiled in or out. Vulkan only (vkpt_spec_filter_in_numbers, main.c).
+#define SPEC_FILTER_IN_NUMBERS_CONSTANT_ID 8
 
 /* QUAKE III SHADER STAGES (q3stages.c, q3_stages.glsl). A Quake III shader that
    animates or draws from several images is uploaded as a PROGRAM: a header vec4

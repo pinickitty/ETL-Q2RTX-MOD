@@ -860,10 +860,19 @@ extern uint32_t vkpt_spec_q3;
    the map's alone - fog brushes, its own sun, Quake III sky clouds - and stained
    glass, so a Doom 3 map's programs and caustics leave it out. */
 extern uint32_t vkpt_spec_q3_fog;
-// a VkSpecializationInfo for a shader whose only constant set here is spec_q3
+/* spec_filter_in_numbers (shader/global_textures.h) of the pipelines in use: 1 = with
+   pt_q3_filter_in_numbers' table and decode, 0 = without them, while no texture is in
+   numbers (textures.c vkpt_textures_in_numbers; main.c update_numbers_shaders). The
+   path tracer's, the fog's and asvgf.c's pipelines are made with it. Vulkan only;
+   starts at 0. */
+extern uint32_t vkpt_spec_filter_in_numbers;
+// a VkSpecializationInfo for a shader whose only constants set here are spec_q3 and
+// spec_filter_in_numbers
 const VkSpecializationInfo *vkpt_spec_q3_info(void);
 // the same for the fog's pipelines (vkpt_spec_q3_fog)
 const VkSpecializationInfo *vkpt_spec_q3_fog_info(void);
+// ... and with spec_filter_in_numbers alone
+const VkSpecializationInfo *vkpt_spec_filter_in_numbers_info(void);
 // vertex_buffer.c: this frame's material table has a Quake III shader program,
 // alpha_glass, or glass caustics (caustic / caustic_ripple) in it
 extern bool vkpt_q3_materials_in_use;
@@ -1024,6 +1033,9 @@ VkResult vkpt_textures_end_registration(void);
 VkResult vkpt_textures_upload_envmap(int w, int h, byte *data);
 void vkpt_textures_destroy_unused(void);
 void vkpt_textures_update_descriptor_set(void);
+// pt_q3_filter_in_numbers: a bit is set in the table of the descriptor set this frame
+// reads, so a texture in use is in numbers (main.c update_numbers_shaders)
+bool vkpt_textures_in_numbers(void);
 /* Which sampler an image is read through - see textures.c. API-free, shared with
    the D3D12 renderer, whose D3D12_GLOBAL_SAMPLER_* are in this order. */
 enum {

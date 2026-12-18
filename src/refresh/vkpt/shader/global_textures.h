@@ -312,6 +312,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define BINDING_OFFSET_FLOW_OCCUPANCY (BINDING_OFFSET_FLOW_LIGHTS + 1)
 // The world's light on the smoke, see flow_ambient.comp.
 #define BINDING_OFFSET_FLOW_AMBIENT (BINDING_OFFSET_FLOW_OCCUPANCY + 1)
+// pt_q3_filter_in_numbers: a bit for each global texture whose numbers are made
+// light after filtering (global_texture_from_numbers below; textures.c
+// tex_numbers_table). Vulkan only.
+#define BINDING_OFFSET_TEXTURE_NUMBERS (BINDING_OFFSET_FLOW_AMBIENT + 1)
 
 
 #ifndef VKPT_SHADER
@@ -381,6 +385,15 @@ layout(
 	binding = GLOBAL_TEXTURES_TEX_ARR_BINDING_IDX
 ) uniform sampler2D global_texture_descriptors[];
 #define GLOBAL_TEX(idx) global_texture_descriptors[nonuniformEXT(idx)]
+layout(
+	set = GLOBAL_TEXTURES_DESC_SET_IDX,
+	binding = BINDING_OFFSET_TEXTURE_NUMBERS,
+	std430
+) restrict readonly buffer GlobalTextureNumbers {
+	// NUM_GLOBAL_TEXTUES bits, 32 textures a word. No other binding reaches it
+	// (restrict), so the compiler may keep a word read across the shader's own writes.
+	uint global_texture_numbers[];
+};
 #endif
 
 #define SAMPLER_r16ui    usampler2D
@@ -498,12 +511,51 @@ layout(
 ) uniform sampler2D TEX_TERRAIN_SHADOWMAP;
 //#precomputed_sky end
 
+/* ENEMY TERRITORY'S COLOUR TEXTURES FILTERED IN NUMBERS (pt_q3_filter_in_numbers,
+   textures.c). Such a texture is a UNORM image of its sRGB numbers: the sampler's
+   bilinear, trilinear and anisotropic taps averaged the numbers, as the game's
+   renderer does, and here the result is made light, as the sRGB view made each
+   texel before. Alpha is the same either way. Every read of a global texture comes
+   through here; any other texture is given back as it was read. D3D12 has no such
+   textures and no table.
+
+   spec_filter_in_numbers, a specialization constant, takes the table and the decode
+   out of a pipeline while no texture is in numbers (main.c update_numbers_shaders:
+   0 with the cvar at 0, or on a map with no such texture), and the driver drops the
+   code. Always in, as first written, they cost this at the cvar's 0 (2026-12-18,
+   timerefresh at 1280x960): stiglitz_b1 32.6 -> 32.2 fps, fueldump 56.9 -> 53.8.
+   The path tracer's, the fog's and asvgf.c's pipelines are made with it; any other
+   keeps the default, 1, and reads the table, all 0 when nothing is in numbers. With
+   it in, a texture with no bit costs the table's word and a branch, asked to stay a
+   branch (dont_flatten) so that a mask, a normal map or a lightmap read does not run
+   the decode only to throw it away. */
+#ifdef VKPT_D3D12
+#define global_texture_from_numbers(idx, v) (v)
+#else
+#extension GL_EXT_control_flow_attributes : enable
+layout(constant_id = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID) const uint spec_filter_in_numbers = 1;
+
+vec4
+global_texture_from_numbers(uint idx, vec4 v)
+{
+	if (spec_filter_in_numbers == 0u)
+		return v;
+	[[dont_flatten]] if ((global_texture_numbers[idx >> 5] & (1u << (idx & 31u))) != 0u)
+	{
+		const vec3 c = clamp(v.rgb, vec3(0), vec3(1));
+		v.rgb = mix(pow((c + 0.055) * (1.0 / 1.055), vec3(2.4)), c * (1.0 / 12.92),
+			lessThanEqual(c, vec3(0.04045)));
+	}
+	return v;
+}
+#endif
+
 vec4
 global_texture(uint idx, vec2 tex_coord)
 {
 	if(idx >= NUM_GLOBAL_TEXTUES)
 		return vec4(1, 0, 1, 0);
-	return texture(GLOBAL_TEX(idx), tex_coord);
+	return global_texture_from_numbers(idx, texture(GLOBAL_TEX(idx), tex_coord));
 }
 
 vec4
@@ -511,7 +563,7 @@ global_textureLod(uint idx, vec2 tex_coord, float lod)
 {
 	if(idx >= NUM_GLOBAL_TEXTUES)
 		return vec4(1, 1, 0, 0);
-	return textureLod(GLOBAL_TEX(idx), tex_coord, lod);
+	return global_texture_from_numbers(idx, textureLod(GLOBAL_TEX(idx), tex_coord, lod));
 }
 
 vec4
@@ -550,7 +602,7 @@ global_textureGrad(uint idx, vec2 tex_coord, vec2 d_x, vec2 d_y)
 			global_samplers_d3d12[D3D12_SAMPLER_DEFAULT]), tex_coord, d_x, d_y);
 	}
 #endif
-	return textureGrad(GLOBAL_TEX(idx), tex_coord, d_x, d_y);
+	return global_texture_from_numbers(idx, textureGrad(GLOBAL_TEX(idx), tex_coord, d_x, d_y));
 }
 
 /* One texel exactly, unfiltered, from mip 0: a picture made as data rather than
@@ -562,7 +614,7 @@ global_texelFetch(uint idx, ivec2 texel)
 {
 	if(idx >= NUM_GLOBAL_TEXTUES)
 		return vec4(0);
-	return texelFetch(GLOBAL_TEX(idx), texel, 0);
+	return global_texture_from_numbers(idx, texelFetch(GLOBAL_TEX(idx), texel, 0));
 }
 
 ivec2

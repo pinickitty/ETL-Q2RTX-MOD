@@ -397,15 +397,24 @@ VkptInit_t vkpt_initialization[] = {
 // spec_q3 (vkpt.h): 0 until a frame has Quake III content - see update_q3_shaders
 uint32_t vkpt_spec_q3 = 0;
 
+// spec_filter_in_numbers (vkpt.h): 0 until a texture is in numbers - see update_numbers_shaders
+uint32_t vkpt_spec_filter_in_numbers = 0;
+
+// spec_q3 and spec_filter_in_numbers, in that order in pData
+static const VkSpecializationMapEntry spec_q3_entries[2] = {
+	{ .constantID = SPEC_Q3_CONSTANT_ID,                .offset = 0,                .size = sizeof(uint32_t) },
+	{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+};
+
+// (the values are copied as they are now, so a pipeline made later asks again)
 const VkSpecializationInfo *vkpt_spec_q3_info(void)
 {
-	static const VkSpecializationMapEntry entry = {
-		.constantID = SPEC_Q3_CONSTANT_ID, .offset = 0, .size = sizeof(uint32_t),
-	};
+	static uint32_t data[2];
 	static VkSpecializationInfo info = {
-		.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(uint32_t),
+		.mapEntryCount = 2, .pMapEntries = spec_q3_entries, .dataSize = sizeof(data), .pData = data,
 	};
-	info.pData = &vkpt_spec_q3;
+	data[0] = vkpt_spec_q3;
+	data[1] = vkpt_spec_filter_in_numbers;
 	return &info;
 }
 
@@ -414,13 +423,24 @@ uint32_t vkpt_spec_q3_fog = 0;
 
 const VkSpecializationInfo *vkpt_spec_q3_fog_info(void)
 {
+	static uint32_t data[2];
+	static VkSpecializationInfo info = {
+		.mapEntryCount = 2, .pMapEntries = spec_q3_entries, .dataSize = sizeof(data), .pData = data,
+	};
+	data[0] = vkpt_spec_q3_fog;
+	data[1] = vkpt_spec_filter_in_numbers;
+	return &info;
+}
+
+const VkSpecializationInfo *vkpt_spec_filter_in_numbers_info(void)
+{
 	static const VkSpecializationMapEntry entry = {
-		.constantID = SPEC_Q3_CONSTANT_ID, .offset = 0, .size = sizeof(uint32_t),
+		.constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = 0, .size = sizeof(uint32_t),
 	};
 	static VkSpecializationInfo info = {
 		.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(uint32_t),
 	};
-	info.pData = &vkpt_spec_q3_fog;
+	info.pData = &vkpt_spec_filter_in_numbers;
 	return &info;
 }
 
@@ -8100,26 +8120,29 @@ static void vulkan_upload_envmap(int w, int h, byte *data)
 	vkpt_textures_upload_envmap(w, h, data);
 }
 
-/* pt_q3_shaders (update_q3_shaders): the pipelines that read spec_q3 made again
-   with the new value - a shader reload of just the entries whose value changed:
-   "pt|" for the path tracer's, "godrays|" and "flow|" for the fog's. Called from
-   vkpt_prepare_frame, before this frame records anything that uses them; the GPU
-   idles first, so nothing in flight still holds the old ones. */
-static bool vulkan_set_q3_shaders(bool pt, bool fog)
+/* The pipelines made with the specialization constants decided here made again with
+   their new values - a shader reload of just the entries whose value changed: for
+   spec_q3 "pt|" for the path tracer's, "godrays|" and "flow|" for the fog's; for
+   spec_filter_in_numbers those three and "asvgf|". The GPU idles first, so nothing
+   in flight still holds the old ones. */
+static void remake_spec_pipelines(uint32_t q3, uint32_t q3_fog, uint32_t numbers)
 {
-	const char *entries[3];
+	const bool numbers_changed = numbers != vkpt_spec_filter_in_numbers;
+	const char *entries[4];
 	int num_entries = 0;
-	if ((vkpt_spec_q3 != 0) != pt)
+	if (q3 != vkpt_spec_q3 || numbers_changed)
 		entries[num_entries++] = "pt|";
-	if ((vkpt_spec_q3_fog != 0) != fog) {
+	if (q3_fog != vkpt_spec_q3_fog || numbers_changed) {
 		entries[num_entries++] = "godrays|";
 		entries[num_entries++] = "flow|";
 	}
-	const unsigned start = Sys_Milliseconds();
+	if (numbers_changed)
+		entries[num_entries++] = "asvgf|";
 
 	vkpt_device_wait_idle();
-	vkpt_spec_q3 = pt ? 1 : 0;
-	vkpt_spec_q3_fog = fog ? 1 : 0;
+	vkpt_spec_q3 = q3;
+	vkpt_spec_q3_fog = q3_fog;
+	vkpt_spec_filter_in_numbers = numbers;
 
 	for (int i = LENGTH(vkpt_initialization) - 1; i >= 0; i--) {
 		VkptInit_t *init = vkpt_initialization + i;
@@ -8140,9 +8163,38 @@ static bool vulkan_set_q3_shaders(bool pt, bool fog)
 		}
 	}
 
+	// rare (a map of the other kind, or the cvar): whether the code is in, for an A/B
+	if (numbers_changed)
+		Com_Printf("pt_q3_filter_in_numbers: the table and the decode %s the pipelines\n",
+			numbers ? "in" : "out of");
+}
+
+/* pt_q3_shaders (update_q3_shaders): the pipelines that read spec_q3 made again
+   with the new value. Called from vkpt_prepare_frame, before this frame records
+   anything that uses them. spec_filter_in_numbers is brought up to date in the same
+   go (update_numbers_shaders), so an Enemy Territory map's first frame makes the
+   path tracer's pipelines once, not twice. */
+static bool vulkan_set_q3_shaders(bool pt, bool fog)
+{
+	const unsigned start = Sys_Milliseconds();
+	remake_spec_pipelines(pt ? 1 : 0, fog ? 1 : 0, vkpt_textures_in_numbers() ? 1 : 0);
 	Com_DPrintf("Quake III shader code: path tracer %s, fog %s: pipelines made in %u ms\n",
 		pt ? "in" : "out", fog ? "in" : "out", Sys_Milliseconds() - start);
 	return true;
+}
+
+/* pt_q3_filter_in_numbers (textures.c): spec_filter_in_numbers is 1 while a texture in
+   use is in numbers, else 0, the table and the decode out of the pipelines that take
+   it (shader/global_textures.h); a change makes them again, as pt_q3_shaders does.
+   The textures and this frame's table are made in R_BeginFrame_RTX, and this runs
+   after vkpt_prepare_frame, before the frame records anything: so the frame that
+   first has such a texture decodes it, and the first frame with none left goes
+   without (vkpt_textures_in_numbers). Vulkan only. */
+static void update_numbers_shaders(void)
+{
+	const uint32_t numbers = vkpt_textures_in_numbers() ? 1 : 0;
+	if (numbers != vkpt_spec_filter_in_numbers)
+		remake_spec_pipelines(vkpt_spec_q3, vkpt_spec_q3_fog, numbers);
 }
 
 static const vkpt_prep_backend_t vulkan_prep_backend = {
@@ -8847,6 +8899,8 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 	CPUPROF_DETAIL_END(SCENE);
 	if (!prepared)
 		return;
+	// the pipelines with or without pt_q3_filter_in_numbers' decode, as the textures now are
+	update_numbers_shaders();
 
 	QVKUniformBuffer_t *ubo = &vkpt_refdef.uniform_buffer;
 	const float frame_time = prep.frame_time;

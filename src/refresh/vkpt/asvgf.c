@@ -90,22 +90,27 @@ vkpt_asvgf_destroy()
 VkResult
 vkpt_asvgf_create_pipelines()
 {
+	// constant 0 = the iteration; and spec_filter_in_numbers (global_textures.h), 0 while
+	// no texture is in numbers (main.c update_numbers_shaders): the last iteration and
+	// the compositing put the Enemy Territory lightmap together (q3_compose.glsl)
 	VkSpecializationMapEntry specEntries[] = {
-		{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) }
+		{ .constantID = 0,                                  .offset = 0,                .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
 	};
 
-	uint32_t spec_data[] = { 
-		0, 
-		1, 
-		2, 
-		3
+	const uint32_t tn = vkpt_spec_filter_in_numbers;
+	uint32_t spec_data[4][2] = {
+		{ 0, tn },
+		{ 1, tn },
+		{ 2, tn },
+		{ 3, tn },
 	};
 
 	VkSpecializationInfo specInfo[] = {
-		{ .mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[0] },
-		{ .mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[1] },
-		{ .mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[2] },
-		{ .mapEntryCount = 1, .pMapEntries = specEntries, .dataSize = sizeof(uint32_t), .pData = &spec_data[3] },
+		{ .mapEntryCount = 2, .pMapEntries = specEntries, .dataSize = sizeof(spec_data[0]), .pData = spec_data[0] },
+		{ .mapEntryCount = 2, .pMapEntries = specEntries, .dataSize = sizeof(spec_data[1]), .pData = spec_data[1] },
+		{ .mapEntryCount = 2, .pMapEntries = specEntries, .dataSize = sizeof(spec_data[2]), .pData = spec_data[2] },
+		{ .mapEntryCount = 2, .pMapEntries = specEntries, .dataSize = sizeof(spec_data[3]), .pData = spec_data[3] },
 	};
 
 	VkComputePipelineCreateInfo pipeline_info[ASVGF_NUM_PIPELINES] = {
@@ -166,7 +171,8 @@ vkpt_asvgf_create_pipelines()
 		},
 		[COMPOSITING] = {
 			.sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-			.stage  = SHADER_STAGE(QVK_MOD_COMPOSITING_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
+			.stage  = SHADER_STAGE_SPEC(QVK_MOD_COMPOSITING_COMP, VK_SHADER_STAGE_COMPUTE_BIT,
+				vkpt_spec_filter_in_numbers_info()),
 			.layout = pipeline_layout_general,
 		},
 		[REFLECT_FLOW] = {

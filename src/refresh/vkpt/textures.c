@@ -811,6 +811,53 @@ vkpt_image_number_mips_changed(cvar_t *self)
 		Com_Printf("%s %s: %d texture%s made again\n", self->name, self->string, remade, remade == 1 ? "" : "s");
 }
 
+/* ENEMY TERRITORY'S COLOUR TEXTURES FILTERED IN NUMBERS (pt_q3_filter_in_numbers).
+
+   pt_q3_mips_in_numbers makes their mips from the numbers, but the image is still
+   sRGB, and the sampler turns each texel into light before it filters: its bilinear
+   and trilinear blends and the 16x anisotropic filter's taps all average light, where
+   the game's renderer averages the numbers there too. After the mips stiglitz_b1's
+   roofs were still over stock (view 0, 2026-12-18: roof_c03 1.17, roof_c04dm 1.09).
+
+   1 makes the textures pt_q3_mips_in_numbers applies to (vkpt_image_has_number_mips:
+   the walls' and models' colour maps on an Enemy Territory map, not emissive maps,
+   cut-out masks or upscaled ones) UNORM images of the same numbers, so every filter
+   of the sampler averages numbers, and global_textures.h makes what it read light
+   afterwards (global_texture_from_numbers) for each texture whose bit is set in the
+   table at BINDING_OFFSET_TEXTURE_NUMBERS. Their mips are numbers whatever
+   pt_q3_mips_in_numbers says: the blit of a UNORM image averages numbers. A texel
+   read by itself comes out as the sRGB view gave it; a blend of dark and bright
+   texels darker, as in the game. What DLSS or the denoiser averages over frames is
+   still light. 0 (default): sRGB as before, and every bit of the table 0. While no
+   bit is set the path tracer's, the fog's and asvgf.c's pipelines are made without
+   the table or the decode (spec_filter_in_numbers, main.c update_numbers_shaders), so
+   0, or a map with none of these textures, costs nothing there.
+
+   Vulkan only: the D3D12 renderer keeps its sRGB images and its shaders have no
+   table. Read when a texture is made; a change makes the textures it applies to again
+   at the next frame's uploads, as pt_q3_mips_in_numbers does (number_mips_apply). */
+static cvar_t *cvar_pt_q3_filter_in_numbers;
+static byte tex_filter_numbers[MAX_RIMAGES];    // the texture was made UNORM by it, to be made light after filtering
+// the table the shaders read, one for each texture descriptor set (qvk_get_current_desc_set_textures:
+// even frames, odd frames), written with the set's image descriptors; and whether each has a bit set
+static BufferResource_t tex_numbers_table[2];
+static bool tex_numbers_table_any[2];
+
+static bool
+image_filter_numbers(const image_t *q_img)
+{
+	return cvar_pt_q3_filter_in_numbers && cvar_pt_q3_filter_in_numbers->integer > 0
+		&& vkpt_image_has_number_mips(q_img, 1);
+}
+
+static void
+filter_in_numbers_changed(cvar_t *self)
+{
+	// at the next frame's uploads (number_mips_apply)
+	number_mips_changed = true;
+	image_loading_dirty_flag = 1;
+}
+
 
 /*
 ================
@@ -2496,6 +2543,13 @@ vkpt_textures_initialize()
 			.descriptorCount = 1,
 			.binding = BINDING_OFFSET_FLOW_AMBIENT,
 			.stageFlags = VK_SHADER_STAGE_ALL,
+		},
+		/* pt_q3_filter_in_numbers: which textures hold numbers (tex_numbers_table) */
+		{
+			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			.descriptorCount = 1,
+			.binding = BINDING_OFFSET_TEXTURE_NUMBERS,
+			.stageFlags = VK_SHADER_STAGE_ALL,
 		}
 	};
 
@@ -2518,9 +2572,9 @@ vkpt_textures_initialize()
 			.descriptorCount = MAX_FRAMES_IN_FLIGHT * MAX_RIMAGES
 		},
 		{
-			/* BINDING_OFFSET_FLOW_TABLE, _LIGHTS and _OCCUPANCY */
+			/* BINDING_OFFSET_FLOW_TABLE, _LIGHTS and _OCCUPANCY, and BINDING_OFFSET_TEXTURE_NUMBERS */
 			.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			.descriptorCount = MAX_FRAMES_IN_FLIGHT * 3
+			.descriptorCount = MAX_FRAMES_IN_FLIGHT * 4
 		},
 		{
 			/* BINDING_OFFSET_FLOW_PARAMS */
@@ -2552,6 +2606,47 @@ vkpt_textures_initialize()
 	ATTACH_LABEL_VARIABLE(qvk.desc_set_textures_even, DESCRIPTOR_SET);
 	ATTACH_LABEL_VARIABLE(qvk.desc_set_textures_odd, DESCRIPTOR_SET);
 	
+	// pt_q3_filter_in_numbers: the two tables of which textures hold numbers, all 0
+	// (vkpt_textures_update_descriptor_set writes them), one in each set
+	cvar_pt_q3_filter_in_numbers = Cvar_Get("pt_q3_filter_in_numbers", "0", 0);
+	cvar_pt_q3_filter_in_numbers->changed = filter_in_numbers_changed;
+	memset(tex_filter_numbers, 0, sizeof(tex_filter_numbers));
+	{
+		VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		for (int table = 0; table < 2; table++)
+		{
+			_VK(buffer_create(tex_numbers_table + table, MAX_RIMAGES / 8,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+			vkCmdFillBuffer(cmd_buf, tex_numbers_table[table].buffer, 0, VK_WHOLE_SIZE, 0);
+			BUFFER_BARRIER(cmd_buf,
+				.buffer        = tex_numbers_table[table].buffer,
+				.offset        = 0,
+				.size          = VK_WHOLE_SIZE,
+				.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			);
+			tex_numbers_table_any[table] = false;
+
+			VkDescriptorBufferInfo table_info = {
+				.buffer = tex_numbers_table[table].buffer,
+				.offset = 0,
+				.range  = VK_WHOLE_SIZE,
+			};
+			VkWriteDescriptorSet table_write = {
+				.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet          = table ? qvk.desc_set_textures_odd : qvk.desc_set_textures_even,
+				.dstBinding      = BINDING_OFFSET_TEXTURE_NUMBERS,
+				.dstArrayElement = 0,
+				.descriptorCount = 1,
+				.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				.pBufferInfo     = &table_info,
+			};
+			vkUpdateDescriptorSets(qvk.device, 1, &table_write, 0, NULL);
+		}
+		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
+	}
+
 	normalize_init();
 
 	if(load_blue_noise() != VK_SUCCESS)
@@ -2593,6 +2688,9 @@ vkpt_textures_destroy()
 	// (the cvar's callback is the D3D12 renderer's too: it tells them apart by this)
 	cvar_pt_q3_mips_in_numbers = NULL;
 	number_mips_changed = false;
+	cvar_pt_q3_filter_in_numbers = NULL;
+	buffer_destroy(tex_numbers_table + 0);
+	buffer_destroy(tex_numbers_table + 1);
 	vkDestroyDescriptorSetLayout(qvk.device, qvk.desc_set_layout_textures, NULL);
 	vkDestroyDescriptorPool(qvk.device, desc_pool_textures, NULL);
 
@@ -2627,6 +2725,10 @@ static VkFormat get_image_format(image_t *q_img)
 	switch(q_img->pixel_format)
 	{
 	case PF_R8G8B8A8_UNORM:
+		// pt_q3_filter_in_numbers: the colour map's numbers as they are, made light
+		// after filtering (is_srgb stays: the image is a colour map all the same)
+		if (q_img->is_srgb && tex_filter_numbers[q_img - r_images])
+			return VK_FORMAT_R8G8B8A8_UNORM;
 		return q_img->is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 	case PF_R16_UNORM:
 		return VK_FORMAT_R16_UNORM;
@@ -2635,9 +2737,10 @@ static VkFormat get_image_format(image_t *q_img)
 	return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-// pt_q3_mips_in_numbers was set (vkpt_image_number_mips_changed): the textures whose
-// chain is not the one they would get now leave their slots, and the uploads that
-// follow make them again from the same pixels.
+// pt_q3_mips_in_numbers or pt_q3_filter_in_numbers was set (vkpt_image_number_mips_changed,
+// filter_in_numbers_changed): the textures whose chain or format is not the one they
+// would get now leave their slots, and the uploads that follow make them again from
+// the same pixels.
 static void
 number_mips_apply(void)
 {
@@ -2651,14 +2754,16 @@ number_mips_apply(void)
 		const image_t *image = r_images + i;
 		if (!tex_images[i] || !image->registration_sequence || !image->pix_data)
 			continue;
-		if (tex_number_mips[i] == image_number_mips(image))
+		if (tex_number_mips[i] == image_number_mips(image)
+			&& (tex_filter_numbers[i] != 0) == image_filter_numbers(image))
 			continue;
 		retire_texture(i);
 		remade++;
 	}
 	if (remade)
-		Com_Printf("pt_q3_mips_in_numbers %d: %d texture%s made again\n",
-			cvar_pt_q3_mips_in_numbers->integer, remade, remade == 1 ? "" : "s");
+		Com_Printf("pt_q3_mips_in_numbers %d, pt_q3_filter_in_numbers %d: %d texture%s made again\n",
+			cvar_pt_q3_mips_in_numbers->integer, cvar_pt_q3_filter_in_numbers->integer,
+			remade, remade == 1 ? "" : "s");
 }
 
 VkResult
@@ -2741,6 +2846,7 @@ vkpt_textures_end_registration()
 		img_info.extent.width = q_img->upload_width * vkpt_image_upload_scale(q_img);
 		img_info.extent.height = q_img->upload_height * vkpt_image_upload_scale(q_img);
 		img_info.mipLevels = vkpt_image_num_miplevels(q_img);
+		tex_filter_numbers[i] = (byte)image_filter_numbers(q_img);
 		img_info.format = get_image_format(q_img);
 		if (!q_img->is_srgb)
 			img_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -3288,6 +3394,49 @@ void vkpt_textures_update_descriptor_set()
 	};
 
 	vkUpdateDescriptorSets(qvk.device, 1, &descriptor_set_write, 0, NULL);
+
+	// pt_q3_filter_in_numbers: which of the textures just written hold numbers, in this
+	// set's own table (global_textures.h global_texture_from_numbers). A slot with no
+	// texture reads the invalid one, so its bit is 0. Written only when it has a bit or
+	// had one: at 0 the table stays as vkpt_textures_initialize filled it.
+	static uint32_t numbers_bits[MAX_RIMAGES / 32];
+	bool any = false;
+	memset(numbers_bits, 0, sizeof(numbers_bits));
+	for (int i = 0; i < MAX_RIMAGES; i++)
+	{
+		if (tex_image_views[i] != VK_NULL_HANDLE && tex_filter_numbers[i])
+		{
+			numbers_bits[i >> 5] |= 1u << (i & 31);
+			any = true;
+		}
+	}
+	const int table = qvk.frame_counter & 1;   // as qvk_get_current_desc_set_textures
+	if (any || tex_numbers_table_any[table])
+	{
+		// the frames that read this set last are done (the set's descriptors were
+		// just written on the same terms); the frame that reads the other set has its own
+		VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		vkCmdUpdateBuffer(cmd_buf, tex_numbers_table[table].buffer, 0, sizeof(numbers_bits), numbers_bits);
+		BUFFER_BARRIER(cmd_buf,
+			.buffer        = tex_numbers_table[table].buffer,
+			.offset        = 0,
+			.size          = VK_WHOLE_SIZE,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		);
+		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
+		tex_numbers_table_any[table] = any;
+	}
+}
+
+// The pipelines need the table and the decode (spec_filter_in_numbers, main.c
+// update_numbers_shaders) while the table of the set this frame reads has a bit. The
+// other set's may still have one from the frame before; a change of the pipelines
+// waits for that frame, and the set is written again before the next frame reads it.
+bool
+vkpt_textures_in_numbers(void)
+{
+	return tex_numbers_table_any[qvk.frame_counter & 1];   // as vkpt_textures_update_descriptor_set
 }
 
 static VkResult

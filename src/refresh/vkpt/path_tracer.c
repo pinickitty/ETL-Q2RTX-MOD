@@ -2877,20 +2877,24 @@ vkpt_pt_create_pipelines()
 	// (main.c, update_q3_shaders). Each keeps only the other constants it had, so
 	// no constant a shader was left at its default for changes.
 	const uint32_t q3 = vkpt_spec_q3;
+	// ... and SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, spec_filter_in_numbers
+	// (global_textures.h): 0 while no texture is in numbers (main.c, update_numbers_shaders)
+	const uint32_t tn = vkpt_spec_filter_in_numbers;
 
 	// direct / indirect lighting: constant 0 = the bounce (caustics for direct)
-	const VkSpecializationMapEntry specEntry[2] = {
-		{ .constantID = 0,                   .offset = 0,                .size = sizeof(uint32_t) },
-		{ .constantID = SPEC_Q3_CONSTANT_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+	const VkSpecializationMapEntry specEntry[3] = {
+		{ .constantID = 0,                                  .offset = 0,                    .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_Q3_CONSTANT_ID,                .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 	};
 
-	uint32_t numbers[3][2] = { { 0, q3 }, { 1, q3 }, { 2, q3 } };
+	uint32_t numbers[3][3] = { { 0, q3, tn }, { 1, q3, tn }, { 2, q3, tn } };
 
 	VkSpecializationInfo specInfo[3];
 	for (int i = 0; i < 3; i++)
 	{
 		specInfo[i] = (VkSpecializationInfo) {
-			.mapEntryCount = 2,
+			.mapEntryCount = 3,
 			.pMapEntries = specEntry,
 			.dataSize = sizeof(numbers[i]),
 			.pData = numbers[i],
@@ -2899,24 +2903,26 @@ vkpt_pt_create_pipelines()
 
 	// reflect_refract.rgen: constant 0 = spec_bounce_index, constant 1 = spec_flow.
 	// Indexed [bounce != 0][no flow].
-	const VkSpecializationMapEntry specEntriesRR[3] = {
-		{ .constantID = 0,                   .offset = 0,                    .size = sizeof(uint32_t) },
-		{ .constantID = 1,                   .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
-		{ .constantID = SPEC_Q3_CONSTANT_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+	const VkSpecializationMapEntry specEntriesRR[4] = {
+		{ .constantID = 0,                                  .offset = 0,                    .size = sizeof(uint32_t) },
+		{ .constantID = 1,                                  .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_Q3_CONSTANT_ID,                .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 	};
-	uint32_t numbersRR[4][3] = { { 0, 1, q3 }, { 0, 0, q3 }, { 1, 1, q3 }, { 1, 0, q3 } };
+	uint32_t numbersRR[4][4] = { { 0, 1, q3, tn }, { 0, 0, q3, tn }, { 1, 1, q3, tn }, { 1, 0, q3, tn } };
 
 	// primary_rays.rgen: constant 1 = spec_flow_mode (0 inline, 1 split primary, 2 flow pass)
-	const VkSpecializationMapEntry specEntryFlow[2] = {
-		{ .constantID = 1,                   .offset = 0,                .size = sizeof(uint32_t) },
-		{ .constantID = SPEC_Q3_CONSTANT_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+	const VkSpecializationMapEntry specEntryFlow[3] = {
+		{ .constantID = 1,                                  .offset = 0,                    .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_Q3_CONSTANT_ID,                .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 	};
-	uint32_t numbersFlow[3][2] = { { 0, q3 }, { 1, q3 }, { 2, q3 } };
+	uint32_t numbersFlow[3][3] = { { 0, q3, tn }, { 1, q3, tn }, { 2, q3, tn } };
 	VkSpecializationInfo specInfoFlow[3];
 	for (int i = 0; i < 3; i++)
 	{
 		specInfoFlow[i] = (VkSpecializationInfo) {
-			.mapEntryCount = 2,
+			.mapEntryCount = 3,
 			.pMapEntries = specEntryFlow,
 			.dataSize = sizeof(numbersFlow[i]),
 			.pData = numbersFlow[i],
@@ -2924,17 +2930,18 @@ vkpt_pt_create_pipelines()
 	}
 	// ...and constant 6 = spec_q3_program_pass (1 all but the programs, 2 their tiles),
 	// indexed [flow split][pass - 1]
-	const VkSpecializationMapEntry specEntryProg[3] = {
-		{ .constantID = 1,                                .offset = 0,                    .size = sizeof(uint32_t) },
-		{ .constantID = SPEC_Q3_PROGRAM_PASS_CONSTANT_ID, .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
-		{ .constantID = SPEC_Q3_CONSTANT_ID,              .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+	const VkSpecializationMapEntry specEntryProg[4] = {
+		{ .constantID = 1,                                  .offset = 0,                    .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_Q3_PROGRAM_PASS_CONSTANT_ID,   .offset = sizeof(uint32_t),     .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_Q3_CONSTANT_ID,                .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+		{ .constantID = SPEC_FILTER_IN_NUMBERS_CONSTANT_ID, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 	};
-	uint32_t numbersProg[4][3] = { { 0, 1, q3 }, { 0, 2, q3 }, { 1, 1, q3 }, { 1, 2, q3 } };
+	uint32_t numbersProg[4][4] = { { 0, 1, q3, tn }, { 0, 2, q3, tn }, { 1, 1, q3, tn }, { 1, 2, q3, tn } };
 	VkSpecializationInfo specInfoProg[4];
 	for (int i = 0; i < 4; i++)
 	{
 		specInfoProg[i] = (VkSpecializationInfo) {
-			.mapEntryCount = 3,
+			.mapEntryCount = 4,
 			.pMapEntries = specEntryProg,
 			.dataSize = sizeof(numbersProg[i]),
 			.pData = numbersProg[i],
@@ -2944,14 +2951,14 @@ vkpt_pt_create_pipelines()
 	for (int i = 0; i < 4; i++)
 	{
 		specInfoRR[i] = (VkSpecializationInfo) {
-			.mapEntryCount = 3,
+			.mapEntryCount = 4,
 			.pMapEntries = specEntriesRR,
 			.dataSize = sizeof(numbersRR[i]),
 			.pData = numbersRR[i],
 		};
 	}
 
-	// SHaRC's update and ReSTIR GI: spec_q3 alone
+	// SHaRC's update and ReSTIR GI: spec_q3 and spec_filter_in_numbers alone
 	const VkSpecializationInfo *specInfoQ3 = vkpt_spec_q3_info();
 
 	uint32_t num_shader_groups = SBT_ENTRIES_PER_PIPELINE * PIPELINE_COUNT;
@@ -2979,6 +2986,10 @@ vkpt_pt_create_pipelines()
 	};
 	const unsigned num_base_shader_stages = 5;
 	const unsigned num_transparent_no_beam_shader_stages = 8;
+	// the hit shaders read textures too (the cut-outs' masks): spec_filter_in_numbers
+	// alone, each keeping the rest of its constants at their defaults as before
+	for (int i = 1; i < LENGTH(shader_stages); i++)
+		shader_stages[i].pSpecializationInfo = vkpt_spec_filter_in_numbers_info();
 
 	for (pipeline_index_t index = 0; index < PIPELINE_COUNT; index++)
 	{
