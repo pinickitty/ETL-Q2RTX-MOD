@@ -281,6 +281,18 @@ main()
 	vec3 normal = decode_normal(imageLoad(IMG_PT_NORMAL_A, ipos).x);
 	uint cluster_idx = imageLoad(IMG_PT_CLUSTER_A, ipos).r;
 	
+	/* WATER THE LIGHT CAME THROUGH, 1 (pt_q3_lightfilter, global_ubo.h): this field
+	   went on through such a water where primary_rays.rgen, or the bounce before
+	   this one, split the path (the refraction bit; its kind is TRANSPARENT and
+	   the water's material is still here, as are the ray that went into it and
+	   the water's normal). What this ray reaches past it is dimmed once it is
+	   known whether that has a lightmap of its own (q3_lightfilter_reached, after
+	   the trace). */
+	float lightfilter_through = 1.0;
+	if (primary_is_transparent && global_ubo.pt_q3_lightfilter > 0.0 && global_ubo.pt_q3_lightfilter <= 1.5
+		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0)
+		lightfilter_through = q3_lightfilter_through(material_id, direction, geo_normal);
+
 	int primary_medium = int(material_id & MATERIAL_LIGHT_STYLE_MASK) >> MATERIAL_LIGHT_STYLE_SHIFT;
 	bool primary_is_weapon = (material_id & MATERIAL_FLAG_WEAPON) != 0;
 	
@@ -1188,6 +1200,20 @@ main()
 	if (found_intersection(ray_payload_geometry))
 		triangle = get_hit_triangle(ray_payload_geometry);
 
+	/* ... and here it is dimmed, past 'lightfilter' water (lightfilter_through,
+	   above), unless it has a lightmap of its own: the rest of the path - the
+	   sky, or the surface and the light it gets - as if primary_rays.rgen had
+	   dimmed it all. The effects met on the way under the water, above, are not,
+	   nor is the fog of this leg (leg_throughput, which god_rays_filter.comp
+	   weights it by: venice's canal is a fog brush under its water, and Quake
+	   III's fog is its colour whatever the light): they are not in the map's
+	   bake. (The visibility buffer still has the water this field came through:
+	   it is written at the bottom.) */
+	const vec3 leg_throughput = throughput;
+	if (lightfilter_through < 1.0)
+		throughput *= q3_lightfilter_reached(lightfilter_through, found_intersection(ray_payload_geometry),
+			triangle, imageLoad(IMG_PT_VISBUF_PRIM_A, ipos).x);
+
 	if(!found_intersection(ray_payload_geometry) || is_sky(triangle.material_id))
 	{
 		// Reflection ray hit the sky - store an empty surface into the G-buffer,
@@ -1233,7 +1259,7 @@ main()
 		imageStore(IMG_PT_SHADING_POSITION, ipos, vec4(position + direction * PRIMARY_RAY_T_MAX, uintBitsToFloat(material_id)));
 		imageStore(IMG_PT_VIEW_DIRECTION, ipos, vec4(direction, float(checkerboard_flags | checkerboard_weapon_flag | checkerboard_mirror_flag | checkerboard_glass_flag | checkerboard_mirrored_flag | checkerboard_guide_flags)));
 		imageStore(IMG_PT_VIEW_DEPTH_A, ipos, vec4(-PRIMARY_RAY_T_MAX));
-		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(throughput, PRIMARY_RAY_T_MAX));
+		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(leg_throughput, PRIMARY_RAY_T_MAX));
 
 		// DLSS-RR guide buffers for "reflection/refraction ray hit the sky" pixels.
 		// direct_lighting.rgen bails out on material_id == 0, so without this these
@@ -1355,7 +1381,7 @@ main()
 
 	// Throughput before extinction
 	if(!glass_wall_hit)
-		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(throughput, ray_payload_geometry.hit_distance));
+		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(leg_throughput, ray_payload_geometry.hit_distance));
 
 	if(primary_medium != MEDIUM_NONE)
 	{
@@ -1809,15 +1835,15 @@ main()
 				throughput *= 1.0 - triangle.alpha;
 
 				// ... past a 'lightfilter' water, as in primary_rays.rgen: the sea
-				// seen in a mirror, or past a glow over it
-				const float filtered = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
-				if (filtered < 1.0)
+				// seen in a mirror, or past a glow over it. 1: the next bounce
+				// dims what it reaches past the water (lightfilter_through, at the
+				// top); 2: its indirect light, here
+				if (global_ubo.pt_q3_lightfilter > 1.5)
 				{
-					if (global_ubo.pt_q3_lightfilter > 1.5)
+					const float filtered = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
+					if (filtered < 1.0)
 						imageStore(IMG_PT_BOUNCE_THROUGHPUT, ipos,
 							imageLoad(IMG_PT_BOUNCE_THROUGHPUT, ipos) * vec4(vec3(filtered), 1.0));
-					else
-						throughput *= filtered;
 				}
 			}
 		}

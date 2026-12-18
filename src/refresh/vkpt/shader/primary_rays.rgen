@@ -2139,15 +2139,14 @@ main()
 
 			/* ... and past a 'lightfilter' water it sees what was lit through it
 			   (pt_q3_lightfilter, global_ubo.h): battery's rock under the sea, at a
-			   third of its light above the water in the game. 1 = all of it dimmed
-			   here, after the map's light rules; 2 = its indirect light only, the
+			   third of its light above the water in the game. 1 = dimmed, after
+			   the map's light rules, by reflect_refract.rgen, which traces this
+			   field on and knows whether what it reaches has a lightmap of its
+			   own (q3_lightfilter_reached); 2 = its indirect light only, the
 			   bounce rays' start (the shadow rays filter the rest themselves,
 			   trace_caustic_ray), before them. */
-			const float filtered = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
 			if (global_ubo.pt_q3_lightfilter > 1.5)
-				lightfilter_bounce = filtered;
-			else
-				throughput *= filtered;
+				lightfilter_bounce = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
 		}
 	}
 

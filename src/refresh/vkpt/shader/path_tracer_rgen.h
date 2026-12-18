@@ -1791,6 +1791,33 @@ float q3_lightfilter_through(uint material_id, vec3 direction, vec3 geo_normal)
 	return clamp(global_ubo.pt_q3_lightfilter_t, 0.0, 1.0);
 }
 
+/* ... BUT ONLY WHAT HAS NO LIGHTMAP OF ITS OWN (pt_q3_lightfilter 1, 2026-12-17;
+   reflect_refract.rgen, on the ray that went on through the water). `through`:
+   q3_lightfilter_through of that water; `found` and `t`: what the ray reached
+   past it; `water_instance`: the water's instance (the visibility buffer's, ~0u
+   for the world). A face the compiler gave a lightmap (TEXTURE_FLAG_Q3_LIGHTMAP)
+   had it filtered through the water already, and the map's rules hold it to
+   that: battery's sea bed (temperate_sd/rocky_sand, sand_disturb_bright; 94 in
+   a hundred of what lies straight under its sea has a lightmap), dimmed again,
+   went 6 to 7 levels darker and lost its pattern (the review of fix 23). What
+   the compiler lit at its corners - the models built into the map: battery's
+   rock (seawall_rocks), its hedgehogs - and the game's own models take their
+   light from the bake volume and the light grid, whose points by the
+   waterline hold the light above the water too: those are dimmed, as are the
+   sky and a ray that reached nothing. Not another such water of the same
+   model, which the ray goes on through: the bounce after this one dims what
+   is past it. */
+float q3_lightfilter_reached(float through, bool found, Triangle t, uint water_instance)
+{
+	if (through >= 1.0 || !found)
+		return through;
+	if ((t.texture_flags & TEXTURE_FLAG_Q3_LIGHTMAP) != 0u)
+		return 1.0;
+	if (t.instance_index == water_instance && q3_lightfilter(t.material_id))
+		return 1.0;
+	return through;
+}
+
 // `anchor`: the light's centre - see caustic_light_anchor. Pass the ray's own far
 // end to work the caustic out where the shadow ray goes (the pt_caustic_anchor 0 way).
 // `light_index`: the light's, -1 for the sun. `photon_share` comes back as the part

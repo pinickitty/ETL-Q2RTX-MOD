@@ -3151,6 +3151,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 #if USE_REF
     memsize += HUNK_SIZE(numfaces, mface_t);
     memsize += HUNK_SIZE(numfaces, byte);       // corner_light_shown
+    memsize += HUNK_SIZE(numfaces, byte);       // q3_lightmapped
     memsize += HUNK_SIZE(L.numweldverts, mvertex_t);
     memsize += HUNK_SIZE(L.numedges, medge_t);
     memsize += HUNK_SIZE(numfaces * 3, msurfedge_t);
@@ -3557,6 +3558,24 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
             for (int t = max(r->firsttri, 0); t < r->firsttri + r->numtris && t < numfaces; t++)
                 bsp->corner_light_shown[t] = 1;
         }
+    }
+
+    /* WHICH FACES HAVE A LIGHTMAP OF THEIR OWN (2026-12-17; vkpt bsp_mesh.c
+       create_poly, TEXTURE_FLAG_Q3_LIGHTMAP; pt_q3_lightfilter). Those whose
+       surface the file gives one, lightmapNum 0 and up - not those the
+       compiler lit at their corners (-3: the models it built into the map,
+       battery's rocks) or not at all. By face, not by shader: one shader can
+       be both, and battery's rock_graynoise has a lightmap on 188 of its
+       surfaces and corners on 24. Foliage is lit at its corners whatever the
+       file says, as the game draws it. */
+    bsp->q3_lightmapped = ALLOC(max(numfaces, 1));
+    for (int k = 0; k < L.numsurfaces; k++) {
+        const q3surfrange_t *r = &L.ranges[k];
+        if ((int)LittleLong(L.surfaces[k].lightmapNum) < 0
+            || (int)LittleLong(L.surfaces[k].surfaceType) == Q3_MST_FOLIAGE)
+            continue;
+        for (int t = max(r->firsttri, 0); t < r->firsttri + r->numtris && t < numfaces; t++)
+            bsp->q3_lightmapped[t] = 1;
     }
 
     // no node or leaf face lists: the path tracers walk bsp->faces, and the

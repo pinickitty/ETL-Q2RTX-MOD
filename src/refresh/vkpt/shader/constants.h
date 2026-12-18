@@ -305,6 +305,15 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // Per entity, from ModelInstance.texture_flags, as TEXTURE_FLAG_Q3_QUAD.
 #define TEXTURE_FLAG_CLOAK           0x00000020
 
+// A QUAKE III OR ENEMY TERRITORY FACE WITH A LIGHTMAP OF ITS OWN (bsp_q3.c WHICH
+// FACES HAVE A LIGHTMAP OF THEIR OWN, bsp_mesh.c create_poly), per face of the
+// world and brush models: one shader can be on faces with a lightmap and on
+// faces the compiler lit at their corners. Seen through 'lightfilter' water such
+// a face keeps its light (pt_q3_lightfilter; path_tracer_rgen.h
+// q3_lightfilter_reached). Never on a model the game draws. Bit 27: free on
+// every face, the Doom 3 eye's bits below stop at 23.
+#define TEXTURE_FLAG_Q3_LIGHTMAP     0x08000000
+
 // A DOOM 3 EYE ("deform eyeBall", models.c d3_eyeball_texcoords), per face of a
 // skinned model: instance_geometry.comp lays the iris on each frame from the
 // posed eye, as Doom 3's R_EyeballDeform did. An eyeball face carries the

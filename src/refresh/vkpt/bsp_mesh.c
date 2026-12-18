@@ -281,6 +281,13 @@ create_poly(
 	if (Q_strHas(texinfo->name, "glocrys_1b") && texinfo->c.value == 0 && (texinfo->c.flags & SURF_TRANS_MASK))
 		texture_flags |= TEXTURE_FLAG_FAST_FLOW;
 
+	// a Quake III or Enemy Territory face with a lightmap of its own (bsp_q3.c
+	// WHICH FACES HAVE A LIGHTMAP OF THEIR OWN): seen through 'lightfilter'
+	// water, it keeps its light (pt_q3_lightfilter)
+	if (bsp->q3_lightmapped && surf >= bsp->faces && surf - bsp->faces < bsp->numfaces
+		&& bsp->q3_lightmapped[surf - bsp->faces])
+		texture_flags |= TEXTURE_FLAG_Q3_LIGHTMAP;
+
 	// a Doom 3 light's fixture glows as its light is lit now (LIVE LIGHTS)
 	if (bsp->d3 && surf->d3light > 0 && surf->d3light <= MAX_D3_LIGHTS)
 		texture_flags |= TEXTURE_FLAG_D3_LIGHT | ((uint32_t)(surf->d3light - 1) << TEXTURE_FLAG_D3_LIGHT_SHIFT);
