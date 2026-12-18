@@ -601,12 +601,14 @@ mip_level_bytes(int wd, int ht, int bpp)
 	return ((size_t)wd * ht * bpp + 3) & ~(size_t)3;
 }
 
-// Staging bytes an image needs: its device size, or a tightly packed max-mip chain
-// if that is bigger.
+static bool image_cpu_mips(const image_t *q_img);
+
+// Staging bytes an image needs: its device size, or a tightly packed chain made on
+// the CPU (image_cpu_mips) if that is bigger.
 static size_t
 image_staging_size(const image_t *q_img, VkDeviceSize device_size)
 {
-	if (!vkpt_image_has_max_mips(q_img))
+	if (!image_cpu_mips(q_img))
 		return device_size;
 
 	int bpp = image_bytes_per_pixel(q_img);
@@ -659,6 +661,154 @@ vkpt_downsample_max(const byte *src, int wd, int ht, byte *dst, int nwd, int nht
 			}
 		}
 	}
+}
+
+/* ENEMY TERRITORY'S COLOUR TEXTURES: MIPS OF THE GAME'S NUMBERS (pt_q3_mips_in_numbers).
+
+   A colour texture is an sRGB image (get_image_format), and the vkCmdBlitImage chain in
+   phase 4 filters an sRGB image as light: each texel of a mip is the mean of the LIGHT
+   of the four above it. The game's GL1 renderer makes its mipmaps on the CPU from the
+   8-bit numbers (R_MipMap: the four added and shifted down by two). A texture with
+   dark gaps between bright parts - roof tiles, rail ties, cobbles - therefore comes out
+   brighter far away here than in the game: on stiglitz_b1, with fix 17 lighting the
+   roofs by their own lightmap, town_roof/roof_c04dm and roof_c02 showed 1.26-1.30 of
+   stock, and a model of the game that only made its mips as light gave the same.
+
+   1 makes such a texture's whole chain here, as a box filter of its numbers rounded to
+   the nearest, and copies it in like a height map's (vkpt_image_has_max_mips). 2 rounds
+   down as R_MipMap does (r_simpleMipMaps 1, the default), three eighths of a number
+   lower each level on average, and the game's r_picmip 1 is one such level more. 0
+   (default) is the blit, as before.
+
+   It applies to the walls' and models' colour maps while Enemy Territory's data is on
+   the path (FS_ETMode): the Quake III shader stages' pictures, the materials' base
+   maps, the 2x pack's and the models' skins. Not to normal, height, roughness or metal
+   maps (not sRGB), not to a material's glow (an emissive map keeps the mean light it
+   gives), not to an upscaled map (upload_scale) and not to other games' textures.
+
+   Only the chain changes. The image is still sRGB, so the sampler's bilinear and
+   anisotropic taps between texels, and the frames DLSS or the denoiser averages, still
+   add up light; on a roof seen edge-on the anisotropic filter takes the mip of the
+   short side and averages the long one itself. So this narrows the gap rather than
+   closing it.
+
+   Read when a texture is made; changing it makes the textures it applies to again
+   (vkpt_image_number_mips_changed), so neither vid_restart nor a map change is needed.
+   The D3D12 renderer builds the same chain (d3d12/textures.c build_chain).
+
+   Here the change is only noted, and looked at when the next frame's textures are made
+   (number_mips_apply): a texture is made again only if the chain it has is not the one
+   it would get now. A map's cfg that sets it with mapcvar changes it twice at every
+   map load - put back, then set - and this way the textures the next map shares with
+   the last keep theirs. Changing it in a running map makes all of that map's colour
+   maps again in one frame, the old ones freed a few frames later: for a moment they
+   are in GPU memory twice. */
+static cvar_t *cvar_pt_q3_mips_in_numbers;
+static byte tex_number_mips[MAX_RIMAGES];   // the setting each texture's chain was made with (0 the blit)
+static bool number_mips_changed;            // the cvar was set since number_mips_apply last looked
+
+bool
+vkpt_image_has_number_mips(const image_t *q_img, int setting)
+{
+	if (setting <= 0 || !FS_ETMode())
+		return false;
+	if (q_img->type != IT_WALL && q_img->type != IT_SKIN)
+		return false;
+	if (!q_img->is_srgb || q_img->pixel_format != PF_R8G8B8A8_UNORM)
+		return false;
+	if (q_img->flags & (IF_NO_MIPMAPS | IF_HEIGHT_MAP | IF_NORMAL_MAP | IF_FAKE_EMISSIVE | IF_VIDEO))
+		return false;
+	// a cut-out's coverage mask is a clone of its colour map and would pass the tests
+	// above: mips of numbers read a half-covered texel as 0.21 through the sRGB view, under
+	// masked_test.h's 0.5, and far trees went see-through (the review of 2026-12-18:
+	// railgun 3's firs, fueldump 3)
+	if (q_img->flags & IF_CUTOUT_MASK)
+		return false;
+	// a material glows with it: vkpt_extract_emissive_texture_info has measured it
+	if (q_img->processing_complete)
+		return false;
+	return vkpt_image_upload_scale(q_img) == 1 && vkpt_image_num_miplevels(q_img) > 1;
+}
+
+// Each texel the mean of the 2x2 texels above it, plus the extra row or column an
+// odd-sized level leaves over at its far edge, as vkpt_downsample_max takes them.
+void
+vkpt_downsample_numbers(const byte *src, int wd, int ht, byte *dst, int nwd, int nht, bool round_down)
+{
+	const int bias4 = round_down ? 0 : 2;
+	for (int y = 0; y < nht; y++)
+	{
+		int y0 = min(y * 2, ht - 1);
+		int y1 = (y == nht - 1) ? ht - 1 : min(y * 2 + 1, ht - 1);
+
+		for (int x = 0; x < nwd; x++)
+		{
+			int x0 = min(x * 2, wd - 1);
+			int x1 = (x == nwd - 1) ? wd - 1 : min(x * 2 + 1, wd - 1);
+			const int n = (y1 - y0 + 1) * (x1 - x0 + 1);
+
+			if (n == 4)
+			{
+				// the usual case, 2 x 2: about four times faster than the loops below
+				const byte *a = src + (y0 * wd + x0) * 4, *b = src + (y1 * wd + x0) * 4;
+				byte *d = dst + (y * nwd + x) * 4;
+				for (int c = 0; c < 4; c++)
+					d[c] = (byte)((a[c] + a[c + 4] + b[c] + b[c + 4] + bias4) >> 2);
+				continue;
+			}
+
+			for (int c = 0; c < 4; c++)
+			{
+				int sum = 0;
+				for (int sy = y0; sy <= y1; sy++)
+					for (int sx = x0; sx <= x1; sx++)
+						sum += src[(sy * wd + sx) * 4 + c];
+				dst[(y * nwd + x) * 4 + c] = (byte)(round_down ? sum / n : (sum + n / 2) / n);
+			}
+		}
+	}
+}
+
+// the setting this texture's chain is made with here: 0 the blit, else 1 or 2
+static int
+image_number_mips(const image_t *q_img)
+{
+	const int setting = cvar_pt_q3_mips_in_numbers ? cvar_pt_q3_mips_in_numbers->integer : 0;
+	return vkpt_image_has_number_mips(q_img, setting) ? setting : 0;
+}
+
+// The chain made on the CPU and copied in whole in phase 3: a height map's maxima or
+// a colour map's numbers. Phase 4 leaves these alone.
+static bool
+image_cpu_mips(const image_t *q_img)
+{
+	return vkpt_image_has_max_mips(q_img) || image_number_mips(q_img) != 0;
+}
+
+void
+vkpt_image_number_mips_changed(cvar_t *self)
+{
+	if (cvar_pt_q3_mips_in_numbers)
+	{
+		// this renderer's: at the next frame's uploads (number_mips_apply)
+		number_mips_changed = true;
+		image_loading_dirty_flag = 1;
+		return;
+	}
+
+	// the D3D12 renderer's (it rewrites a texture in place)
+	int remade = 0;
+	for (int i = 1; i < r_numImages; i++)
+	{
+		image_t *image = r_images + i;
+		// the ones it applies to at any value: their chain is made again with this one
+		if (!image->registration_sequence || !image->pix_data || !vkpt_image_has_number_mips(image, 1))
+			continue;
+		IMG_PixelsEdited(image);
+		remade++;
+	}
+	if (remade)
+		Com_Printf("%s %s: %d texture%s made again\n", self->name, self->string, remade, remade == 1 ? "" : "s");
 }
 
 
@@ -1089,6 +1239,7 @@ image_t *vkpt_alpha_mask_texture(image_t *image, int func)
 	image_t *mask = IMG_Clone(image, mask_name);
 	if (mask == R_NOTEXTURE || !mask->pix_data)
 		return NULL;
+	mask->flags |= IF_CUTOUT_MASK;
 
 	bool any_kept = false;
 	byte *pixel = mask->pix_data;
@@ -1163,6 +1314,7 @@ image_t *vkpt_colour_mask_texture(image_t *image, int threshold)
 	image_t *mask = IMG_Clone(image, mask_name);
 	if (mask == R_NOTEXTURE || !mask->pix_data)
 		return NULL;
+	mask->flags |= IF_CUTOUT_MASK;
 
 	bool any_kept = false;
 	byte *pixel = mask->pix_data;
@@ -2136,6 +2288,11 @@ vkpt_textures_initialize()
 
 	create_invalid_texture();
 
+	// Enemy Territory's colour maps with mips of numbers (vkpt_image_has_number_mips);
+	// the D3D12 renderer asks for the same cvar
+	cvar_pt_q3_mips_in_numbers = Cvar_Get("pt_q3_mips_in_numbers", "0", 0);
+	cvar_pt_q3_mips_in_numbers->changed = vkpt_image_number_mips_changed;
+
 	VkSamplerCreateInfo sampler_info = {
 		.sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
 		.magFilter               = VK_FILTER_LINEAR,
@@ -2433,6 +2590,9 @@ VkResult
 vkpt_textures_destroy()
 {
 	destroy_tex_images();
+	// (the cvar's callback is the D3D12 renderer's too: it tells them apart by this)
+	cvar_pt_q3_mips_in_numbers = NULL;
+	number_mips_changed = false;
 	vkDestroyDescriptorSetLayout(qvk.device, qvk.desc_set_layout_textures, NULL);
 	vkDestroyDescriptorPool(qvk.device, desc_pool_textures, NULL);
 
@@ -2475,12 +2635,40 @@ static VkFormat get_image_format(image_t *q_img)
 	return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+// pt_q3_mips_in_numbers was set (vkpt_image_number_mips_changed): the textures whose
+// chain is not the one they would get now leave their slots, and the uploads that
+// follow make them again from the same pixels.
+static void
+number_mips_apply(void)
+{
+	if (!number_mips_changed)
+		return;
+	number_mips_changed = false;
+
+	int remade = 0;
+	for (int i = 1; i < r_numImages; i++)
+	{
+		const image_t *image = r_images + i;
+		if (!tex_images[i] || !image->registration_sequence || !image->pix_data)
+			continue;
+		if (tex_number_mips[i] == image_number_mips(image))
+			continue;
+		retire_texture(i);
+		remade++;
+	}
+	if (remade)
+		Com_Printf("pt_q3_mips_in_numbers %d: %d texture%s made again\n",
+			cvar_pt_q3_mips_in_numbers->integer, remade, remade == 1 ? "" : "s");
+}
+
 VkResult
 vkpt_textures_end_registration()
 {
 	if(!image_loading_dirty_flag)
 		return VK_SUCCESS;
 	image_loading_dirty_flag = 0;
+
+	number_mips_apply();
 
 	// a map load's: one line, to compare with the D3D12 renderer's (make_pending_textures)
 	const unsigned textures_start = Sys_Milliseconds();
@@ -2696,11 +2884,15 @@ vkpt_textures_end_registration()
 		} };
 		uint32_t num_regions = 1;
 
-		// Height maps: every level comes from here, max-filtered (see vkpt_image_has_max_mips).
+		// Height maps: every level comes from here, max-filtered (see vkpt_image_has_max_mips);
+		// an Enemy Territory colour map with pt_q3_mips_in_numbers, from its numbers.
 		// Levels are built in system memory - the staging buffer is write-combined and
 		// slow to read back - and each is copied in as its own region.
-		bool max_mips = vkpt_image_has_max_mips(q_img);
-		if (max_mips)
+		const bool max_mips = vkpt_image_has_max_mips(q_img);
+		const int number_mips = max_mips ? 0 : image_number_mips(q_img);
+		const bool cpu_mips = max_mips || number_mips != 0;
+		tex_number_mips[i] = (byte)number_mips;
+		if (cpu_mips)
 		{
 			assert(num_mip_levels <= (int)q_countof(cpy_info));
 			int lwd = wd, lht = ht;
@@ -2717,7 +2909,10 @@ vkpt_textures_end_registration()
 				int nht = (lht > 1) ? (lht >> 1) : lht;
 				byte *level = scratch[(mip - 1) & 1];
 
-				vkpt_downsample_max(prev_level, lwd, lht, level, nwd, nht, bytes_per_pixel);
+				if (max_mips)
+					vkpt_downsample_max(prev_level, lwd, lht, level, nwd, nht, bytes_per_pixel);
+				else
+					vkpt_downsample_numbers(prev_level, lwd, lht, level, nwd, nht, number_mips == 2);
 
 				level_offset += mip_level_bytes(lwd, lht, bytes_per_pixel);
 				memcpy(staging_buffer + level_offset, level, (size_t)nwd * nht * bytes_per_pixel);
@@ -2747,17 +2942,17 @@ vkpt_textures_end_registration()
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, num_regions, cpy_info);
 
 		// Transition mip 0 to VK_IMAGE_LAYOUT_GENERAL for use in the next command list.
-		// A height map's chain is complete already, so all of it goes straight to
+		// A chain made above is complete already, so all of it goes straight to
 		// shader reads and phase 4 leaves it alone.
 
 		subresource_range.baseMipLevel = 0;
-		subresource_range.levelCount = max_mips ? num_mip_levels : 1;
+		subresource_range.levelCount = cpu_mips ? num_mip_levels : 1;
 
 		IMAGE_BARRIER(cmd_buf,
 			.image = tex_images[i],
 			.subresourceRange = subresource_range,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-			.dstAccessMask = max_mips ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+			.dstAccessMask = cpu_mips ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT,
 			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL
 		);
@@ -2793,8 +2988,9 @@ vkpt_textures_end_registration()
 			.layerCount = 1
 		};
 
-		// Height maps uploaded their whole max-filtered chain in phase 3.
-		if (vkpt_image_has_max_mips(q_img))
+		// Height maps uploaded their whole max-filtered chain in phase 3, and colour
+		// maps with mips of numbers theirs.
+		if (image_cpu_mips(q_img))
 			continue;
 
 		bool normalize = (q_img->flags & IF_NORMAL_MAP) && !q_img->is_srgb;

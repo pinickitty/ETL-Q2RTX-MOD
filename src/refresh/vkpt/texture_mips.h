@@ -34,3 +34,17 @@ bool vkpt_image_has_max_mips(const image_t *q_img);
 
 // one level of that chain, `src` wd x ht into `dst` nwd x nht, `bpp` 4 or 2
 void vkpt_downsample_max(const byte *src, int wd, int ht, byte *dst, int nwd, int nht, int bpp);
+
+/* ENEMY TERRITORY'S COLOUR TEXTURES WITH MIPS OF NUMBERS (pt_q3_mips_in_numbers, see
+   textures.c). (setting) is the cvar's value, passed in by the renderer (both use the
+   same cvar): 0 the linear chain, 1 a box filter of the 8-bit numbers rounded to the
+   nearest, 2 rounded down as the game's R_MipMap does. Whether this image gets it: */
+bool vkpt_image_has_number_mips(const image_t *q_img, int setting);
+
+// one level of that chain, RGBA8, `src` wd x ht into `dst` nwd x nht; (round_down) for 2
+void vkpt_downsample_numbers(const byte *src, int wd, int ht, byte *dst, int nwd, int nht, bool round_down);
+
+// pt_q3_mips_in_numbers' change callback, the same for both renderers: the textures
+// it applies to are made again in their slots - Vulkan's at the next frame's uploads,
+// and only those whose chain would differ; D3D12's at once (IMG_PixelsEdited)
+void vkpt_image_number_mips_changed(cvar_t *self);

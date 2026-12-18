@@ -770,6 +770,7 @@ typedef enum {
     IF_SRC_MASK     = (0x3 << 16),
 
     IF_VIDEO        = (1 << 18), // a cinematic frame: SDR video, given its own SDR->HDR curve (ui_hdr_video_gamma)
+    IF_CUTOUT_MASK  = (1 << 19), // a cut-out's coverage mask (vkpt_alpha_mask_texture, vkpt_colour_mask_texture): its mips stay as made by the blit
 } imageflags_t;
 
 // Shift amount for storing fake emissive synthesis threshold

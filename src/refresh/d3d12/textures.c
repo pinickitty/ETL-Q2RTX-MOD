@@ -45,6 +45,7 @@ static ID3D12Resource   *sampler_table;     // MAX_RIMAGES bytes, a UAV (storage
 
 static cvar_t *pt_nearest, *pt_bilerp_chars, *pt_bilerp_pics;
 static cvar_t *d3d12_texture_threads;
+static cvar_t *pt_q3_mips_in_numbers;
 
 static void sampler_settings_changed(cvar_t *self)
 {
@@ -137,6 +138,10 @@ bool d3d12_textures_init(void)
     // the map-load mip chain workers (make_pending_textures): 0 every logical
     // processor, 1 the main thread alone, as before 11-06 - an A/B, not saved
     d3d12_texture_threads = Cvar_Get("d3d12_texture_threads", "0", 0);
+    // Enemy Territory's colour maps with mips of numbers: vkpt's cvar and callback
+    // (vkpt/textures.c vkpt_image_has_number_mips)
+    pt_q3_mips_in_numbers = Cvar_Get("pt_q3_mips_in_numbers", "0", 0);
+    pt_q3_mips_in_numbers->changed = vkpt_image_number_mips_changed;
 
     create_samplers();
     D3D12_DESCRIPTOR_HEAP_DESC hd = { 0 };
@@ -320,6 +325,8 @@ static DXGI_FORMAT image_format(const image_t *image, int *bytes_per_pixel)
      pix_data keeps what was loaded (materials read it);
    - a material's rough_scale / metal_scale / emissive_scale (vkpt_image_upload_scale):
      level 0 is pix_data with every texel an N x N block, pix_data again as loaded;
+   - an Enemy Territory colour map with pt_q3_mips_in_numbers (vkpt_image_has_number_mips):
+     vkpt's box filter of the 8-bit numbers, vkpt_downsample_numbers;
    - everything else: the linear blit chain (mipgen.c), filtered in linear light for
      sRGB images.
    build_chain makes all of it but level 0 as loaded into one buffer, level after level,
@@ -328,6 +335,7 @@ static DXGI_FORMAT image_format(const image_t *image, int *bytes_per_pixel)
 typedef struct {
     int     w, h, bpp, levels;
     bool    max_mips, normalize, srgb;
+    int     number_mips;    // pt_q3_mips_in_numbers' value the chain is made with, or 0
     int     scale;          // vkpt_image_upload_scale: w x h is pix_data's size times this
     bool    own0;           // level 0 is made (renormalised or upscaled), first in the chain buffer
 } chain_t;
@@ -342,6 +350,8 @@ static bool chain_of(const image_t *image, chain_t *c)
         return false;
     c->levels = vkpt_image_num_miplevels(image);
     c->max_mips = vkpt_image_has_max_mips(image);
+    c->number_mips = !c->max_mips && vkpt_image_has_number_mips(image, pt_q3_mips_in_numbers->integer)
+                   ? pt_q3_mips_in_numbers->integer : 0;
     c->normalize = !c->max_mips && (image->flags & IF_NORMAL_MAP) && !image->is_srgb && c->bpp == 4;
     c->srgb = image->is_srgb && c->bpp == 4;
     c->own0 = c->normalize || c->scale > 1;
@@ -387,6 +397,8 @@ static void build_chain(const image_t *image, const chain_t *c, uint8_t *out)
                                       c->scale >> mip, out);
         else if (c->max_mips)
             vkpt_downsample_max(level, lw, lh, out, nw, nh, c->bpp);
+        else if (c->number_mips)
+            vkpt_downsample_numbers(level, lw, lh, out, nw, nh, c->number_mips == 2);
         else
             d3d12_mip_downsample(level, lw, lh, out, nw, nh, c->bpp, c->srgb);
         level = out;
