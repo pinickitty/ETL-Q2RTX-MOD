@@ -169,6 +169,9 @@ void MAT_Init()
 	// "mapcvar" sets nothing it does not know, and maps/et.cfg runs before the
 	// first map's materials are made - THE LIGHT ITS COMPILER CAST)
 	Cvar_Get("pt_q3_surfacelight", "1", 0);
+	// the same for the added env stage of a floor (q3stages.c, map_et_env_added), read when
+	// the map's programs are built
+	Cvar_Get("map_et_env_added", "0", 0);
 	// ... and how strong it is, from the map's own lightmaps (bsp_mesh.c A
 	// SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT), likewise
 	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);
