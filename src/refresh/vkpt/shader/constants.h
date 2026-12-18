@@ -482,6 +482,13 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // bounce, so the test never passed and RR got the floor's guides under every splat.
 #define REFLECTED_ALBEDO_BLOOD_BIAS 3.0
 
+// pt_q3_split_in_numbers: the same channel holds a see-through Quake III layer's alpha
+// below zero, -(2 + alpha), -3..-2. Every test on it reads from 1 up (the Fresnel weight
+// at 1..2, blood at 3..4) and the per-frame clear is 0, so to all of them such a pixel
+// is one with nothing recorded, as it was: its guides do not change. rgba16f resolves
+// steps of 1/512 there.
+#define REFLECTED_ALBEDO_Q3_SPLIT_BIAS 2.0
+
 // DLSS_RESPONSIVITY between primary_rays.rgen and checkerboard_interleave.comp (DLSS
 // split fields only). primary_rays writes field 0's PRIMARY surface verdict there:
 // the responsivity it wants (0..1, pt_dlss_animated_responsive), plus this bias when

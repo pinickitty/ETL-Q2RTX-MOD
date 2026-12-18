@@ -93,6 +93,9 @@ right before this shader is invoked, see function `vkpt_interleave`.
 #define VERTEX_BUFFER_DESC_SET_IDX 2
 #define VERTEX_READONLY 1
 #include "vertex_buffer.h"
+// (the map's fog as the picture was composed with it: pt_q3_split_in_numbers, below)
+#include "brdf.glsl"
+#include "q3_compose.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -341,6 +344,112 @@ float reflection_light_share(ivec2 opos, float fallback)
     return (r2 + t2 > 1e-8) ? r2 / (r2 + t2) : fallback;
 }
 
+// a see-through Quake III layer's alpha, as primary_rays.rgen parks it (constants.h
+// REFLECTED_ALBEDO_Q3_SPLIT_BIAS), or -1 where the channel holds none
+float q3_split_alpha(float encoded)
+{
+    return (encoded <= -REFLECTED_ALBEDO_Q3_SPLIT_BIAS)
+        ? clamp(-encoded - REFLECTED_ALBEDO_Q3_SPLIT_BIAS, 0.0, 1.0) : -1.0;
+}
+
+/* pt_q3_split_in_numbers (global_ubo.h): A SEE-THROUGH LAYER PUT TOGETHER WITH WHAT IS
+   BEHIND IT AS THE GAME DOES. Field 0 is the layer at its alpha a, field 1 what is
+   behind it at 1 - a, and the two were summed as light. The game blends the layer over
+   what is behind it in the screen's numbers: with A the layer and B what is behind, as
+   light, and W full light,
+       W x decode(a x encode(A / W) + (1 - a) x encode(B / W))
+   which is never more than a x A + (1 - a) x B (decode is convex), and is less where a
+   bright layer lies over a dark background: fueldump's ice over its riverbed.
+
+   The fields hold raw samples, for Ray Reconstruction to clean up after, and the blend
+   bends: done sample by sample it would change how bright the mean is. So A and B are
+   the means round about - every pixel in the 5 x 5 round this one whose field 0 holds
+   such a split, A = (sum of field 0) / (sum of their alphas), B = (sum of field 1) /
+   (sum of 1 - their alphas), each sample held to eight times full light as
+   compositing.comp holds them - and what comes back is the ratio of the blend to the sum
+   as light, per colour, worked out from those means at this pixel's own alpha. The
+   caller multiplies the pixel's own sum by it: the noise and the texture's detail ride
+   through it as they are. Light over full light (the sun on the layer, a gun's flash)
+   is not clipped as the game would clip it: what is over W adds as light. 1 where
+   there is nothing to blend.
+
+   THE MAP'S FOG OVER THE WHOLE MAP (pt_fog_q3_exact; q3_compose.glsl q3_compose_fog).
+   Compositing laid it over field 0 whole, in the screen's numbers, not by the layer's
+   alpha: that share of field 0 is the fog, not the layer x its alpha, and field 0 over
+   the alpha is then not the layer. Blended again by the alpha the fog itself would come
+   out darker than it is - the sheet's shape cut dark into it, at an alpha of a half to
+   under half the fog's light where the fog is whole. So by as much as the fog covers
+   the layer here the sum is left as it was: all of it where the fog is whole, where it
+   is the fog and right, and between the two near what the game shows (the blend under
+   the fog, then the fog over it). etl_warbell's blue rock and pond and etl_bergen's sea
+   are such sheets in such a fog. */
+vec3 q3_split_in_numbers(ivec2 p, float alpha)
+{
+    float white = global_ubo.pt_maxlight * STORAGE_SCALE_HDR;
+    if (!(white > 0.0) || alpha <= 1.0 / 256.0 || alpha >= 255.0 / 256.0)
+        return vec3(1.0);
+
+    vec3 sum_layer = vec3(0.0);
+    vec3 sum_behind = vec3(0.0);
+    float sum_a = 0.0;
+    float sum_1_a = 0.0;
+    for(int oy = -2; oy <= 2; oy++)
+    {
+        for(int ox = -2; ox <= 2; ox++)
+        {
+            ivec2 q = p + ivec2(ox, oy);
+            if(q.x < 0 || q.y < 0 || q.x >= global_ubo.width || q.y >= global_ubo.height)
+                continue;
+            // half-resolution fields: a row not traced this frame borrows its neighbour's
+            if(!PT_FIELD_ROW_TRACED(global_ubo, q.y))
+                q.y = (q.y + 1 < global_ubo.height) ? q.y + 1 : q.y - 1;
+
+            vec4 c_a = imageLoad(IMG_ASVGF_COLOR, q);
+            if(bitCount(int(c_a.a) & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
+                continue;
+            float a_q = q3_split_alpha(imageLoad(IMG_PT_REFLECTED_ALBEDO, q).a);
+            if(a_q < 0.0)
+                continue;
+            vec3 c_b = imageLoad(IMG_ASVGF_COLOR, q + ivec2(global_ubo.pt_field_offset, 0)).rgb;
+            // (NaN and Inf fail the comparisons and are left out)
+            if(!(all(greaterThanEqual(c_a.rgb, vec3(-1e6))) && all(lessThan(c_a.rgb, vec3(1e6)))
+                && all(greaterThanEqual(c_b, vec3(-1e6))) && all(lessThan(c_b, vec3(1e6)))))
+                continue;
+            sum_layer += clamp(c_a.rgb, vec3(0.0), vec3(8.0 * white));
+            sum_behind += clamp(c_b, vec3(0.0), vec3(8.0 * white));
+            sum_a += a_q;
+            sum_1_a += 1.0 - a_q;
+        }
+    }
+    if(!(sum_a > 1e-3) || !(sum_1_a > 1e-3))
+        return vec3(1.0);
+
+    vec3 layer = sum_layer / (sum_a * white);
+    vec3 behind = sum_behind / (sum_1_a * white);
+    vec3 layer_in = min(layer, vec3(1.0));
+    vec3 behind_in = min(behind, vec3(1.0));
+    vec3 blended = srgb_to_linear(alpha * linear_to_srgb(layer_in) + (1.0 - alpha) * linear_to_srgb(behind_in))
+        + alpha * (layer - layer_in) + (1.0 - alpha) * (behind - behind_in);
+    vec3 as_light = alpha * layer + (1.0 - alpha) * behind;
+    vec3 ratio;
+    for(int c = 0; c < 3; c++)
+        ratio[c] = (as_light[c] > 1e-6) ? clamp(blended[c] / as_light[c], 0.0, 1.0) : 1.0;
+
+    // the map's fog over field 0, as compositing.comp found it (q3_compose_fog)
+    if(q3_fog_exact_on())
+    {
+        float fog_depth = imageLoad(IMG_PT_VIEW_DEPTH_A, p).x;
+        vec3 fog_dir = imageLoad(IMG_PT_VIEW_DIRECTION, p).xyz;
+        if(fog_depth >= 0.0 && dot(fog_dir, fog_dir) > 0.0)
+        {
+            vec3 fog_color;
+            float fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
+            ratio = mix(ratio, vec3(1.0), clamp(fog_f, 0.0, 1.0));
+        }
+    }
+    return ratio;
+}
+
 void combine_fullres_fields(ivec2 opos)
 {
     ivec2 p_reflect = opos;
@@ -398,6 +507,10 @@ void combine_fullres_fields(ivec2 opos)
        that ghosts even up close. Take field 0 for the guides, depth and motion, and hand
        field 1 over through the reflection inputs, which is what they are for. */
     bool camera_fields = false;
+    // pt_q3_split_in_numbers: a see-through Quake III layer's split put together in the
+    // screen's numbers, and what its sum as light was multiplied by for that
+    bool q3_in_numbers = false;
+    vec3 q3_ratio = vec3(1.0);
 
     if(paths_split)
     {
@@ -430,6 +543,18 @@ void combine_fullres_fields(ivec2 opos)
         fresnel_weight = have_fresnel ? clamp(fresnel_encoded - 1.0, 0.0, 1.0) : 0.0;
         fresnel_split = have_fresnel;
         glass_split = split_was_glass;
+
+        /* pt_q3_split_in_numbers (global_ubo.h): a see-through Quake III layer's alpha
+           rides the same channel below zero, which every test above reads as nothing
+           recorded - its guides are what they were. Only the colour changes
+           (q3_split_in_numbers), and the colour-before-transparency guide with it. */
+        float q3_alpha = (global_ubo.pt_q3_split_in_numbers != 0) ? q3_split_alpha(fresnel_encoded) : -1.0;
+        if(q3_alpha >= 0.0)
+        {
+            q3_in_numbers = true;
+            q3_ratio = q3_split_in_numbers(p_reflect, q3_alpha);
+            color *= q3_ratio;
+        }
 
         if(guide_field == 2)
             reflection_is_primary = true;
@@ -658,7 +783,11 @@ void combine_fullres_fields(ivec2 opos)
     // with what was written to IMG_FLAT_COLOR above.
     vec4 bt_reflect = imageLoad(IMG_PT_BEFORE_TRANSPARENT, p_reflect);
     vec4 bt_refract = paths_split ? imageLoad(IMG_PT_BEFORE_TRANSPARENT, p_refract) : vec4(0);
-    imageStore(IMG_DLSS_BEFORE_TRANSPARENT, opos, vec4(bt_reflect.rgb + bt_refract.rgb, 0));
+    vec3 bt_color = bt_reflect.rgb + bt_refract.rgb;
+    // (pt_q3_split_in_numbers: as the colour was, or RR would read the change as a veil)
+    if(q3_in_numbers)
+        bt_color *= q3_ratio;
+    imageStore(IMG_DLSS_BEFORE_TRANSPARENT, opos, vec4(bt_color, 0));
 
     /* DLSS 5's control mask (pt_dlss5_volumetric). Compositing left each field's share of
        scene light - as opposed to fog and transparencies - in the alpha of

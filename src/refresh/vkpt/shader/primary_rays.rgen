@@ -301,6 +301,39 @@ bool program_pass_surface(uint material_id)
 		|| (STAINED_GLASS_CODE && (light_buffer.material_table[(material_id & MATERIAL_INDEX_MASK)
 			* MATERIAL_UINTS + 10] & 0x10000u) != 0u);   // minfo.stained_glass (vertex_buffer.h)
 }
+
+/* pt_q3_split_in_numbers (global_ubo.h): whether a see-through Quake III program's
+   alpha is a COVERAGE the game blends by - a layer laid over what is behind it by its
+   alpha (a blend stage: q3shader.c classify_blend's Q3BLEND_BLEND) - with no glow of
+   its own here. Only then are its two fields the layer and what is behind it, as the
+   game blends them. A filter's alpha is what it lets through, which already shows as
+   the game shows it; a sheet shown as it is (q3stages.c A SEE-THROUGH SHEET AS IT IS)
+   or by its corners' light is glow, already weighted by its alpha on both fields. */
+bool q3_split_by_coverage(uint material_id, vec3 emissive)
+{
+	if (any(greaterThan(emissive, vec3(0))))
+		return false;
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return false;
+	uint base = prog - 1u;
+	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
+	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		if (((info.x >> 16) & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT | Q3P_STAGE_LIGHTMAP)) != 0u)
+			continue;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		if ((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
+			|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)
+			|| (src_f == Q3P_BF_ONE && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA))
+			return true;
+	}
+	return false;
+}
+
 bool decal_flag(uint tint, uint flag) { return (tint & flag) == 0u; }
 
 // the mip of a decal's map, its footprint being in map widths per pixel at 1 x 1 texel
@@ -2129,6 +2162,19 @@ main()
 			{
 				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
 				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos, vec4(reflected_albedo, REFLECTED_ALBEDO_BLOOD_BIAS + triangle.alpha));
+			}
+			/* pt_q3_split_in_numbers (global_ubo.h): a see-through Quake III layer the
+			   game blends by its coverage (q3_split_by_coverage). Its alpha rides the
+			   same channel, below zero (REFLECTED_ALBEDO_Q3_SPLIT_BIAS), and the combine
+			   pass puts the two fields together in the screen's numbers. q3_surface_alpha
+			   is the program's: only a program's alpha is in it (get_material). */
+			else if (global_ubo.pt_q3_split_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
+			    && q3_surface_alpha >= 0.0 && !is_blood(triangle.material_id)
+			    && q3_split_by_coverage(triangle.material_id, primary_emissive))
+			{
+				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
+				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
+					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + triangle.alpha)));
 			}
 		}
 		else
