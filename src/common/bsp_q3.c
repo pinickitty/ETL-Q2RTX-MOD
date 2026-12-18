@@ -3041,6 +3041,135 @@ static bool brush_contains_point(const q3load_t *L, int b, const vec3_t p)
     return ns > 0;
 }
 
+#if USE_REF
+/*
+A SKY ROOM COPIED OUT PAST THE SKY (2026-12-18; vkpt cameras.c, pt_q3_sky_room).
+
+q3map2's "_skybox" entity stands in a small closed room of the map - hills
+under a sky of their own - and the compiler copies every surface of that room
+out round the map's origin, "_scale" times over (64 unless the mapper says),
+into every leaf that holds sky. The game draws the copies over its sky like
+any surface in a leaf it sees: capuzzo's mountains round the horizon, its room
+128 times over. The path tracer's rays stopped on the sky brush in front of
+them and showed the plain sky there, brighter than the hills: all of the 2 to
+4% capuzzo's views 0, 1 and 4 came out over the game's, and half of view 3's
+10% (it sees them through a window's pane).
+
+The entity is gone from the file. What is left are the copies, and no other
+surface is like them: each is in every leaf that holds sky and in no other
+leaf, and each is the room's surface it was made from - the same shader, kind
+and counts - moved and scaled: copy = (room - origin) x scale. So the room's
+origin and scale come back from a copy that is not sky and its room surface,
+checked at every corner. A room the entity turned ("angle") is not found, and
+the map keeps its plain sky. The room is still in the map, and is what the
+renderer traces: the eye at E sees the copies where the eye at origin + E /
+scale sees the room.
+*/
+static void find_sky_room(const q3load_t *L, bsp_t *bsp)
+{
+    Vector4Clear(bsp->q3_sky_room);
+    if (!L->nummodels || !L->numleafs || !L->numsurfaces)
+        return;
+
+    const int fs = LittleLong(L->models[0].firstSurface), ns = LittleLong(L->models[0].numSurfaces);
+    if (fs < 0 || ns <= 0 || fs + ns > L->numsurfaces)
+        return;
+
+    // per surface: how many leaves hold it, and how many of them hold sky
+    int *refs = Z_Mallocz(sizeof(int) * L->numsurfaces * 2);
+    int *skyrefs = refs + L->numsurfaces;
+    int skyleaves = 0;
+
+    for (int i = 0; i < L->numleafs; i++) {
+        const int first = LittleLong(L->leafs[i].firstLeafSurface), num = LittleLong(L->leafs[i].numLeafSurfaces);
+        if (first < 0 || num <= 0 || first + num > L->numleafsurfaces)
+            continue;
+        bool sky = false;
+        for (int k = first; k < first + num && !sky; k++) {
+            const int s = LittleLong(L->leafsurfaces[k]);
+            if (s < 0 || s >= L->numsurfaces)
+                continue;
+            const int sh = LittleLong(L->surfaces[s].shaderNum);
+            sky = sh >= 0 && sh < L->numshaders && (LittleLong(L->shaders[sh].surfaceFlags) & Q3_SURF_SKY);
+        }
+        skyleaves += sky;
+        for (int k = first; k < first + num; k++) {
+            const int s = LittleLong(L->leafsurfaces[k]);
+            if (s >= 0 && s < L->numsurfaces) {
+                refs[s]++;
+                skyrefs[s] += sky;
+            }
+        }
+    }
+
+    int copies = 0;
+    float scale = 0;
+    vec3_t origin = { 0, 0, 0 };
+
+    for (int c = fs; c < fs + ns && skyleaves >= 2; c++) {
+        if (refs[c] != skyleaves || skyrefs[c] != skyleaves)
+            continue;
+        copies++;
+        if (scale > 0)
+            continue;   // (found: the rest are only counted)
+
+        const q3dsurface_t *cs = &L->surfaces[c];
+        const int sh = LittleLong(cs->shaderNum), type = LittleLong(cs->surfaceType);
+        const int cv = LittleLong(cs->firstVert), nv = LittleLong(cs->numVerts), ni = LittleLong(cs->numIndexes);
+        if (sh < 0 || sh >= L->numshaders || (LittleLong(L->shaders[sh].surfaceFlags) & Q3_SURF_SKY))
+            continue;   // (a sky wall of the room: flat, and its scale cannot be read on every axis)
+        if (type == Q3_MST_FLARE || nv < 3 || cv < 0 || cv + nv > L->numverts)
+            continue;
+
+        vec3_t cmins, cmaxs;
+        ClearBounds(cmins, cmaxs);
+        for (int k = 0; k < nv; k++)
+            AddPointToBounds(L->verts[cv + k].xyz, cmins, cmaxs);
+
+        for (int o = fs; o < fs + ns && scale <= 0; o++) {
+            const q3dsurface_t *os = &L->surfaces[o];
+            const int ov = LittleLong(os->firstVert);
+            if (o == c || refs[o] >= skyleaves || LittleLong(os->shaderNum) != sh || LittleLong(os->surfaceType) != type
+                || LittleLong(os->numVerts) != nv || LittleLong(os->numIndexes) != ni || ov < 0 || ov + nv > L->numverts)
+                continue;
+
+            vec3_t omins, omaxs, s3;
+            ClearBounds(omins, omaxs);
+            for (int k = 0; k < nv; k++)
+                AddPointToBounds(L->verts[ov + k].xyz, omins, omaxs);
+            bool ok = true;
+            for (int a = 0; a < 3 && ok; a++) {
+                ok = omaxs[a] - omins[a] > 0.5f;
+                s3[a] = ok ? (cmaxs[a] - cmins[a]) / (omaxs[a] - omins[a]) : 0;
+            }
+            const float s = (s3[0] + s3[1] + s3[2]) / 3;
+            if (!ok || s <= 1.0f || fabsf(s3[0] - s) > s * 1e-3f || fabsf(s3[1] - s) > s * 1e-3f || fabsf(s3[2] - s) > s * 1e-3f)
+                continue;
+
+            // the origin from the first corner, then every corner checked against it
+            vec3_t at;
+            for (int a = 0; a < 3; a++)
+                at[a] = L->verts[ov].xyz[a] - L->verts[cv].xyz[a] / s;
+            for (int k = 0; k < nv && ok; k++)
+                for (int a = 0; a < 3 && ok; a++)
+                    ok = fabsf((L->verts[ov + k].xyz[a] - at[a]) * s - L->verts[cv + k].xyz[a]) <= 1.0f + s * 0.01f;
+            if (!ok)
+                continue;
+            scale = s;
+            VectorCopy(at, origin);
+        }
+    }
+    Z_Free(refs);
+
+    if (scale <= 0)
+        return;
+    VectorCopy(origin, bsp->q3_sky_room);
+    bsp->q3_sky_room[3] = scale;
+    Com_Printf("%s map: a sky room %g times over round %.0f %.0f %.0f, %d of its surfaces copied out past the sky (pt_q3_sky_room)\n",
+               bsp->et ? "Enemy Territory" : "Quake III", scale, origin[0], origin[1], origin[2], copies);
+}
+#endif
+
 int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 {
     q3load_t L;
@@ -3577,6 +3706,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         for (int t = max(r->firsttri, 0); t < r->firsttri + r->numtris && t < numfaces; t++)
             bsp->q3_lightmapped[t] = 1;
     }
+
+    // the room q3map2 copied out past the sky, if the map has one (A SKY ROOM COPIED OUT PAST THE SKY)
+    find_sky_room(&L, bsp);
 
     // no node or leaf face lists: the path tracers walk bsp->faces, and the
     // classic renderers do not draw Quake III maps

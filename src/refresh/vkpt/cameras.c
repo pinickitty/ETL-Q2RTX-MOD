@@ -218,6 +218,35 @@ void vkpt_cameras_sky_portal(float out[4])
 	out[3] = 1.f;
 }
 
+/* A QUAKE III SKY ROOM (2026-12-18; common bsp_q3.c A SKY ROOM COPIED OUT PAST
+   THE SKY). q3map2's "_skybox": the compiler copied a small room of the map out
+   round the map's origin, `scale` times over, and the game draws those copies
+   where its sky is - capuzzo's mountains. Scaled about a point, the copy is
+   exactly what the room is seen as from there: the eye at E sees the copies
+   where the eye at origin + E / scale sees the room, and a ray from P the same
+   from origin + P / scale. So the sky portal's trace (primary_rays.rgen) is
+   made from that point, which goes with the eye, and the rays through panes,
+   water and mirrors that meet the sky are made over in the room the same way
+   (reflect_refract.rgen, q3_sky_room: xyz the origin, w 1 / scale). A sky
+   portal of the map's own (props_skyportal, above) comes first.
+   pt_q3_sky_room 1 = shown, live; 0 = the plain sky, as before. */
+static vec4_t   sky_room;
+static cvar_t   *cvar_pt_q3_sky_room;
+
+void vkpt_cameras_sky_room(const float eye[3], float portal[4], float room[4])
+{
+	if (!cvar_pt_q3_sky_room)
+		cvar_pt_q3_sky_room = Cvar_Get("pt_q3_sky_room", "0", 0);
+	room[0] = room[1] = room[2] = room[3] = 0.f;
+	if (sky_room[3] <= 1.f || !cvar_pt_q3_sky_room->integer || portal[3] > 0.f)
+		return;
+	const float inv = 1.f / sky_room[3];
+	VectorMA(sky_room, inv, eye, portal);
+	portal[3] = 1.f;
+	VectorCopy(sky_room, room);
+	room[3] = inv;
+}
+
 void vkpt_cameras_load_q3(bsp_mesh_t* wm, const bsp_t* bsp)
 {
 	const char  *data;
@@ -225,6 +254,7 @@ void vkpt_cameras_load_q3(bsp_mesh_t* wm, const bsp_t* bsp)
 	int         count = 0, max = 0;
 
 	sky_portal_found = false;
+	Vector4Copy(bsp->q3_sky_room, sky_room);
 	if (!bsp->q3 || !bsp->entitystring)
 		return;
 

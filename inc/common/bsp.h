@@ -474,6 +474,10 @@ typedef struct bsp_s {
     // floodlight alone, its colour (brightest channel 1) and its intensity
     vec3_t          q3_addlight, q3_flood_rgb;
     float           q3_floodlight;
+    // its sky room (bsp_q3.c A SKY ROOM COPIED OUT PAST THE SKY): xyz the room's
+    // origin, w how many times over the compiler copied it out round the map's
+    // own origin (q3map2's _skybox, "_scale"); w 0 = the map has none
+    vec4_t          q3_sky_room;
     bool            q1;             // transcoded from a Quake 1 BSP 29 / BSP2 (bsp_q1.c)
     q1bsp_t         *q1d;           // its clip hulls and textures
     bool            d3;             // a Doom 3 map's .proc, for drawing (bsp_d3.c)

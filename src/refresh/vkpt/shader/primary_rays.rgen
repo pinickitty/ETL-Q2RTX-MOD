@@ -1514,7 +1514,9 @@ main()
 	   the sky), which goes over to the portal after them, and the motion vector
 	   and depth are the sky's: what is seen there turns with the eye and never
 	   moves with it. The program pass (below) sees the portal's surface, so a
-	   program on it is run there. */
+	   program on it is run there. A Quake III sky room (q3map2's _skybox,
+	   pt_q3_sky_room) is seen the same way, from the point cameras.c moves with
+	   the eye. */
 	bool sky_portal = false;
 	if (global_ubo.q3_sky_portal.w > 0.0 && global_ubo.pt_show_sky == 0
 		&& (!found_intersection(ray_payload_geometry) || is_sky(get_hit_material_id(ray_payload_geometry))))

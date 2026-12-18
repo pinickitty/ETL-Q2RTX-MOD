@@ -7955,6 +7955,8 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 
 	// an Enemy Territory sky portal (cameras.c): where the view through the sky is from
 	vkpt_cameras_sky_portal(ubo->q3_sky_portal);
+	// ... or a Quake III sky room's, from where the eye is now (cameras.c, pt_q3_sky_room)
+	vkpt_cameras_sky_room(fd->vieworg, ubo->q3_sky_portal, ubo->q3_sky_room);
 
 	if (wm->num_cameras > 0)
 	{

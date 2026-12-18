@@ -1193,6 +1193,30 @@ main()
 	if (through_tint != 0xffffffffu)
 		throughput *= unpackUnorm4x8(through_tint).rgb;
 
+	/* THE SKY ROOM ON THIS LEG TOO (pt_q3_sky_room; vkpt cameras.c A QUAKE III
+	   SKY ROOM). Where the leg meets the sky, the same leg made over in the
+	   room q3map2 copied out past the sky, from where it starts there - exact
+	   for any leg, the copy being the room scaled about its origin: capuzzo's
+	   mountains through the window of view 3 (its pane, textures/sfx/
+	   tramglass2), in water and in mirrors. After the leg's effects and fog,
+	   which are in front of the sky, as primary_rays.rgen's sky portal. Not
+	   through a security camera's screen: its motion vector reads the hit's
+	   place (camera_portal_delta), and the room is not where the copy is. */
+	bool sky_room = false;
+	if (global_ubo.q3_sky_room.w > 0.0 && global_ubo.pt_show_sky == 0 && portal_camera_id < 0
+		&& (!found_intersection(ray_payload_geometry) || is_sky(get_hit_material_id(ray_payload_geometry))))
+	{
+		const RayPayloadGeometry sky_hit = ray_payload_geometry;
+		Ray room_ray = reflection_ray;
+		room_ray.origin = global_ubo.q3_sky_room.xyz + reflection_ray.origin * global_ubo.q3_sky_room.w;
+		room_ray.t_min = 0.0;
+		room_ray.t_max = PRIMARY_RAY_T_MAX;
+		trace_geometry_ray(room_ray, true, reflection_cull_mask | AS_FLAG_SKY);
+		sky_room = found_intersection(ray_payload_geometry) && !is_sky(get_hit_material_id(ray_payload_geometry));
+		if (!sky_room)
+			ray_payload_geometry = sky_hit;
+	}
+
 	// Fetched only now, as in primary_rays.rgen: before the effects and the
 	// march, the whole triangle stayed live through both. Neither touches
 	// ray_payload_geometry.
@@ -1392,9 +1416,9 @@ main()
 		return;
 	}
 
-	// Throughput before extinction
+	// Throughput before extinction (the sky room's hills lie past the sky: the leg's fog is the sky's)
 	if(!glass_wall_hit)
-		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(leg_throughput, ray_payload_geometry.hit_distance));
+		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(leg_throughput, sky_room ? float(PRIMARY_RAY_T_MAX) : ray_payload_geometry.hit_distance));
 
 	if(primary_medium != MEDIUM_NONE)
 	{
@@ -1425,6 +1449,9 @@ main()
 	// We don't have texture gradients here, so just estimate the LOD
 	// based on the ray "cone size" and distance. The "cone size" is computed
 	// in `primary_rays.rgen` and stored in the throughput texture.
+	// (In the sky room the path so far counts as the room sees it: 1 / its scale.)
+	if (sky_room)
+		optical_path_length *= global_ubo.q3_sky_room.w;
 	optical_path_length += ray_payload_geometry.hit_distance;
 
 	float half_cone_angle = texelFetch(TEX_PT_BOUNCE_THROUGHPUT, ipos, 0).a;
@@ -1480,17 +1507,26 @@ main()
 		vec3 ref_geo_normal;
 
 		// compute the apparent position of the reflected or refracted object
+		// (a sky room's, as primary_rays.rgen's sky portal has it: as far along
+		// the leg as it is along the room's ray, and turning with the view only)
+		const vec3 hit_curr = sky_room ? position + direction * ray_payload_geometry.hit_distance : new_position;
+		const vec3 hit_prev = sky_room ? hit_curr : new_pos_prev;
 		if(correct_motion_vector == 1)
 		{
-			ref_pos_curr = reflect_point_vs_plane(position, geo_normal, new_position);
-			ref_pos_prev = reflect_point_vs_plane(position, geo_normal, new_pos_prev);
+			ref_pos_curr = reflect_point_vs_plane(position, geo_normal, hit_curr);
+			ref_pos_prev = reflect_point_vs_plane(position, geo_normal, hit_prev);
 			ref_geo_normal = reflect(new_geo_normal, geo_normal);
 		}
 		else
 		{
-			ref_pos_curr = new_position;
-			ref_pos_prev = new_pos_prev;
+			ref_pos_curr = hit_curr;
+			ref_pos_prev = hit_prev;
 			ref_geo_normal = new_geo_normal;
+		}
+		if (sky_room)
+		{
+			const vec3 cam_prev = -(transpose(mat3(global_ubo.V_prev)) * global_ubo.V_prev[3].xyz);
+			ref_pos_prev = ref_pos_curr + (cam_prev - global_ubo.cam_pos.xyz);
 		}
 
 

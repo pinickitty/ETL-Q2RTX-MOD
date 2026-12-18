@@ -752,6 +752,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_fill_images) \
 	/* x: how far into the room the fill is read, in grid cells (pt_q3_grid_fill_reach) */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_fill_more) 	/* an Enemy Territory sky portal (props_skyportal, cameras.c): xyz where its view is seen from, w 1 = on (primary_rays.rgen) */ 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_portal) \
+	/* a Quake III sky room (q3map2's _skybox; cameras.c, pt_q3_sky_room): xyz the room's origin, w 1 / how many times over the compiler copied it out; w 0 = none (reflect_refract.rgen) */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_room) \
 	/* an Enemy Territory sky's light as an even dome: rgb what every direction gives, a how far toward it (pt_q3_sky_even; path_tracer_rgen.h env_map) */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_even) \
 	/* an Enemy Territory map's lightmaps as fill light (q3stages.c THE LIGHTMAPS AS FILL LIGHT): the first point and the strength; 1 / the spacing, and w 1 = in the grid fill's place; the points each way and the layers in a row; the six pictures, +x -x +y -y, +z -z */ \
