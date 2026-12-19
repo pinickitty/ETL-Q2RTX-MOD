@@ -271,6 +271,10 @@ bool vkpt_q3_sky_set(const q3shader_t *sky);
 // (pt_q3_sky_clouds 0, or no back layer).
 bool vkpt_q1_sky_set(image_t *back, image_t *front, float scale);
 
+// Whether (image) is drawn as one of the sky's layers now, any frame of one
+// (textures.c pt_q3_sky_in_numbers).
+bool vkpt_q3_sky_layer_image(const image_t *image);
+
 // The layers' transforms and colours at `time` (seconds), into the UBO.
 void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time);
 

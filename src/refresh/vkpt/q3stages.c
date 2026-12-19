@@ -3525,6 +3525,9 @@ bool vkpt_q3_sky_set(const q3shader_t *sky)
 {
     q3_sky_cvars();
     memset(&q3_sky, 0, sizeof(q3_sky));
+    // the layers' textures in numbers or not, for the sky set below
+    // (pt_q3_sky_in_numbers: looked at with the next frame's uploads)
+    vkpt_image_sky_layers_changed();
 
     if (!sky)
         return false;
@@ -3618,6 +3621,7 @@ bool vkpt_q1_sky_set(image_t *back, image_t *front, float scale)
 
     q3_sky_cvars();
     memset(&q3_sky, 0, sizeof(q3_sky));
+    vkpt_image_sky_layers_changed();    // (as vkpt_q3_sky_set)
 
     if (!cvar_pt_q3_sky_clouds->integer || !back)
         return false;
@@ -3640,6 +3644,17 @@ bool vkpt_q1_sky_set(image_t *back, image_t *front, float scale)
     }
 
     return true;
+}
+
+bool vkpt_q3_sky_layer_image(const image_t *image)
+{
+    for (int l = 0; l < q3_sky.num_layers; l++) {
+        const q3pstage_t *ps = &q3_sky.layers[l];
+        for (int f = 0; f < ps->num_images && f < Q3S_MAX_ANIMFRAMES; f++)
+            if (ps->images[f] == image)
+                return true;
+    }
+    return false;
 }
 
 void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)

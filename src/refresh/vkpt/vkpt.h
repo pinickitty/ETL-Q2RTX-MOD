@@ -1036,6 +1036,9 @@ void vkpt_textures_update_descriptor_set(void);
 // pt_q3_filter_in_numbers: a bit is set in the table of the descriptor set this frame
 // reads, so a texture in use is in numbers (main.c update_numbers_shaders)
 bool vkpt_textures_in_numbers(void);
+// pt_q3_sky_in_numbers: the sky's layers were set (q3stages.c), their textures are looked
+// at again at the next frame's uploads
+void vkpt_image_sky_layers_changed(void);
 /* Which sampler an image is read through - see textures.c. API-free, shared with
    the D3D12 renderer, whose D3D12_GLOBAL_SAMPLER_* are in this order. */
 enum {

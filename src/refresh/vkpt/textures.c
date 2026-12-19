@@ -28,6 +28,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "color.h"
 #include "material.h"
+#include "q3stages.h"
 #include "texture_mips.h"
 #include "common/common.h"
 #include "system/system.h"
@@ -843,11 +844,52 @@ static byte tex_filter_numbers[MAX_RIMAGES];    // the texture was made UNORM by
 static BufferResource_t tex_numbers_table[2];
 static bool tex_numbers_table_any[2];
 
+/* THE SKY'S CLOUD AND STAR LAYERS IN NUMBERS (pt_q3_sky_in_numbers).
+
+   The game mipmaps and filters a sky shader's layers as any wall picture, in their
+   8-bit numbers, and q3_sky.glsl blends them in those numbers. But a layer image the
+   cache holds as sRGB (a map surface or the sky's own material loaded it first:
+   q3_sky.glsl Q3_SKY_LAYER_SRGB) had its mips and the sampler's taps averaged as
+   light, so a sparse star read at the mip a pixel covers (pt_q3_sky_lod) kept all
+   its light over more pixels, and on screen each star came out with about twice the
+   game's (etl_beach view 0, the ten brightest: the game 370, ours 578; the review
+   of 2026-12-17). pt_q3_mips_in_numbers and pt_q3_filter_in_numbers take in a layer
+   that is its sky material's colour (etl_beach's nightsky), but not one the shader
+   adds on, which the material takes for its glow and vkpt_image_has_number_mips
+   leaves out: the star layer etl_frostbite, etl_adlernest, goldrush, pirates and
+   teuthonia_final share (nightsky1, "blendfunc add" over the clouds), or radar's and
+   etl_warbell's lightning.
+
+   1 makes every sRGB image drawn as one of the sky's layers now (q3stages.c
+   vkpt_q3_sky_layer_image) a UNORM image of its numbers, made light after the
+   filter, as pt_q3_filter_in_numbers makes the colour maps, whatever those two say:
+   its mips are the blit of the numbers and every tap of the sampler averages
+   numbers, so the layer comes to q3_sky.glsl as the game has it. A layer that is not
+   sRGB is in numbers already. 0 (default): as before. Enemy Territory only, Vulkan
+   only. Read when a texture is made; a change, or a new sky
+   (vkpt_image_sky_layers_changed), makes the layers' textures again at the next
+   frame's uploads (number_mips_apply). The sky's light reads the layers at full
+   detail and barely moves; another material that glows with the same picture would
+   be averaged in numbers too. */
+static cvar_t *cvar_pt_q3_sky_in_numbers;
+
+static bool
+image_sky_numbers(const image_t *q_img)
+{
+	if (!cvar_pt_q3_sky_in_numbers || cvar_pt_q3_sky_in_numbers->integer <= 0 || !FS_ETMode())
+		return false;
+	if (!q_img->is_srgb || q_img->pixel_format != PF_R8G8B8A8_UNORM)
+		return false;
+	if (q_img->flags & (IF_HEIGHT_MAP | IF_NORMAL_MAP | IF_FAKE_EMISSIVE | IF_VIDEO | IF_CUTOUT_MASK))
+		return false;
+	return vkpt_q3_sky_layer_image(q_img);
+}
+
 static bool
 image_filter_numbers(const image_t *q_img)
 {
-	return cvar_pt_q3_filter_in_numbers && cvar_pt_q3_filter_in_numbers->integer > 0
-		&& vkpt_image_has_number_mips(q_img, 1);
+	return (cvar_pt_q3_filter_in_numbers && cvar_pt_q3_filter_in_numbers->integer > 0
+		&& vkpt_image_has_number_mips(q_img, 1)) || image_sky_numbers(q_img);
 }
 
 static void
@@ -856,6 +898,14 @@ filter_in_numbers_changed(cvar_t *self)
 	// at the next frame's uploads (number_mips_apply)
 	number_mips_changed = true;
 	image_loading_dirty_flag = 1;
+}
+
+void
+vkpt_image_sky_layers_changed(void)
+{
+	// pt_q3_sky_in_numbers: the layers' textures as they should be for the new sky
+	if (cvar_pt_q3_sky_in_numbers && cvar_pt_q3_sky_in_numbers->integer > 0)
+		filter_in_numbers_changed(cvar_pt_q3_sky_in_numbers);
 }
 
 
@@ -2610,6 +2660,9 @@ vkpt_textures_initialize()
 	// (vkpt_textures_update_descriptor_set writes them), one in each set
 	cvar_pt_q3_filter_in_numbers = Cvar_Get("pt_q3_filter_in_numbers", "0", 0);
 	cvar_pt_q3_filter_in_numbers->changed = filter_in_numbers_changed;
+	// ... and the sky's layers (image_sky_numbers)
+	cvar_pt_q3_sky_in_numbers = Cvar_Get("pt_q3_sky_in_numbers", "0", 0);
+	cvar_pt_q3_sky_in_numbers->changed = filter_in_numbers_changed;
 	memset(tex_filter_numbers, 0, sizeof(tex_filter_numbers));
 	{
 		VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
@@ -2689,6 +2742,7 @@ vkpt_textures_destroy()
 	cvar_pt_q3_mips_in_numbers = NULL;
 	number_mips_changed = false;
 	cvar_pt_q3_filter_in_numbers = NULL;
+	cvar_pt_q3_sky_in_numbers = NULL;
 	buffer_destroy(tex_numbers_table + 0);
 	buffer_destroy(tex_numbers_table + 1);
 	vkDestroyDescriptorSetLayout(qvk.device, qvk.desc_set_layout_textures, NULL);
@@ -2738,7 +2792,8 @@ static VkFormat get_image_format(image_t *q_img)
 }
 
 // pt_q3_mips_in_numbers or pt_q3_filter_in_numbers was set (vkpt_image_number_mips_changed,
-// filter_in_numbers_changed): the textures whose chain or format is not the one they
+// filter_in_numbers_changed), or pt_q3_sky_in_numbers, or the sky with it on
+// (vkpt_image_sky_layers_changed): the textures whose chain or format is not the one they
 // would get now leave their slots, and the uploads that follow make them again from
 // the same pixels.
 static void
@@ -2761,8 +2816,10 @@ number_mips_apply(void)
 		remade++;
 	}
 	if (remade)
-		Com_Printf("pt_q3_mips_in_numbers %d, pt_q3_filter_in_numbers %d: %d texture%s made again\n",
+		// (pt_q3_sky_in_numbers is named only while it is on: at 0 the line is as it was)
+		Com_Printf("pt_q3_mips_in_numbers %d, pt_q3_filter_in_numbers %d%s: %d texture%s made again\n",
 			cvar_pt_q3_mips_in_numbers->integer, cvar_pt_q3_filter_in_numbers->integer,
+			cvar_pt_q3_sky_in_numbers && cvar_pt_q3_sky_in_numbers->integer > 0 ? ", pt_q3_sky_in_numbers 1" : "",
 			remade, remade == 1 ? "" : "s");
 }
 
