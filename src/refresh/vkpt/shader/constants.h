@@ -97,6 +97,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_GLOW           0x2000  // a stage is Q3P_STAGE_GLOW
 #define Q3P_PROG_PROPS          0x4000  // .mat stage<N>_* settings: Q3P_PROP_VEC4S per stage follow the stages
 #define Q3P_PROG_STAGE_EMIT     0x8000  // a stage<N>_emissive_factor: half float in the top of a stage's word 1
+#define Q3P_PROG_ADDED_ENV      0x10000 // a reflection map added as the game adds it (map_et_env_added), the program's only glow: kept whole under pt_q3_env_added_whole
+#define Q3P_PROG_BLEND_IN_NUMBERS 0x20000 // opaque, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers under pt_q3_blend_in_numbers
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y

@@ -474,6 +474,18 @@ static bool env_added_as_drawn(const q3shader_t *q3, int i)
            BSP_Q3_IsEnemyTerritory() && Cvar_Get("map_et_env_added", "0", 0)->integer != 0;
 }
 
+/* ... ITS GLOW WHOLE (pt_q3_env_added_whole, global_ubo.h; 2026-12-18). Drawn,
+   such a stage is the program's glow, C00, and correct_emissive's bias took
+   0.001 of full light off it (q3_stages.glsl EMISSIVE_TRANSFORM_BIAS). That is
+   nothing to a lamp, but envmap_gold_c1 is a dark picture: 5 4 3 of 255 on
+   average, 0.0017 0.0014 0.0010 of full light made light, so the bias took
+   half of its red and nearly all of its blue, and the library floors got
+   about half the gold the game adds (venice view 1's wood floor 53.7 26.7 11.2
+   where the game shows 57.7 30.6 15.1; a model of the stage with the bias, from
+   the picture and each corner's env coordinates, gives 53.8 26.8 10.9, and
+   without it 57.7 31.4 16.4: review_day/fixes/b5_small/env_bias_model.py).
+   Q3P_PROG_ADDED_ENV marks the program; the cvar takes the bias off its glow. */
+
 /* Quake III faking the shadows of clouds going over: a sky's cloud image
    multiplied over the surface, scrolling - Team Arena's terrain (textures/
    terrain/mpterra*: textures/skies2/clouds2.tga, blendfunc filter, tcMod
@@ -740,6 +752,52 @@ static bool program_emits(const q3program_t *p)
     }
 
     return emits;
+}
+
+/* LAYERS BLENDED IN THE PICTURE'S NUMBERS (pt_q3_blend_in_numbers, global_ubo.h;
+   2026-12-18). A picture laid over another by its alpha (blendFunc blend) is
+   blended by the game in the framebuffer's numbers; the program blends the
+   two pictures made light, and a mix of light is brighter than the light of
+   the mix, most where the two differ most. stiglitz_b1's terrain lays
+   grass_ml03cmp (blue 21 of 255) over road_dirty_gravel (blue 60) by the
+   corners' alpha (q3map_alphaMod dotproduct2), the $lightmap filtered over:
+   its cave gravel 1.03 1.05 1.09 of the game's, its road 1.01 1.03 1.08 - the
+   blue excess the floor in bytes left (review_day/fixes/b4_floor
+   blend_test.py, b5_small/blend_survey.py). Such a program may have its blend
+   stages blended in numbers (q3_stages.glsl): opaque, no glow of any kind, and
+   every such stage before a $lightmap filter - so the light multiplies the
+   blended picture as the game's does, C00 ends black, and C10 is the whole of
+   it. Not a program with a reflection map (radar's road_puddle1 and
+   road_bigpuddle lay the road over two of them): under pt_q3_env_shine its
+   map is drawn as its average and its share of the colour is worked out from
+   the blend as light, and what the change does there was not worked out.
+   Enemy Territory maps only. */
+static bool blend_in_numbers_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() ||
+        (p->flags & (Q3P_PROG_TRANSLUCENT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+
+    int last_filter = -1, first_layer = -1, last_layer = -1;
+    for (int s = 0; s < p->num_stages; s++) {
+        const q3pstage_t *ps = &p->stages[s];
+        if (ps->flags & Q3P_STAGE_ENV)
+            return false;
+        if (ps->flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT))
+            continue;
+        if (ps->flags & Q3P_STAGE_LIGHTMAP) {
+            if ((ps->src_blend == Q3BF_DST_COLOR && ps->dst_blend == Q3BF_ZERO) ||
+                (ps->src_blend == Q3BF_ZERO && ps->dst_blend == Q3BF_SRC_COLOR))
+                last_filter = s;
+            continue;
+        }
+        if (ps->src_blend == Q3BF_SRC_ALPHA && ps->dst_blend == Q3BF_ONE_MINUS_SRC_ALPHA) {
+            if (first_layer < 0)
+                first_layer = s;
+            last_layer = s;
+        }
+    }
+    return first_layer >= 0 && last_filter > last_layer;
 }
 
 // the same picture: files of one name, in any directory, of any format -
@@ -1010,6 +1068,10 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
             // (one added as the game adds it is drawn, and stands for no gloss)
             else if (!env_added_as_drawn(q3, i))
                 p->has_env = true;
+            // ... and what it adds is the picture's numbers, none taken off (ITS
+            // GLOW WHOLE, after env_added_as_drawn)
+            if (env_added_as_drawn(q3, i))
+                p->flags |= Q3P_PROG_ADDED_ENV;
             // never drawn; under pt_q3_env_shine it still says where the gloss is
             if (env_is_highlight(q3, i))
                 ps->flags |= Q3P_STAGE_HIGHLIGHT;
@@ -1123,6 +1185,13 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
     }
     if (glows > 1)
         p->glow_moves = true;
+
+    if (blend_in_numbers_fits(p))
+        p->flags |= Q3P_PROG_BLEND_IN_NUMBERS;
+    // ITS GLOW WHOLE: only where the added reflection map is all of the glow -
+    // a .mat entry's glow stage and a stage<N>_emissive_factor keep their bias
+    if (p->flags & (Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT))
+        p->flags &= ~Q3P_PROG_ADDED_ENV;
 
     if (++program_builds == 0)
         program_builds = 1;
@@ -1872,12 +1941,14 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
                (p->flags & Q3P_PROG_GLOW) ? ", entry glow" : "",
                (p->flags & Q3P_PROG_STAGE_EMIT) ? ", stage glow" : "",
+               (p->flags & Q3P_PROG_ADDED_ENV) ? ", added reflection map (whole under pt_q3_env_added_whole)" : "",
+               (p->flags & Q3P_PROG_BLEND_IN_NUMBERS) ? ", layers by alpha (in numbers under pt_q3_blend_in_numbers)" : "",
                p->offset ? "in this frame's table" : "NOT IN THIS FRAME'S TABLE (drawn still)");
 
     for (int s = 0; s < p->num_stages; s++) {

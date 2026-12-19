@@ -640,6 +640,15 @@ bool q3_program_material(
 		c00 =s0 * q3_blend_factor(src_f, s0, c00) + c00 * q3_blend_factor(dst_f, s0, c00);
 		c10 = s1 * q3_blend_factor(src_f, s1, c10) + c10 * q3_blend_factor(dst_f, s1, c10);
 		c11 = s1 * q3_blend_factor(src_f, s1, c11) + c11 * q3_blend_factor(dst_f, s1, c11);
+		// a picture laid over the ones before it by its alpha, blended in their numbers as
+		// the game's framebuffer blends it and made light after (pt_q3_blend_in_numbers,
+		// global_ubo.h; q3stages.c Q3P_PROG_BLEND_IN_NUMBERS: the light is multiplied in
+		// after it, so C00 ends black and this is all of C10 that matters; nothing
+		// under 0 goes into the curve - a pow of it would be no number)
+		if (global_ubo.pt_q3_blend_in_numbers > 0.0 && (header & Q3P_PROG_BLEND_IN_NUMBERS) != 0u
+			&& src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
+			c10.rgb = srgb_to_linear(linear_to_srgb(max(s1.rgb, vec3(0))) * s1.a
+				+ linear_to_srgb(max(c10_before.rgb, vec3(0))) * (1.0 - s1.a));
 		// a stage that doubles what is under it, as the game showed it (pt_q3_blend_2x, global_ubo.h)
 		if (global_ubo.pt_q3_blend_2x > 0.0 && src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_SRC_COLOR)
 		{
@@ -681,8 +690,11 @@ bool q3_program_material(
 		if ((material_id & MATERIAL_KIND_MASK) != MATERIAL_KIND_CAMERA && light_style != 0u)
 			style = light_buffer.light_styles[light_style];
 		float factor = unpackHalf2x16(light_buffer.material_table[index * MATERIAL_UINTS + 3]).y * style;
-		// correct_emissive (path_tracer_rgen.h)
-		emission = max(emission + vec3(EMISSIVE_TRANSFORM_BIAS), vec3(0)) * factor;
+		// correct_emissive (path_tracer_rgen.h); none taken off a reflection map the
+		// game adds whole (pt_q3_env_added_whole, global_ubo.h; Q3P_PROG_ADDED_ENV)
+		float bias = (global_ubo.pt_q3_env_added_whole > 0.0 && (header & Q3P_PROG_ADDED_ENV) != 0u)
+			? 0.0 : EMISSIVE_TRANSFORM_BIAS;
+		emission = max(emission + vec3(bias), vec3(0)) * factor;
 		// stage<N>_emissive_factor: added, the material's factor left out
 		if (stage_emit)
 			emission += max(c10.rgb - cg.rgb + vec3(EMISSIVE_TRANSFORM_BIAS), vec3(0)) * style;
