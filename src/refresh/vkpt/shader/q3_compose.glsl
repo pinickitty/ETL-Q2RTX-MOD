@@ -422,12 +422,21 @@ bool q3_tuft_light(ivec2 ipos, out vec3 light)
 // the last call, 1 = all of it; not the game's curve: compositing.comp
 // pt_q3_compose_calm)
 float q3_light_held = 1.0;
+// (... and how much room the rules leave the trace at the last call, whatever
+// it brings: (what they give for an endless trace - what they give for none) /
+// the first, from the brightest channels; 1 = all, where nothing holds the
+// light, 0 = none, where a lightmap or a model's own light is both its least
+// and its most. The leave for a gun's flash is room. Not the game's curve, nor
+// the clip at full light: compositing.comp pt_q3_compose_calm_span)
+float q3_light_span = 1.0;
 
 void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out vec3 mul, out vec3 add)
 {
 	mul = vec3(1.0);
 	add = vec3(0.0);
 	q3_light_held = 1.0;
+	// (that room: the light with no trace, the most - below 0 none - and how much that most holds)
+	float span_lo = 0.0, span_hi = -1.0, span_t = 1.0;
 #define Q3_LIGHT_ADD(x) { vec3 q3_more = (x); lit += q3_more; add += q3_more; }
 #define Q3_LIGHT_TIMES(x) { lit *= (x); mul *= (x); add *= (x); }
 
@@ -742,6 +751,16 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				most_t = 1.0;
 			}
 		}
+		// (with no trace the light is the larger of the two, and the most is the most)
+		{
+			const vec3 span_none = max(amb, least);
+			span_lo = max(span_none.r, max(span_none.g, span_none.b));
+			if (most_peak >= 0.0)
+			{
+				span_hi = most_peak;
+				span_t = most_t;
+			}
+		}
 		// the added light is added; the bake's light is the least there is over it
 		Q3_LIGHT_ADD(amb)
 		Q3_LIGHT_ADD(max(least - lit, vec3(0.0)))
@@ -824,6 +843,12 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			if (global_ubo.pt_light_curve > 0.0 && model_peak > 0.0)
 				model_light = q3_game_hue(model_light / model_peak, base_color, model_peak / global_ubo.pt_maxlight) * model_peak;
 			Q3_LIGHT_ADD(max(model_light - lit, vec3(0.0)))
+			{
+				const float span_model = max(model_light.r, max(model_light.g, model_light.b));
+				span_lo = max(span_lo, span_model);
+				if (span_hi >= 0.0)
+					span_hi = max(span_hi, span_model);
+			}
 			/* ... AND THE MOST (pt_q3_model_light_most, global_ubo.h), as a
 			   lightmap is to what has one, with the same leave for the lights the
 			   map never had (pt_q3_bake_fill_most, above). */
@@ -839,6 +864,12 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				{
 					Q3_LIGHT_TIMES(model_most / now_peak)
 					q3_light_held *= model_most / now_peak;
+				}
+				// (the ceiling: this, or the bake's above where that is lower and holds fully)
+				if (span_hi < 0.0 || span_t < 1.0 || model_most < span_hi)
+				{
+					span_hi = model_most;
+					span_t = 1.0;
 				}
 			}
 		}
@@ -856,6 +887,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		if (global_ubo.pt_q3_minlight_vertex > 0.0 && q3_lit_at_corners(ipos))
 			least_floor = global_ubo.pt_q3_minlight_vertex;
 		float lit_lum = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+		// (its brightest channel, for the room the rules leave: q3_light_span)
+		float span_floor = least_floor;
 		/* (An Enemy Territory map's floor is each channel's by itself, in the
 		   map's "_color", as the compiler's was: it is in the lightmap already -
 		   oasis's rooms hold 16 16 18 of 64 from a "_minlight" of 20 x 0.8 0.84
@@ -868,9 +901,13 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			vec3 floor3 = least_floor * q3_game_hue(max(global_ubo.q3_minlight_color.rgb, vec3(1e-4)),
 				base_color, least_floor / global_ubo.pt_maxlight);
 			Q3_LIGHT_ADD(max(floor3 - lit, vec3(0.0)))
+			span_floor = max(floor3.r, max(floor3.g, floor3.b));
 		}
 		else
 			Q3_LIGHT_ADD(vec3(max(least_floor - lit_lum, 0.0)))
+		span_lo = max(span_lo, span_floor);
+		if (span_hi >= 0.0)
+			span_hi = max(span_hi, span_floor);
 	}
 
 	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
@@ -902,6 +939,10 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			Q3_LIGHT_TIMES(k)
 		}
 	}
+
+	// the room the rules leave the trace (pt_q3_compose_calm_span): all of it where nothing holds the light
+	q3_light_span = (span_hi < 0.0) ? 1.0 : mix(1.0,
+		(span_hi > 1e-6) ? clamp((span_hi - span_lo) / span_hi, 0.0, 1.0) : 0.0, clamp(span_t, 0.0, 1.0));
 
 #undef Q3_LIGHT_ADD
 #undef Q3_LIGHT_TIMES

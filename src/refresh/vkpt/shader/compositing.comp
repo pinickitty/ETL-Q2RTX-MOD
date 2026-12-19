@@ -214,13 +214,32 @@ main()
 		   more lights for darkness: etl_warbell's barn (view 4) with the map's
 		   surface lights cast (pt_q3_surfacelight) 0.96 of what it is without
 		   them, 1.02 with A-SVGF, where these rules are done to denoised light. */
-		if (global_ubo.pt_q3_compose_calm > 0.0)
+		if (global_ubo.pt_q3_compose_calm > 0.0 || global_ubo.pt_q3_compose_calm_span > 0.0)
 		{
-			const vec3 traced = max(mean_lit * light_mul, vec3(0.0)), lifted = max(light_add, vec3(0.0));
-			const float traced_peak = max(traced.r, max(traced.g, traced.b));
-			const float all_peak = max(traced.r + lifted.r, max(traced.g + lifted.g, traced.b + lifted.b));
-			const float trace_share = (all_peak > 0.0) ? traced_peak / all_peak : 1.0;
-			const float keep = pow(clamp(min(trace_share, q3_light_held), 0.0, 1.0), global_ubo.pt_q3_compose_calm);
+			float keep = 1.0;
+			if (global_ubo.pt_q3_compose_calm > 0.0)
+			{
+				const vec3 traced = max(mean_lit * light_mul, vec3(0.0)), lifted = max(light_add, vec3(0.0));
+				const float traced_peak = max(traced.r, max(traced.g, traced.b));
+				const float all_peak = max(traced.r + lifted.r, max(traced.g + lifted.g, traced.b + lifted.b));
+				const float trace_share = (all_peak > 0.0) ? traced_peak / all_peak : 1.0;
+				keep = pow(clamp(min(trace_share, q3_light_held), 0.0, 1.0), global_ubo.pt_q3_compose_calm);
+			}
+			/* ... OR BY THE ROOM THE RULES LEAVE THE TRACE (pt_q3_compose_calm_span,
+			   global_ubo.h; q3_compose.glsl q3_light_span). The share above is
+			   the trace's in the rules' light at the mean, and where the trace
+			   was under the bake - a model's shade, the floor round it - it
+			   stayed a half and more, so most of the noise still went to Ray
+			   Reconstruction (etl_warbell view 4, calm 1: 0.986). This is what
+			   the trace can still change at the pixel whatever it brings:
+			   (most - least) / most, nothing where a lightmap or a model's own
+			   light is both, the leave for a gun's flash and an edge's step
+			   where they are not. (It goes with pt_q3_bake_fill_most_rgb 1: held
+			   by its brightest channel alone, the mean keeps its own hue, and a
+			   coloured spike among the 5 x 5 tints them all - pirates' red
+			   lanterns on the white wall of view 2.) */
+			if (global_ubo.pt_q3_compose_calm_span > 0.0)
+				keep = min(keep, 1.0 - min(global_ubo.pt_q3_compose_calm_span, 1.0) * (1.0 - q3_light_span));
 			low_freq = mean_lf + (low_freq - mean_lf) * keep;
 			high_freq = mean_hf + (high_freq - mean_hf) * keep;
 		}

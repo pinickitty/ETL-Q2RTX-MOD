@@ -177,6 +177,8 @@ void MAT_Init()
 	// ... and how strong it is, from the map's own lightmaps (bsp_mesh.c A
 	// SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT), likewise
 	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);
+	// ... and on a map where none could be measured (bsp_mesh.c q3_cast_bake_none)
+	Cvar_Get("pt_q3_surfacelight_bake_none", "0", 0);
 
 	load_global_materials();
 

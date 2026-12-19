@@ -1967,6 +1967,31 @@ q3_lightmap_end(const bsp_t *bsp, uint32_t num_prims)
 
 static float q3_cast_bake_shares[MAX_PBR_MATERIALS];
 
+/* ... AND ON A MAP WHERE NONE COULD BE MEASURED, A SHARE GIVEN
+   (pt_q3_surfacelight_bake_none, 2026-12-18). Without a light of its own read
+   off its lightmaps a map's median was 1, and every light it casts went at
+   q3map2's full numbers: teuthonia_final, 0 of its 6 measured - no harm on its
+   views, but the strength pirates' alley wall went red-magenta at. Above 0:
+   each such light at this share, at most pt_q3_surfacelight_bake (the maps
+   measured so far: pirates 0.24, raid_final 0.25, etl_warbell 0.56,
+   et_village 0.81). 0 = full, as before. Read as the map loads. */
+static void
+q3_cast_bake_none(float most)
+{
+	const float none = Cvar_VariableValue("pt_q3_surfacelight_bake_none");
+	if (!(none > 0.f))
+		return;
+	int num = 0;
+	for (int i = 0; i < MAX_PBR_MATERIALS; i++)
+		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f) {
+			q3_cast_bake_shares[i] = min(none, most);
+			num++;
+		}
+	if (num)
+		Com_Printf("Enemy Territory map: none of its %d surface lights measured on its lightmaps, each at %.2f of "
+			"q3map2's numbers (pt_q3_surfacelight_bake_none)\n", num, min(none, most));
+}
+
 typedef struct {
 	vec3_t  at, normal;
 	float   strength;       // 0.75 x q3map_surfacelight x its area / pi
@@ -2035,8 +2060,10 @@ q3_cast_bake_measure(bsp_t *bsp)
 		if (m && m->q3_cast && m->q3_cast_value > 0.f && f->numsurfedges == 3 && !belongs_to_model(bsp, f))
 			count++;
 	}
-	if (!count)
+	if (!count) {
+		q3_cast_bake_none(most);
 		return;
+	}
 
 	q3_cast_face_t *lights = Z_Malloc(sizeof(*lights) * count);
 	vec3_t lo, hi;
@@ -2069,6 +2096,7 @@ q3_cast_bake_measure(bsp_t *bsp)
 	}
 	if (!num || (int64_t)dim[0] * dim[1] * dim[2] > Q3_CAST_BAKE_CELLS) {
 		Z_Free(lights);
+		q3_cast_bake_none(most);
 		return;
 	}
 	int *first = Z_Malloc(sizeof(int) * dim[0] * dim[1] * dim[2]);
@@ -2226,6 +2254,8 @@ q3_cast_bake_measure(bsp_t *bsp)
 			q3_cast_bake_shares[i] = min(median, most);
 	Com_Printf("Enemy Territory map: %d surface lights as strong as its lightmaps have them, %d measured, "
 		"median %.2f of q3map2's numbers (pt_q3_surfacelight_bake)\n", num_materials, num_measured, median);
+	if (!num_measured)
+		q3_cast_bake_none(most);
 
 	Z_Free(sums);
 	if (own_pages) {
