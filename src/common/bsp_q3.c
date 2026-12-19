@@ -136,6 +136,13 @@ typedef struct {
     int     surface;    // the file's surface it is of
     int     shader;
     byte    foliage;    // 1 + its place's number & 3 for a foliage mesh's (build_foliage), else 0: mface_t.q3_foliage
+    // A CARD CUT IN PIECES STILL TURNS WHOLE: the quad of the world triangle this
+    // is (a piece of), for deformVertexes autosprite2 - 1 it turns round
+    // turn_pivot with its front along turn_front (radians), 2 it does not, 0 not
+    // such a triangle (clip_world_to_leaves): mface_t.q3_turn
+    byte    turn;
+    vec3_t  turn_pivot;
+    float   turn_front;
 } q3tri_t;
 
 // one collision brush made from a facet of a curve
@@ -1266,6 +1273,7 @@ static void build_patch(q3load_t *L, int surfnum)
                 tri->v[2] = *cc;
                 tri->shader = shader;
                 tri->foliage = 0;
+                tri->turn = 0;
             }
         }
     }
@@ -2144,6 +2152,7 @@ static int build_trisurf(q3load_t *L, int surfnum)
         tri->v[2] = *c;
         tri->shader = shader;
         tri->foliage = 0;
+        tri->turn = 0;
     }
     range->numtris = L->tris.count - range->firsttri;
     return Q_ERR_SUCCESS;
@@ -2281,6 +2290,7 @@ static int build_foliage(q3load_t *L, int surfnum)
             tri->v[2] = *c;
             tri->shader = shader;
             tri->foliage = (byte)(1 + (n & 3));     // the game's place number, as it walks them (srf->instances)
+            tri->turn = 0;
         }
     }
     range->numtris = L->tris.count - range->firsttri;
@@ -2316,7 +2326,59 @@ hidden. Quake III draws a surface whole whenever any leaf of it is seen.
 
 A cut point is computed from the edge's two ends in a fixed order, so the two
 triangles sharing an edge put the new vertex in exactly the same place.
+
+A CARD CUT IN PIECES STILL TURNS WHOLE. deformVertexes autosprite2 turns each
+quad of its shader round the quad's long axis to face the eye (q3deform.c THE
+QUADS THAT TURN, pt_q3_autosprite2). q3deform.c takes each triangle it gets as
+half a rectangle and turns it round the middle of its own long side - but the
+cut above hands it pieces: stiglitz_b1 had 208 of its 485 tree cards cut into 6
+to 18, each turned round its own middle or not at all, and the cards tore
+(2026-12-19). So every world triangle of such a shader tells its pieces where
+its quad's middle is and which way its face looks (card_turn, the test
+q3deform.c turn_setup makes), and q3deform.c turns all of them round that one
+upright axis, together. It is worked out whatever the switch says - a map cfg
+sets it after the map is loaded - and nothing reads it with the switch off: the
+cut itself is the same either way.
 */
+
+// the triangle as q3deform.c turn_setup sees it: half a rectangle whose long
+// side stands upright (within about 8 degrees); its quad's middle and the yaw
+// its face looks along, on the side its corners' normals are
+static bool card_turn(const q3tri_t *tri, vec3_t pivot, float *front)
+{
+    vec3_t e[3], fn, vn;
+    float len[3];
+
+    for (int i = 0; i < 3; i++) {
+        VectorSubtract(tri->v[(i + 1) % 3].xyz, tri->v[i].xyz, e[i]);
+        len[i] = VectorLength(e[i]);
+    }
+    int d = 0;
+    for (int i = 1; i < 3; i++)
+        if (len[i] > len[d])
+            d = i;
+    const int a = (d + 1) % 3, b = (d + 2) % 3;
+    if (!(len[a] > 0.f) || !(len[b] > 0.f))
+        return false;
+    if (fabsf(DotProduct(e[a], e[b])) > 0.02f * len[a] * len[b])
+        return false;
+    const int major = (len[a] >= len[b]) ? a : b;
+    if (fabsf(e[major][2]) < 0.99f * len[major])
+        return false;
+
+    CrossProduct(e[0], e[1], fn);
+    VectorAdd(tri->v[0].normal, tri->v[1].normal, vn);
+    VectorAdd(vn, tri->v[2].normal, vn);
+    if (DotProduct(fn, vn) < 0.f)
+        VectorInverse(fn);
+    if (!(fn[0] * fn[0] + fn[1] * fn[1] > 0.f))
+        return false;
+
+    VectorAdd(tri->v[d].xyz, tri->v[(d + 1) % 3].xyz, pivot);
+    VectorScale(pivot, 0.5f, pivot);
+    *front = atan2f(fn[1], fn[0]);
+    return true;
+}
 
 #define Q3_CLIP_MAX_VERTS   32
 #define Q3_CLIP_EPSILON     0.01f
@@ -2369,6 +2431,7 @@ static void emit_clipped(q3array_t *out, const q3clippoly_t *p, const q3tri_t *f
         tri->lightmap = from->lightmap;
         tri->surface = from->surface;
         tri->foliage = 0;       // clip_world_to_leaves sets it, from the triangle these are pieces of
+        tri->turn = 0;          // and this
     }
 }
 
@@ -2472,6 +2535,16 @@ static void clip_world_to_leaves(q3load_t *L)
     q3array_t stack = ARRAY(q3clippoly_t);
     int before = L->tris.count, buried = 0, pieces = 0;
 
+    // per shader: deformVertexes autosprite2 (A CARD CUT IN PIECES STILL TURNS WHOLE)
+    byte *cards = L->numshaders > 0 ? Z_Mallocz(L->numshaders) : NULL;
+    for (int i = 0; i < L->numshaders; i++) {
+        char name[sizeof(L->shaders[i].shader) + 1];
+        memcpy(name, L->shaders[i].shader, sizeof(L->shaders[i].shader));
+        name[sizeof(name) - 1] = 0;
+        const q3shader_t *sh = Q3Shader_Find(name);
+        cards[i] = sh && sh->deform_autosprite2;
+    }
+
     for (int s = 0; s < L->numsurfaces; s++) {
         q3surfrange_t *r = &L->ranges[s];
         int first = r->firsttri, num = r->numtris;
@@ -2486,6 +2559,18 @@ static void clip_world_to_leaves(q3load_t *L)
                 // the pieces of a foliage tuft are foliage, and of its place (q3tri_t.foliage)
                 for (int k = from; k < out.count; k++)
                     ARRAY_AT(out, q3tri_t, k).foliage = tri->foliage;
+                // ... and of a card, of its quad
+                if (cards && tri->shader >= 0 && tri->shader < L->numshaders && cards[tri->shader]) {
+                    vec3_t pivot = { 0 };
+                    float front = 0.f;
+                    const byte turn = card_turn(tri, pivot, &front) ? 1 : 2;
+                    for (int k = from; k < out.count; k++) {
+                        q3tri_t *p = &ARRAY_AT(out, q3tri_t, k);
+                        p->turn = turn;
+                        VectorCopy(pivot, p->turn_pivot);
+                        p->turn_front = front;
+                    }
+                }
             } else {
                 *(q3tri_t *)array_push(&out) = *tri;
             }
@@ -2498,6 +2583,7 @@ static void clip_world_to_leaves(q3load_t *L)
     array_free(&L->tris);
     L->tris = out;
     array_free(&stack);
+    Z_Free(cards);
     Com_DPrintf("%s: %d triangles cut at leaf boundaries into %d (%d of them in opaque leaves, kept)\n",
                 __func__, before, L->tris.count, buried);
 }
@@ -4036,6 +4122,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         out->numstyles = 0;
         out->texinfo = bsp->texinfo + tri->shader;
         out->q3_foliage = tri->foliage;
+        out->q3_turn = tri->turn;
+        VectorCopy(tri->turn_pivot, out->q3_turn_pivot);
+        out->q3_turn_front = tri->turn_front;
         out->uv_mapped = true;
         triangle_uv_axis(tri, false, out->uv_axis);
         // (THE LIGHTMAP AT EACH FACE: the page + 1, and its mapping as the texture's)

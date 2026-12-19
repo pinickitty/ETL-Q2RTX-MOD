@@ -136,6 +136,14 @@ typedef struct mface_s {
     // place a little nearer (vkpt shader/masked_test.h q3_foliage_fade).
     byte            q3_foliage;
 
+    // a Quake III map's deformVertexes autosprite2 face (bsp_q3.c A CARD CUT IN
+    // PIECES STILL TURNS WHOLE): 1 its card turns round the upright axis
+    // through q3_turn_pivot, its face looking along q3_turn_front (radians), 2
+    // its card does not turn, 0 not such a face - q3deform.c THE QUADS THAT TURN
+    byte            q3_turn;
+    float           q3_turn_pivot[3];
+    float           q3_turn_front;
+
     // BSPX DECOUPLED_LM, which is where the rerelease's maps keep all their
     // lighting: the lightmap's own size, and u = DotProduct(point, lm_axis[0])
     // + lm_axis[0][3] in luxels, one sample at each whole u from 0 to

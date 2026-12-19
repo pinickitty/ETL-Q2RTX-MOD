@@ -35,8 +35,10 @@ void vkpt_q3_deform_begin(const bsp_t *bsp);
 // of into the world.
 bool vkpt_q3_deform_wants(const pbr_material_t *material, uint32_t material_id, int surf_flags);
 
-// The face's triangles, as collect_surfaces made them (cluster set).
-void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count);
+// The face's triangles, as collect_surfaces made them (cluster set). `face`, the
+// world face they are of, or NULL: an autosprite2 card's piece turns with its
+// whole card (mface_t.q3_turn).
+void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count, const mface_t *face);
 
 // Builds the models from what was collected. End of bsp_mesh_create_from_bsp.
 void vkpt_q3_deform_build(void);

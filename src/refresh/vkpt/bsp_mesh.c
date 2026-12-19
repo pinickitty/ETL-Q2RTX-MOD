@@ -2636,7 +2636,7 @@ collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, 
 			&& !own_light_stays(bsp, surf))
 		{
 			const uint32_t front = face_has_back(bsp, surf_material, material_id) ? prims_in_surface / 2 : prims_in_surface;
-			vkpt_q3_deform_collect(surf_material, surface_prims, (int)front);
+			vkpt_q3_deform_collect(surf_material, surface_prims, (int)front, surf);
 			if (s_deform_faces && surf >= bsp->faces && surf - bsp->faces < bsp->numfaces)
 				s_deform_faces[surf - bsp->faces] = 1;
 			continue;

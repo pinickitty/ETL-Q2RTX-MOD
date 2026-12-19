@@ -101,7 +101,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    which is where GL1's re-projection puts it too (its texture is never seen
    mirrored). A quad whose long axis does not stand upright, or a triangle
    that is not half a rectangle, stays as it was built. Lights and shaders
-   that also wave are left alone. */
+   that also wave are left alone. The world's faces come cut at its leaves
+   (bsp_q3.c clip_world_to_leaves): a piece of a card is not half of ITS
+   rectangle, so it takes its card's middle and front from the face
+   (mface_t.q3_turn, A CARD CUT IN PIECES STILL TURNS WHOLE there), and all
+   the pieces of a card turn round that one axis, together. stiglitz_b1 had
+   208 of its 485 cards cut, which tore as they turned (2026-12-19). */
 
 #ifndef Vector2Copy
 #define Vector2Copy(a, b)       ((b)[0] = (a)[0], (b)[1] = (a)[1])
@@ -466,7 +471,7 @@ static void turn_setup(deform_tri_t *t)
 	t->turns = true;
 }
 
-void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count)
+void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count, const mface_t *face)
 {
 	if (!s_collecting || count <= 0)
 		return;
@@ -504,7 +509,19 @@ void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *
 		t->corner_w[0] = corner_own_light(p->custom0[1]);
 		t->corner_w[1] = corner_own_light(p->custom1[1]);
 		t->corner_w[2] = corner_own_light(p->custom2[1]);
-		if (shader_turns(q3))
+		if (shader_turns(q3) && face && face->q3_turn)
+		{
+			// its card's, cut or whole (THE QUADS THAT TURN)
+			t->turns = face->q3_turn == 1;
+			VectorCopy(face->q3_turn_pivot, t->pivot);
+			t->front = face->q3_turn_front;
+			if (!t->turns)
+			{
+				VectorClear(t->pivot);
+				t->front = 0.f;
+			}
+		}
+		else if (shader_turns(q3))
 			turn_setup(t);
 		else
 		{
