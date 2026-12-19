@@ -7259,7 +7259,7 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	{
 		static cvar_t *cvar_map_q3_eye_liquid;
 		if (!cvar_map_q3_eye_liquid)
-			cvar_map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "0", 0);
+			cvar_map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "1", 0);
 		if (viewleaf && bsp_world_model->q3 && cvar_map_q3_eye_liquid->integer)
 			camera_cluster_contents = CM_PointContents(fd->vieworg, bsp_world_model->nodes);
 	}

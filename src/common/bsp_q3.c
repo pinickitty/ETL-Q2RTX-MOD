@@ -4233,8 +4233,13 @@ void BSP_Q3_Init(void)
        brushes at the eye, as Enemy Territory has it (live), and a leaf's own
        liquid is taken at the true centre of its box (at a map load, not for a
        map that is already loaded). 0: both as before.
-       NOT TESTED in a game yet. */
-    map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "0", 0);
+       On since the game test of 2026-12-19: the dry spots of warbell, battery
+       and caen2 show air, every dive stays under water, the reference views
+       of the nine maps with water are as they were. Change it before a map
+       starts, not from a map's cfg: that runs after the map's file is read,
+       and a leaf centre read signed with the eye test off puts dry ground
+       under water (capuzzo, etl_bergen, venice, etl_base, stiglitz_b1). */
+    map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "1", 0);
 }
 
 /*
