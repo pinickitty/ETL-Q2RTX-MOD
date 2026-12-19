@@ -412,6 +412,20 @@ bool q3_pane_by_coverage(uint material_id)
 	return drawn;
 }
 
+/* pt_fog_q3_see_through (global_ubo.h): whether the game sorts such a pane
+   seeThrough and lays its fog pass over all of it at its own depth (q3stages.c THE
+   GAME'S FOG PASS: its first stage writes depth - window_m03's implicitBlend, the
+   villwin glass's depthWrite). Its alpha is then parked further down the channel
+   (REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS) for the combine pass to tell. */
+float q3_pane_park_bias(uint material_id)
+{
+	if (global_ubo.pt_fog_q3_see_through == 0)
+		return REFLECTED_ALBEDO_Q3_PANE_BIAS;
+	uint prog = q3_program_offset(material_id);
+	return (prog != 0u && (floatBitsToUint(light_buffer.q3_stages[prog - 1u].x) & Q3P_PROG_SEE_THROUGH) != 0u)
+		? REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS : REFLECTED_ALBEDO_Q3_PANE_BIAS;
+}
+
 bool decal_flag(uint tint, uint flag) { return (tint & flag) == 0u; }
 
 // the mip of a decal's map, its footprint being in map widths per pixel at 1 x 1 texel
@@ -2334,8 +2348,9 @@ main()
 			    && q3_pane_by_coverage(triangle.material_id))
 			{
 				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
+				// (pt_fog_q3_see_through: one the game lays its fog pass over, further down)
 				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
-					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_PANE_BIAS + triangle.alpha)));
+					vec4(reflected_albedo, -(q3_pane_park_bias(triangle.material_id) + triangle.alpha)));
 			}
 		}
 		else
@@ -2383,7 +2398,7 @@ main()
 		else if (global_ubo.pt_q3_pane_in_numbers != 0
 			&& q3_corner_pane_light(dot(triangle.custom_w, bary)) >= 0.0
 			&& q3_pane_by_coverage(triangle.material_id))
-			parked = -(REFLECTED_ALBEDO_Q3_PANE_BIAS + 1.0);
+			parked = -(q3_pane_park_bias(triangle.material_id) + 1.0);
 		if (parked < 0.0)
 		{
 			vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;

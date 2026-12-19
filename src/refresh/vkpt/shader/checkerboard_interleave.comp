@@ -356,8 +356,38 @@ float q3_split_alpha(float encoded)
 // REFLECTED_ALBEDO_Q3_PANE_BIAS), or -1
 float q3_pane_alpha(float encoded)
 {
+    // (pt_fog_q3_see_through: one the game lays its fog pass over, further down)
+    if (encoded <= 0.5 - REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS)
+        return clamp(-encoded - REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS, 0.0, 1.0);
     return (encoded <= 0.5 - REFLECTED_ALBEDO_Q3_PANE_BIAS)
         ? clamp(-encoded - REFLECTED_ALBEDO_Q3_PANE_BIAS, 0.0, 1.0) : -1.0;
+}
+
+// ... and whether that pane is one the game lays its fog pass over (pt_fog_q3_see_through:
+// primary_rays.rgen q3_pane_park_bias parks it so only with the cvar on)
+bool q3_pane_see_through(float encoded)
+{
+    return encoded <= 0.5 - REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS;
+}
+
+/* pt_fog_q3_see_through (global_ubo.h): THE GAME'S FOG PASS OVER A SEE-THROUGH PANE. A
+   pane whose blend stage writes depth (window_m03's implicitBlend, the villwin glass's
+   depthWrite) is sorted seeThrough by the game, and such a shader gets a fog pass
+   (etlegacy tr_shader.c: fogPass FP_EQUAL up to SS_SEE_THROUGH; tr_shade.c RB_FogPass):
+   after the stage went over what was behind it at its alpha faded by the fog's straight
+   share, the fog's colour is laid over all of the pane at the pane's own depth, by the
+   16 steps, in the screen's numbers - glass and bars alike. q3_split_in_numbers and
+   q3_opaque_in_fog put the pane together as the stage leaves it and took the fog at the
+   pane off; this lays it back over that blend. `blended` in full light 1; `fog_f`, `fog_n`
+   the fog at the pane (its share, its colour in numbers x that share). railgun's cabin
+   windows (view 1, 340 to 490 units into a fog 2560 deep: 0.10 to 0.16 of it) - the game's
+   bars come out of a model of it with this pass to a level or so a window (71, 62, 46 of
+   255 against its 71, 62, 45), 14 to 19 levels under without it. */
+vec3 q3_see_through_fog(vec3 blended, float fog_f, vec3 fog_n)
+{
+    if (!(fog_f > 0.0))
+        return blended;
+    return srgb_to_linear((1.0 - fog_f) * linear_to_srgb(min(max(blended, vec3(0.0)), vec3(64.0))) + fog_n);
 }
 
 /* pt_fog_q3_glass_glow (global_ubo.h): the map's fog field 1 was given at `q1` where the
@@ -413,8 +443,10 @@ vec3 q3_fog_behind_alone(vec3 seen, vec3 glow, float f, vec3 fog_n)
    (7 x 7) that let through, per unit of what they let through, the fog at its own depth
    in it under pt_fog_q3_through_glass; with too few of them round it, the rest is taken
    as the fog's own colour, as far off. On the means, as a ratio on the pixel's own sum,
-   as q3_split_in_numbers. 1 where there is no such fog at the layer. */
-vec3 q3_opaque_in_fog(ivec2 p, bool pane)
+   as q3_split_in_numbers. 1 where there is no such fog at the layer. `see_through`: a pane
+   the game lays its fog pass over (pt_fog_q3_see_through, q3_see_through_fog), which
+   then goes back over the blend. */
+vec3 q3_opaque_in_fog(ivec2 p, bool pane, bool see_through)
 {
     float white = global_ubo.pt_maxlight * STORAGE_SCALE_HDR;
     if(!(white > 0.0) || !q3_fog_exact_on())
@@ -525,6 +557,9 @@ vec3 q3_opaque_in_fog(ivec2 p, bool pane)
     vec3 behind_in = min(behind, vec3(1.0));
     vec3 blended = srgb_to_linear(shown * linear_to_srgb(bar_in) + (1.0 - shown) * linear_to_srgb(behind_in))
         + shown * (bar - bar_in) + (1.0 - shown) * (behind - behind_in);
+    // (pt_fog_q3_see_through: the game's fog pass over it at the pane's depth)
+    if(see_through)
+        blended = q3_see_through_fog(blended, fog_f, fog_n);
     vec3 ratio;
     for(int c = 0; c < 3; c++)
         ratio[c] = (held[c] > 1e-6) ? clamp(blended[c] / held[c], 0.0, 4.0) : 1.0;
@@ -597,12 +632,16 @@ vec3 q3_opaque_in_fog(ivec2 p, bool pane)
    2560 deep, show 0.81 to 0.87 of their alpha. The ratio is taken on the sum the
    fields hold, field 0's fog in it, so that sum comes out as that blend - field 0's
    fog goes, as it is in field 1 already - and it is not faded to 1 by the fog's
-   share. Where the fog covers the layer whole only what is behind it is left. */
-vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
+   share. Where the fog covers the layer whole only what is behind it is left.
+
+   A PANE THE GAME LAYS ITS FOG PASS OVER (`see_through`, pt_fog_q3_see_through,
+   q3_see_through_fog): through glass, the fog at the pane is laid back over that blend
+   as the game's fog pass lays it, all of it where the fog covers the pane whole. */
+vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane, bool see_through)
 {
     // (pt_fog_q3_glass_opaque: a texel that lets nothing through, in the map's fog)
     if (alpha >= 255.0 / 256.0 && global_ubo.pt_fog_q3_glass_opaque != 0 && q3_fog_through_on())
-        return q3_opaque_in_fog(p, pane);
+        return q3_opaque_in_fog(p, pane, see_through);
     float white = global_ubo.pt_maxlight * STORAGE_SCALE_HDR;
     if (!(white > 0.0) || alpha <= 1.0 / 256.0 || alpha >= 255.0 / 256.0)
         return vec3(1.0);
@@ -734,6 +773,9 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
     float shown = through ? alpha * (1.0 - pane_fog_lin) : alpha;
     vec3 blended = srgb_to_linear(shown * linear_to_srgb(layer_in) + (1.0 - shown) * linear_to_srgb(behind_in))
         + shown * (layer - layer_in) + (1.0 - shown) * (behind_shown - behind_in);
+    // (pt_fog_q3_see_through: the game's fog pass over it at the pane's depth, through glass)
+    if(through && see_through)
+        blended = q3_see_through_fog(blended, pane_fog_f, pane_fog_n);
     // (through glass: on the sum the fields hold - field 0's fog in it, a pane's glow
     // without the bias given back - as that blend, unfaded)
     if(through)
@@ -888,7 +930,7 @@ void combine_fullres_fields(ivec2 opos)
         if(q3_alpha >= 0.0)
         {
             q3_in_numbers = true;
-            q3_ratio = q3_split_in_numbers(p_reflect, q3_alpha, q3_pane);
+            q3_ratio = q3_split_in_numbers(p_reflect, q3_alpha, q3_pane, q3_pane && q3_pane_see_through(fresnel_encoded));
             color *= q3_ratio;
         }
 
@@ -1016,7 +1058,7 @@ void combine_fullres_fields(ivec2 opos)
             if(q3_alpha >= 255.0 / 256.0)
             {
                 q3_in_numbers = true;
-                q3_ratio = q3_opaque_in_fog(p_reflect, q3_pane);
+                q3_ratio = q3_opaque_in_fog(p_reflect, q3_pane, q3_pane && q3_pane_see_through(encoded));
                 color *= q3_ratio;
             }
         }

@@ -169,6 +169,10 @@ typedef struct {
     int         tcgen;              // Q3TCGEN_*
     int         num_tcmods;
     q3tcmod_t   tcmods[Q3S_MAX_TCMODS];
+    // depthWrite, or an implicit shader's stage (the game's implicitStateBits
+    // write depth, etlegacy tr_shader.c): a blended one is sorted "seeThrough" by the
+    // game and gets its fog pass (vkpt q3stages.c THE GAME'S FOG PASS)
+    bool        depth_write;
 } q3stage_t;
 
 // deformVertexes that move a surface over time, as RB_DeformTessGeometry does

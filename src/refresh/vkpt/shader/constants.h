@@ -99,6 +99,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_STAGE_EMIT     0x8000  // a stage<N>_emissive_factor: half float in the top of a stage's word 1
 #define Q3P_PROG_ADDED_ENV      0x10000 // a reflection map added as the game adds it (map_et_env_added), the program's only glow: kept whole under pt_q3_env_added_whole
 #define Q3P_PROG_BLEND_IN_NUMBERS 0x20000 // opaque, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers under pt_q3_blend_in_numbers
+#define Q3P_PROG_SEE_THROUGH    0x40000 // see-through, its first stage writes depth: the game sorts it seeThrough and lays its fog pass over it (q3stages.c THE GAME'S FOG PASS, pt_fog_q3_see_through)
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y
@@ -498,6 +499,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // -(4 + alpha), -5..-4, so that the combine pass tells the two apart (the layers' range
 // ends at -3, the panes' starts at -4; -3.5 is the line between). Steps of 1/256 there.
 #define REFLECTED_ALBEDO_Q3_PANE_BIAS 4.0
+
+// pt_fog_q3_see_through: ... and such a pane whose program is Q3P_PROG_SEE_THROUGH
+// further down still, -(6 + alpha), -7..-6 (the panes' range ends at -5; -5.5 is the
+// line), still read as a pane's alpha. Steps of 1/256 there too. Parked only with
+// the cvar on.
+#define REFLECTED_ALBEDO_Q3_SEE_THROUGH_BIAS 6.0
 
 // DLSS_RESPONSIVITY between primary_rays.rgen and checkerboard_interleave.comp (DLSS
 // split fields only). primary_rays writes field 0's PRIMARY surface verdict there:

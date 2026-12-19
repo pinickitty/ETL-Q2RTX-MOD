@@ -858,6 +858,8 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
             parse_tcmod(stage, text);
         } else if (!Q_stricmp(tok, "detail")) {
             stage->detail = true;
+        } else if (!Q_stricmp(tok, "depthwrite")) {
+            stage->depth_write = true;
         }
 
         // whatever is left of the line - wave parameters and so on
@@ -1471,6 +1473,8 @@ static q3shader_t *parse_shader(const q3entry_t *e)
         stage->blend = Q3BLEND_OPAQUE;
         stage->src_blend = Q3BF_NONE;
         stage->dst_blend = Q3BF_NONE;
+        // (all three write depth in the game, implicitBlend too: etlegacy tr_shader.c)
+        stage->depth_write = true;
         if (s->implicit == Q3IMPLICIT_MASK) {
             stage->alpha_test = true;
             stage->alpha_func = Q3ALPHA_GE128;

@@ -941,6 +941,26 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
     if (q3->translucent)
         p->flags |= Q3P_PROG_TRANSLUCENT;
+    /* THE GAME'S FOG PASS OVER A SEE-THROUGH SHADER (pt_fog_q3_see_through,
+       global_ubo.h). The game sorts a shader by its first blended stage: one that
+       writes depth (depthWrite; an implicit shader's, implicitBlend too) is a grate
+       or a window, SS_SEE_THROUGH, any other SS_BLEND0 - unless the script states a
+       sort. Up to SS_SEE_THROUGH a shader gets a fog pass (FP_EQUAL, etlegacy
+       tr_shader.c FinishShader / GeneratePermanentShader): the fog's colour laid over
+       all of it at its own depth, over what it and what is behind it made together;
+       SS_BLEND0 gets none. railgun's and radar's window_m03, radar's villwin glass.
+       The pass is drawn where the depth is EQUAL, so it lands only on a shader that
+       wrote its depth: a stated sort that low (or polygonOffset's, decal) on one that
+       writes none gets the pass and it fails against what is behind. Enemy Territory's
+       rule: Quake III gives the pass up to SS_OPAQUE only. */
+    if (q3->translucent && BSP_Q3_IsEnemyTerritory()) {
+        int sort = q3->sort ? q3->sort : q3->polygon_offset ? 4 : q3->stages[0].depth_write ? 5 : 9;
+        bool writes = false;    // (a stage that is not blended writes depth unasked)
+        for (int i = 0; i < q3->num_stages; i++)
+            writes |= q3->stages[i].depth_write || q3->stages[i].blend == Q3BLEND_OPAQUE;
+        if (sort <= 5 && writes)
+            p->flags |= Q3P_PROG_SEE_THROUGH;
+    }
     // Nothing in the shader brings light in: Quake III drew it full bright,
     // which in a path tracer would make every pixel of it a lamp. Its colour
     // stages are lit like any surface instead; what it adds still glows.
@@ -1941,7 +1961,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
@@ -1949,6 +1969,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
                (p->flags & Q3P_PROG_STAGE_EMIT) ? ", stage glow" : "",
                (p->flags & Q3P_PROG_ADDED_ENV) ? ", added reflection map (whole under pt_q3_env_added_whole)" : "",
                (p->flags & Q3P_PROG_BLEND_IN_NUMBERS) ? ", layers by alpha (in numbers under pt_q3_blend_in_numbers)" : "",
+               (p->flags & Q3P_PROG_SEE_THROUGH) ? ", see-through sort (the game's fog pass over it under pt_fog_q3_see_through)" : "",
                p->offset ? "in this frame's table" : "NOT IN THIS FRAME'S TABLE (drawn still)");
 
     for (int s = 0; s < p->num_stages; s++) {
