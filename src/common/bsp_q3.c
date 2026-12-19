@@ -526,7 +526,7 @@ bool BSP_Q3_DarkDecal(const q3shader_t *sh)
    that reads its corners' alpha, which has the same place to travel in
    (bsp_mesh.c corner_fade).
    ... AND ONE WITH A LIGHTMAP OF ITS OWN AS WELL (map_et_own_light_lightmapped,
-   2026-12-19, read as the map loads; 0 = left out, as before). The compiler
+   2026-12-19, read as the map loads; 1 by default, 0 = left out, as before). The compiler
    gives a lightmap to every face that has no "nolightmap", whatever its shader
    draws, and a shader that has no $lightmap stage never shows it: the game draws
    rgbGen vertex by the corners' colours on any face (etlegacy tr_bsp.c
@@ -549,7 +549,7 @@ bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
     if (!q3_liquid_map_is_et || !sh || !sh->alpha_test || sh->translucent || sh->additive ||
         sh->no_draw || sh->sky || sh->portal || sh->chrome || sh->fake_effect || sh->diffuse_stage < 0)
         return false;
-    if (lightmapNum >= 0 && (sh->implicit || Cvar_Get("map_et_own_light_lightmapped", "0", 0)->integer <= 0))
+    if (lightmapNum >= 0 && (sh->implicit || Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer <= 0))
         return false;
     if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
         return false;
@@ -1703,7 +1703,7 @@ static void build_own_light(q3load_t *L)
     if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer)
         return;
     const bool list = Cvar_Get("map_et_own_light_list", "0", 0)->integer != 0;
-    const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "0", 0)->integer > 0;
+    const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer > 0;
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
