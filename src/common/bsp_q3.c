@@ -1833,8 +1833,8 @@ static bool portal_room_bounds(const q3load_t *L, vec3_t mins, vec3_t maxs)
         if (c < 0 || c >= numclusters || !(Q_IsBitSet(row, c) || c == cluster))
             continue;
         for (int a = 0; a < 3; a++) {
-            mins[a] = min(mins[a], (float)LittleLong(L->leafs[i].mins[a]));
-            maxs[a] = max(maxs[a], (float)LittleLong(L->leafs[i].maxs[a]));
+            mins[a] = min(mins[a], (float)(int32_t)LittleLong(L->leafs[i].mins[a]));
+            maxs[a] = max(maxs[a], (float)(int32_t)LittleLong(L->leafs[i].maxs[a]));
         }
     }
     return mins[0] <= maxs[0];
@@ -3763,8 +3763,13 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         }
 
 #if USE_REF
-        VectorCopy(mins, out->mins);
-        VectorCopy(maxs, out->maxs);
+        // The leaf's box as the map has it (signed: LittleLong is unsigned, and a negative bound read
+        // through it was about 4.29e9). The centre above still takes the old reading - which liquid a
+        // leaf counts as is left as it was.
+        for (int k = 0; k < 3; k++) {
+            out->mins[k] = (float)(int32_t)LittleLong(in->mins[k]);
+            out->maxs[k] = (float)(int32_t)LittleLong(in->maxs[k]);
+        }
         out->visframe = -1;
 #endif
     }
@@ -3825,8 +3830,9 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 
 #if USE_REF
         for (int k = 0; k < 3; k++) {
-            out->mins[k] = (float)LittleLong(in->mins[k]);
-            out->maxs[k] = (float)LittleLong(in->maxs[k]);
+            // (signed: LittleLong is unsigned, and a negative bound read through it was about 4.29e9)
+            out->mins[k] = (float)(int32_t)LittleLong(in->mins[k]);
+            out->maxs[k] = (float)(int32_t)LittleLong(in->maxs[k]);
         }
         out->visframe = -1;
 #endif
