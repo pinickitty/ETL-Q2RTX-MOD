@@ -597,7 +597,7 @@ bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
    measured: one is a brush's side, small where the compiler chose its corners
    for it.
    ... AND ONE WHOSE $lightmap STAGE THE GAME DRAWS BY ITS CORNERS
-   (map_et_own_light_lightmap_stage, read with it; 0 by default, 2026-12-19). A
+   (map_et_own_light_lightmap_stage, read with it; 1 by default, 0 = none, 2026-12-19). A
    shader with a $lightmap stage was left out above on the view that the game
    draws that stage white on a face with no lightmap. It does not: the stage's
    image is white, and its colour the corners' (etlegacy tr_shader.c ParseStage:
@@ -629,7 +629,7 @@ static bool BSP_Q3_OwnLightOpaque(const q3shader_t *sh, int lightmapNum)
         return false;
     if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
         return false;
-    const bool by_stage = Cvar_Get("map_et_own_light_lightmap_stage", "0", 0)->integer > 0;
+    const bool by_stage = Cvar_Get("map_et_own_light_lightmap_stage", "1", 0)->integer > 0;
     bool lightmap_stage = false;
     for (int i = 0; i < sh->num_stages; i++) {
         const q3stage_t *st = &sh->stages[i];
@@ -1784,7 +1784,7 @@ static float own_light_of(const byte *c)
 }
 
 /* ... AND A FLAT FACE AT FULL LIGHT AT EVERY CORNER (map_et_own_light_flat_full,
-   read as the map loads; 0 by default, 2026-12-19). Under map_et_own_light_opaque
+   read as the map loads; 1 by default, 0 = none, 2026-12-19). Under map_et_own_light_opaque
    1 a flat face lit at its corners is lit by the trace, which on the whole shows
    such faces as the game does (the 7 maps that have them, 35 views: 0.97 to 1.04
    of the game's light over them, review_day/fixes/b10_panes/pred_flat.txt). Not
@@ -1921,7 +1921,7 @@ static bool portal_corner_lit(const q3shader_t *sh, int lightmapNum)
 
 /* ... OR A LARGE ONE WHOSE CORNERS' NORMALS ARE NOT ITS FACES'
    (map_et_own_light_opaque_bent, 2026-12-19, read as the map loads with
-   map_et_own_light_opaque; 0 by default = none, as before). The size limit
+   map_et_own_light_opaque; 0.42 by default, 0 = none, as before). The size limit
    above leaves a large model to the trace, held to the lightmaps gathered by
    place, on the ground that the game's corner light follows its faces there.
    That holds only where the compiler lit the corners by normals that are the
@@ -1990,8 +1990,8 @@ static void build_own_light(q3load_t *L)
     const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer > 0;
     const int opaque = Cvar_Get("map_et_own_light_opaque", "1", 0)->integer;
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
-    const float opaque_bent = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_bent", "0", 0)->value : 0.0f;
-    const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "0", 0)->integer > 0;
+    const float opaque_bent = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_bent", "0.42", 0)->value : 0.0f;
+    const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "1", 0)->integer > 0;
     int solid = 0, solid_corners = 0;
     vec3_t room_mins, room_maxs;
     const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
