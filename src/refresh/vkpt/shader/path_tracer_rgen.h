@@ -2130,6 +2130,40 @@ get_polygon_light_mis_weight(float roughness, vec3 N, vec3 V, vec3 L, uint clust
 	return (isnan(w) || isinf(w)) ? 1.0 : clamp(w, 0, 1);
 }
 
+/* A CAST LAMP'S SHINE ON THE FIRST SURFACE (pt_q3_surfacelight_no_shine,
+   global_ubo.h; 2026-12-19, Enemy Territory). What is kept of the highlight
+   light sampling finds of a lamp whose light is the one its compiler cast
+   (material.c THE LIGHT ITS COMPILER CAST, pt_q3_surfacelight) - copy_light
+   marks such a light in its window's y. Cast at the compiler's strength, the
+   ceiling panels' highlight on the floor under them went up with it, and the
+   floor's diffuse light, held to its lightmap, did not: a grey-blue sheen over
+   caen2's wood floor (view 2) and etl_supply's and etl_sp_delivery's tiles, the
+   game showing none. With every shine taken out the lamps left those floors as
+   they were, and with only the light-sampled highlight taken out as well; what
+   the reflection rays find there (the lit walls, the panel's own glow) made no
+   difference. That test took the light-sampled highlight out at what a bounce
+   hits too (a glossy wall's highlight of the panel, seen in the floor), so over
+   1 the caller takes it out there as well, should the first surface's not be
+   all of it. Not a metal's, which has no other colour than its shine: the
+   metallic the surface was made with, worked back from its albedo and
+   reflectivity (get_reflectivity), over a half keeps it all, as the shine's
+   own limit (q3_compose.glsl q3_shine_cap). Returns the share kept, 1 = all. */
+float q3_cast_shine(int light_index, vec3 albedo, vec3 base_reflectivity)
+{
+	if (global_ubo.pt_q3_surfacelight_no_shine <= 0.0 || light_index < 0 || light_index >= MAX_LIGHT_POLYS)
+		return 1.0;
+	const vec4 p3 = light_buffer.light_polys[light_index * LIGHT_POLY_VEC4S + 3];
+	if (uint(p3.z) != DYNLIGHT_POLYGON || light_buffer.light_polys[light_index * LIGHT_POLY_VEC4S + 4].z < 0.5)
+		return 1.0;
+	// reflectivity - 0.04 = m (b - 0.04) and albedo / 0.96 = b (1 - m), so this
+	// is m (b - 0.04) / (b - 0.04 m): 0 for a non-metal, 1 for a metal
+	const vec3 d = base_reflectivity - vec3(0.04);
+	const float s = d.r + d.g + d.b, t = s + (albedo.r + albedo.g + albedo.b) / 0.96;
+	if (abs(t) > 1e-6 && s / t > 0.5)
+		return 1.0;
+	return 1.0 - min(global_ubo.pt_q3_surfacelight_no_shine, 1.0);
+}
+
 float get_unshadowed_env_path_contrib(
 	vec3 normal,
 	vec3 view_direction,
@@ -2327,6 +2361,10 @@ get_direct_illumination(
 		vec3 specular_brdf = GGX_times_NdotL(view_direction, normalize(pos_on_light - position),
 			normal, roughness, base_reflectivity, 0.0, specular_factor, F);
 		specular = radiance * specular_brdf * direct_specular_weight;
+		// (a cast lamp's, on the first surface - over 1, at a bounce's hit as
+		// well: q3_cast_shine)
+		if (bounce == 0 || global_ubo.pt_q3_surfacelight_no_shine > 1.0)
+			specular *= q3_cast_shine(light_index, albedo, base_reflectivity);
 	}
 
 	float NdotL = max(0, dot(normal, L));

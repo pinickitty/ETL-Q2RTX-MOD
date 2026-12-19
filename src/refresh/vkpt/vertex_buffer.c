@@ -1720,6 +1720,11 @@ copy_light(light_poly_t* light, float* vblight, const float* sky_radiance)
 	vblight[17] = (light->type == DYNLIGHT_SPHERE || light->type == DYNLIGHT_SPOT) ? light->window[0] : 0.f;
 	vblight[18] = 0.f;
 	vblight[19] = 0.f;
+	// a world lamp whose light is the one its compiler cast (material.c THE
+	// LIGHT ITS COMPILER CAST): its window's y, which no polygon light reads
+	// otherwise - read by q3_cast_shine in the shaders (pt_q3_surfacelight_no_shine)
+	if (light->type == DYNLIGHT_POLYGON && light->material && light->material->q3_cast)
+		vblight[18] = 1.f;
 
 	// A stained glass tile's light (DYNLIGHT_WINDOW, stained_glass.h): the
 	// material index rides in the spot profile's slot, twice over plus the

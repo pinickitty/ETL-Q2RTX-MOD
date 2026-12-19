@@ -784,6 +784,9 @@ direct_lighting_restir(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq,
 			direct_specular,
 			vis,
 			null_light);
+		// (a cast lamp's shine: q3_cast_shine, path_tracer_rgen.h)
+		if(r.y != RESTIR_ENV_ID)
+			direct_specular *= q3_cast_shine(int(r.y), primary_albedo, primary_base_reflectivity);
 
 		
 		high_freq += direct_diffuse;
