@@ -77,6 +77,8 @@ static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is al
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
+static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
+static cvar_t *etl_rain_skip;       // ... but never on these maps (the snow and desert ones), names with spaces between
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
@@ -315,6 +317,55 @@ static void etl_omni_bot_counts(const char *omni, int bots)
     Z_Free(out);
 }
 
+/* RAIN (2026-12-19): ET's client game rains where a map's worldspawn has an
+   "atmosphere" key (radar). etlengine adds radar's rain to the maps with none
+   (src/etl/sys/etl_capture.c ETE_GetEntityToken), when ET's console has
+   etl_rain 1 and the map is not in etl_rain_skip as it loads. Ours are said
+   to it under the same names: on its command line, and again whenever one
+   changes (for the next map load). Its rain is cg_atmosphericEffects', as
+   radar's: 0 none (realshot.sh's test pictures). */
+#define ETL_RAIN_SKIP_DEFAULT   "etl_frostbite etl_ice fueldump railgun etl_warbell et_village " \
+                                "oasis capuzzo goldrush et_mor teuthonia_final"
+
+/* etl_rain_skip as ET's command line and console can take it in quotes: no
+   quotes, no ';', no '+' (Com_ParseCommandLine cuts its line at every '+',
+   in quotes too), never empty. No longer than ETL_RAIN_SKIP_MAX: the
+   engine's whole command line is MAX_STRING_CHARS (etl_sys.c ETE_Init) and
+   the map to load comes after this - a longer list would cut that off. */
+#define ETL_RAIN_SKIP_MAX       400
+
+static void etl_rain_skip_value(char *out, size_t size)
+{
+    size_t i, len;
+
+    len = Q_strlcpy(out, etl_rain_skip->string, min(size, (size_t)ETL_RAIN_SKIP_MAX + 1));
+    if (len > ETL_RAIN_SKIP_MAX) {
+        // the cut name goes whole: half a name would be another map's
+        for (i = strlen(out); i > 0 && out[i - 1] != ' ' && out[i - 1] != ','; i--)
+            ;
+        out[i] = 0;
+        Com_WPrintf("etl_rain_skip is longer than %d letters, only this much of it is used: %s\n",
+                    ETL_RAIN_SKIP_MAX, out);
+    }
+    for (i = 0; out[i]; i++)
+        if (out[i] == '"' || out[i] == ';' || out[i] == '+' || out[i] == '\n' || out[i] == '\r')
+            out[i] = ' ';
+    if (!out[0])
+        Q_strlcpy(out, " ", size);
+}
+
+static void etl_rain_push(cvar_t *self)
+{
+    char skip[MAX_STRING_CHARS], cmd[MAX_STRING_CHARS + 64];
+
+    (void)self;
+    if (etl.state != ETL_RUNNING)
+        return;     // etl_start gives them
+    etl_rain_skip_value(skip, sizeof(skip));
+    Q_snprintf(cmd, sizeof(cmd), "set etl_rain %d; set etl_rain_skip \"%s\"", etl_rain->integer ? 1 : 0, skip);
+    etl.api->command(cmd);
+}
+
 static bool etl_start(const char *map)
 {
     char    path[MAX_OSPATH], omni[MAX_OSPATH];
@@ -370,7 +421,9 @@ static bool etl_start(const char *map)
     // room for the bots: ET's 20 players held 13 of 24 (Step 7, 2026-12-11)
     char maxclients[16];
     Q_snprintf(maxclients, sizeof(maxclients), "%d", max(20, min(etl_bots->integer + 4, 64)));
-    const char *argv[40];
+    char rain_skip[MAX_STRING_CHARS];
+    etl_rain_skip_value(rain_skip, sizeof(rain_skip));
+    const char *argv[48];
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
     ARG3("+set", "fs_game", etl_fs_game->string);
@@ -392,6 +445,8 @@ static bool etl_start(const char *map)
        its default of 125 made a faster screen show the same ET frame twice
        (about 19 times a second at 144 Hz). 500 is the most ET accepts. */
     ARG3("+set", "com_maxfps", "500");
+    ARG3("+set", "etl_rain", etl_rain->integer ? "1" : "0");     // RAIN
+    ARG3("+set", "etl_rain_skip", rain_skip);
 #undef ARG3
     if (online) {
         argv[argc++] = "+connect";
@@ -2334,6 +2389,10 @@ void CL_ETL_Init(void)
     etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
+    etl_rain = Cvar_Get("etl_rain", "1", CVAR_ARCHIVE);
+    etl_rain->changed = etl_rain_push;
+    etl_rain_skip = Cvar_Get("etl_rain_skip", ETL_RAIN_SKIP_DEFAULT, 0);
+    etl_rain_skip->changed = etl_rain_push;
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);

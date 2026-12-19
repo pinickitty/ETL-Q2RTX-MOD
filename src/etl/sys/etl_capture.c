@@ -733,12 +733,200 @@ static void ETE_RenderScene(const refdef_t *fd)
 	ete_gl1.RenderScene(fd);
 }
 
+/* ---- RAIN on maps without weather of their own (2026-12-19) ----
+ *
+ * The client game's rain and snow (cgame cg_atmospheric.c) come from the
+ * worldspawn's "atmosphere" key, which it reads (cg_spawn.c SP_worldspawn)
+ * from the level's entity string token by token through GetEntityToken: the
+ * renderer's copy of the string (tr_bsp.c R_GetEntityToken). Only the client
+ * game reads that copy - the server and its game (qagame) parse their own
+ * (sv_game.c, the collision map's) - so a key added here is seen by the
+ * client game alone: its rain is drawn, nothing the server knows changes.
+ *
+ * At LoadWorld it is decided, from two cvars the host sets (src/client/etl.c
+ * etl_rain_push: q2rtx's etl_rain and etl_rain_skip, under the same names in
+ * ET's console), whether this map gets rain:
+ *   etl_rain       1: maps with no "atmosphere" of their own rain; 0: none
+ *   etl_rain_skip  map names (spaces or commas between) that never do: the
+ *                  snow and desert maps
+ * A map with its own "atmosphere" key (radar's rain, railgun's and warbell's
+ * snow), whatever its value, is passed through as it is.
+ *
+ * The rain is radar's own, the one stock map that rains, with one addition:
+ * H=512, the cgame's "lower the ceiling" (cg_atmospheric.c
+ * CG_ParticleGenerate, baseHeightOffset). A drop starts anywhere between the
+ * ground and the map's sky; where the sky is high above the play, as on
+ * battery, most drops fell far above the eye, out of the picture. H keeps
+ * each start at most 512 units above the eye, as the stock snow presets do
+ * (H=512, H=608). battery view 1 (2026-12-19, etl_rain_width 8 to make the
+ * drops countable): 570 -> 900 drops drawn a frame, 5600 -> 13200 pixels
+ * of rain on the screen.
+ * It falls only where the map's tracemap (maps/<map>_tracemap.tga) has sky
+ * above: under a roof it does not (BG_GetSkyHeightAtPoint); with no
+ * tracemap there is none.
+ * cg_atmosphericEffects 0 (realshot.sh, the test pictures) turns it off as it
+ * turns radar's off. */
+#define ETE_RAIN_ATMOSPHERE "T=RAIN,B=5 10,C=0.5,G=0.5 2,BV=50 50,GV=200 200,W=1 2,H=512,D=2000"
+
+static refimport_t ete_ri;          /* the client's services to its renderer (its cvars, its print) */
+
+enum
+{
+	ETE_RAIN_START,         /* the next token is the stream's first: the worldspawn's '{' */
+	ETE_RAIN_WORLDSPAWN,    /* in the worldspawn's keys and values */
+	ETE_RAIN_VALUE,         /* "atmosphere" was given in place of its '}': the value next */
+	ETE_RAIN_CLOSE,         /* ... and then that '}' */
+	ETE_RAIN_PAST           /* past the worldspawn: the rest as it is */
+};
+static qboolean ete_rain_add;       /* this map gets rain */
+static int      ete_rain_state = ETE_RAIN_START;
+static int      ete_rain_tokens;    /* the worldspawn's tokens after its '{': even, a key comes next */
+
+/* is <map> one of the names in <list> (spaces or commas between) */
+static qboolean ETE_RainSkipped(const char *map, const char *list)
+{
+	char        name[MAX_QPATH];
+	const char *s = list;
+
+	while (*s)
+	{
+		int len = 0;
+
+		while (*s == ' ' || *s == ',' || *s == '\t')
+		{
+			s++;
+		}
+		while (*s && *s != ' ' && *s != ',' && *s != '\t')
+		{
+			if (len < (int)sizeof(name) - 1)
+			{
+				name[len++] = *s;
+			}
+			s++;
+		}
+		name[len] = '\0';
+		if (len && !Q_stricmp(name, map))
+		{
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
+
+/* a new world: whether it gets rain (the cvars are read now) */
+static void ETE_RainWorld(const char *world)
+{
+	char       map[MAX_QPATH];
+	const char *base = world ? world : "";
+	const char *s;
+	char       *dot;
+	cvar_t     *rain, *skip;
+
+	ete_rain_state  = ETE_RAIN_START;
+	ete_rain_tokens = 0;
+	ete_rain_add    = qfalse;
+	if (!ete_ri.Cvar_Get)
+	{
+		return;
+	}
+
+	/* "maps/oasis.bsp" -> "oasis" */
+	for (s = base; *s; s++)
+	{
+		if (*s == '/' || *s == '\\')
+		{
+			base = s + 1;
+		}
+	}
+	Q_strncpyz(map, base, sizeof(map));
+	dot = strrchr(map, '.');
+	if (dot)
+	{
+		*dot = '\0';
+	}
+
+	/* off unless the host says (etlhost, the headless test host, does not) */
+	rain = ete_ri.Cvar_Get("etl_rain", "0", 0);
+	skip = ete_ri.Cvar_Get("etl_rain_skip", "", 0);
+	ete_rain_add = (qboolean)(map[0] && rain && rain->integer && !(skip && ETE_RainSkipped(map, skip->string)));
+}
+
+/* the entity string's tokens to the client game, with the rain's key added
+ * to the worldspawn at its end, unless it has an "atmosphere" of its own */
+static qboolean ETE_GetEntityToken(char *buffer, size_t size)
+{
+	qboolean more;
+
+	switch (ete_rain_state)
+	{
+	case ETE_RAIN_VALUE:
+		Q_strncpyz(buffer, ETE_RAIN_ATMOSPHERE, size);
+		ete_rain_state = ETE_RAIN_CLOSE;
+		return qtrue;
+	case ETE_RAIN_CLOSE:
+		Q_strncpyz(buffer, "}", size);
+		ete_rain_state = ETE_RAIN_PAST;
+		return qtrue;
+	default:
+		break;
+	}
+
+	more = ete_gl1.GetEntityToken(buffer, size);
+	if (!more)
+	{
+		/* the end: GL1 has gone back to the start of the string */
+		ete_rain_state  = ETE_RAIN_START;
+		ete_rain_tokens = 0;
+		return more;
+	}
+
+	switch (ete_rain_state)
+	{
+	case ETE_RAIN_START:
+		ete_rain_tokens = 0;
+		ete_rain_state  = (ete_rain_add && !strcmp(buffer, "{")) ? ETE_RAIN_WORLDSPAWN : ETE_RAIN_PAST;
+		break;
+	case ETE_RAIN_WORLDSPAWN:
+		if (!(ete_rain_tokens & 1))     /* a key, or the worldspawn's end */
+		{
+			if (!strcmp(buffer, "}"))
+			{
+				if (size > sizeof("atmosphere"))
+				{
+					Q_strncpyz(buffer, "atmosphere", size);
+					ete_rain_state = ETE_RAIN_VALUE;
+					if (ete_ri.Printf)
+					{
+						ete_ri.Printf(PRINT_ALL, "etl_rain: rain on %s (etl_rain 0 or etl_rain_skip for none)\n", ete_world);
+					}
+				}
+				else
+				{
+					ete_rain_state = ETE_RAIN_PAST;
+				}
+				break;
+			}
+			if (!Q_stricmp(buffer, "atmosphere"))
+			{
+				ete_rain_state = ETE_RAIN_PAST;     /* weather of its own */
+				break;
+			}
+		}
+		ete_rain_tokens++;
+		break;
+	default:
+		break;
+	}
+	return more;
+}
+
 static void ETE_LoadWorld(const char *name)
 {
 	Q_strncpyz(ete_world, name ? name : "", sizeof(ete_world));
 	ete_world_serial++;
 	ete_num_remaps = 0;
 	ete_remap_serial++;
+	ETE_RainWorld(name);
 	ete_gl1.LoadWorld(name);
 }
 
@@ -837,6 +1025,7 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	}
 	ete_gl1 = *gl1;
 	ete_re  = ete_gl1;
+	ete_ri  = *rimp;
 
 	ete_re.Shutdown             = ETE_Shutdown;
 	ete_re.BeginFrame           = ETE_BeginFrame;
@@ -852,6 +1041,7 @@ refexport_t *GetRefAPI(int apiVersion, refimport_t *rimp)
 	ete_re.SetGlobalFog         = ETE_SetGlobalFog;
 	ete_re.RenderScene          = ETE_RenderScene;
 	ete_re.LoadWorld            = ETE_LoadWorld;
+	ete_re.GetEntityToken       = ETE_GetEntityToken;
 	ete_re.RemapShader          = ETE_RemapShader;
 	ete_re.LerpTag              = ETE_LerpTag;
 	ete_re.ProjectDecal         = ETE_ProjectDecal;
