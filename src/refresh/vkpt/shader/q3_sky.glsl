@@ -110,6 +110,20 @@ pictures of 256 to 1024) are read at mip 0 to 1 all over the sky, as before
 or nearly; the star layer etl_frostbite, etl_adlernest, goldrush and pirates
 share (nightsky1, scale 10) at 1 overhead to 3 at the horizon. The game's
 r_picmip 1, one mip coarser still, is a player's setting and is not copied.
+
+READ AS THE GAME READS IT (pt_q3_sky_lod_iso, 2026-12-19). The game has no
+anisotropic filter on the sky: the larger side of a pixel's footprint picks the
+mip. Low over the horizon, where the dome is stretched one way, it reads
+etl_beach's stars at a mip where they are gone, and its low sky is empty (view
+2); the 16x anisotropic filter kept them sharp across the stretch, about 25
+faint dots there. Above 0 a layer is read with one trilinear tap at the mip of
+the footprint's larger side, no coarser than pt_q3_sky_lod_most (set that to 8
+with it, or the low sky stops at mip 3). Overhead the footprint is round and
+nothing changes. 0 = the anisotropic read, as before.
+
+pixel_angle below 0 reads the layers at their last mip, their mean: the sky
+without its stars, that primary_rays.rgen takes them off against
+(pt_dlss_sky_layer).
 */
 
 /* q1_fog: a Quake 1 sky's fog as its rerelease draws it (global_ubo.h
@@ -118,7 +132,8 @@ r_picmip 1, one mip coarser still, is a player's setting and is not copied.
    QuakeSpasm's r_skyfog overlay. e1m7: 0.85 of the way to its purple fog. Only
    the sky as SEEN passes it (env_map_seen); the light paths pass vec4(0).
    pixel_angle: the angle one pixel spans along this ray, in radians (above);
-   0 = the layers at full detail, as the light paths read them. */
+   0 = the layers at full detail, as the light paths read them; below 0 at
+   their mean (above). */
 vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_angle)
 {
 	if (!Q3_SHADERS)    // spec_q3 0 (global_ubo.h)
@@ -173,15 +188,23 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_
 			// shape kept
 			vec2 size = vec2(global_textureSize(image, 0));
 			float texels_x = length(uv_x * size), texels_y = length(uv_y * size);
-			float lod = log2(max(max(min(texels_x, texels_y), max(texels_x, texels_y) * (1.0 / 16.0)), 1e-8));
-			if (lod > most_lod)
+			// (pt_q3_sky_lod_iso: the larger side's mip, one tap, as the game reads it)
+			if (global_ubo.pt_q3_sky_lod_iso > 0.0)
+				src = global_textureLod(image, uv, min(log2(max(max(texels_x, texels_y), 1e-8)), most_lod));
+			else
 			{
-				float shrink = exp2(most_lod - lod);
-				uv_x *= shrink;
-				uv_y *= shrink;
+				float lod = log2(max(max(min(texels_x, texels_y), max(texels_x, texels_y) * (1.0 / 16.0)), 1e-8));
+				if (lod > most_lod)
+				{
+					float shrink = exp2(most_lod - lod);
+					uv_x *= shrink;
+					uv_y *= shrink;
+				}
+				src = global_textureGrad(image, uv, uv_x, uv_y);
 			}
-			src = global_textureGrad(image, uv, uv_x, uv_y);
 		}
+		else if (pixel_angle < 0.0)
+			src = global_textureLod(image, uv, 20.0);    // the layer's mean: its last mip (pt_dlss_sky_layer)
 		else
 			src = global_textureLod(image, uv, 0.0);
 		/* A CLOUD IMAGE THAT COMES DECODED (2026-12-09, Q3_SKY_LAYER_SRGB). The

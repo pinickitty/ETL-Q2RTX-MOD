@@ -798,7 +798,9 @@ flow_pass_lay_as(ivec2 ipos, vec4 volume, bool in_front, float effects_near, uin
 		// volume goes over what is, and veils the layer where it begins in front of
 		// them (store_particle_layer; flow_volume_alone inline). Field 0 owns the layer.
 		transparent = alpha_blend_premultiplied(volume, transparent);
-		if (field == 0u && effects_near > 0.0 && in_front)
+		// (pt_dlss_sky_layer: a sky pixel with no effect has the sky's stars in
+		// the layer, and the volume is in front of those as well)
+		if (field == 0u && in_front && (effects_near > 0.0 || global_ubo.pt_dlss_sky_layer > 0.0))
 			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, imageLoad(IMG_DLSS_PARTICLE_LAYER, ipos) * (1.0 - volume.a));
 	}
 	else if (in_front)
@@ -1118,6 +1120,25 @@ store_particle_layer(ivec2 ipos, vec4 overlay)
 	vec4 layer = overlay * global_ubo.flt_scale_overlay;
 	layer.rgb *= STORAGE_SCALE_HDR;
 	imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, layer);
+}
+
+/* (pt_dlss_sky_layer, at the sky below) whether a whole-map fog of the map's
+   reaches the sky: fog.c's density.y, 1 = the sky left clear (q3_compose.glsl
+   q3_whole_map_fog_at) */
+bool
+sky_fogged_whole_map()
+{
+	if (global_ubo.fog_enable == 0)
+		return false;
+	for (int i = 0; i < MAX_FOG_VOLUMES; i++)
+	{
+		uint a = global_ubo.fog_volumes[i].is_active;
+		if (a == 0u)
+			break;
+		if (a == 2u && global_ubo.fog_volumes[i].density.y != 1.0)
+			return true;
+	}
+	return false;
 }
 
 void
@@ -1758,6 +1779,29 @@ main()
 			env *= global_ubo.pt_sky_brightness;
 		else
 			env *= global_ubo.pt_physical_sky_brightness;
+
+		/* THE SKY'S STARS PAST RAY RECONSTRUCTION (pt_dlss_sky_layer, global_ubo.h).
+		   What the sky's layers add over their own mean (q3_sky.glsl, a pixel angle
+		   below 0) - etl_beach's stars - goes to RR's transparency layer, which it
+		   lays over its output without denoising, and the colour keeps the rest,
+		   so the two add up to the sky as before. Only where the layer has no
+		   effect in this pixel, neither cover nor light (the stars behind a
+		   particle stay in the colour, and the layer keeps what was stored),
+		   in field 0, which owns the layer, and not under a whole-map fog that
+		   reaches the sky (the layer's fog is an effect's, not the sky's). The
+		   Flow volume in front: its alpha here where it is marched inline, the
+		   flow pass's veil where it is a pass of its own (flow_pass_lay_as). */
+		if (global_ubo.pt_dlss_sky_layer > 0.0 && global_ubo.pt_dlss_particle_layer != 0 && secondField == 0u
+			&& global_ubo.q3_sky_num_layers > 0 && all(equal(overlay, vec4(0.0))) && !sky_fogged_whole_map())
+		{
+			vec3 sky_mean = env_map_seen(ray.direction, false, -1.0) * global_ubo.pt_env_scale
+				* (global_ubo.environment_type == ENVIRONMENT_STATIC ? global_ubo.pt_sky_brightness : global_ubo.pt_physical_sky_brightness);
+			vec3 stars = max(env - sky_mean, vec3(0.0));
+			env -= stars;
+			// behind the Flow volume the colour keeps (effects), as the sky is
+			store_particle_layer(ipos, vec4(stars * (1.0 - effects.a), 0.0));
+		}
+
 		// cards past the sky brush (glow_past_sky), not dimmed with the sky
 		if (global_ubo.pt_effects_past_sky > 0 && found_intersection(ray_payload_geometry))
 			env += glow_past_sky(ray, ray.t_max);
