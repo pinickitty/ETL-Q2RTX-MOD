@@ -1671,6 +1671,8 @@ void CL_ETL_Disconnect(void);
 void CL_ETL_Frame(void);            // before the screen is drawn
 void CL_ETL_RenderView(void);       // V_RenderView: its camera and entities
 void CL_ETL_FixRefdef(void);        // ...and after the refdef is filled
+// refdef_t.shader_time: `ours`, or ET's game's view clock (etl.c SHADER CLOCK, etl_shader_clock)
+float CL_ETL_ShaderTime(float ours);
 bool CL_ETL_Active(void);
 // the light Enemy Territory gives a model at `at` (etl.c A MODEL'S OWN LIGHT): `lift` more ambient, 0..255
 bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent);

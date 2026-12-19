@@ -271,7 +271,8 @@ void CL_AddQ3LampsToScene(void)
 
     float half = cl_q3_lamp_cone->value * 0.5f;
     clamp(half, 1.0f, 89.0f);
-    const float time = cl.time * 0.001f;   // = cl.refdef.time, q3deform.c's clock
+    // = cl.refdef.shader_time, q3deform.c's clock
+    const float time = CL_ETL_ShaderTime(cl.time * 0.001f);
 
     for (int i = 0; i < num_q3lamps; i++) {
         const q3lamp_t *lamp = &q3lamps[i];

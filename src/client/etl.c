@@ -72,6 +72,7 @@ static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never,
 static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
 static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
+static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on ET's game clock, 0 ours - see SHADER CLOCK
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
@@ -123,6 +124,8 @@ static struct {
     float               view_fov_y;
     unsigned            rain_shown;
     int                 view_rdflags;
+    bool                have_clock;             // view_time is set (SHADER CLOCK)
+    int                 view_time;              // its main view's time, ms
     int                 screen_w, screen_h;     // ET's screen: ours, when it started
     unsigned            limbo_since, limbo_closed;  // cls.realtime: only its limbo camera drawn since; closed at
 
@@ -416,6 +419,7 @@ static void etl_map_started(void)
     etl.start_ms = cls.realtime;
     etl.script_next = 0;
     etl.have_view = false;
+    etl.have_clock = false;
 }
 
 void CL_ETL_MapLoaded(void)
@@ -440,6 +444,7 @@ void CL_ETL_MapLoaded(void)
         Q_strlcpy(etl.map, name, sizeof(etl.map));
         etl.active = true;
         etl.have_view = false;
+        etl.have_clock = false;
         return;
     }
     etl.following[0] = 0;
@@ -1603,6 +1608,10 @@ void CL_ETL_RenderView(void)
 
     if (etl_show->integer && cls.realtime - etl.show_time >= 1000) {
         etl.show_time = cls.realtime;
+        // both clocks (SHADER CLOCK)
+        if (etl_show->integer > 1 && view)
+            Com_Printf("ET: clock: its view %d ms, ours %d ms; shaders on %s\n", view->time, cl.time,
+                       etl_shader_clock->integer ? "its" : "ours");
         if (etl_show->integer > 2 && scene) {
             for (int i = 0; i < scene->num_views; i++) {
                 const ete_view_t *v = &scene->views[i];
@@ -2157,6 +2166,65 @@ void CL_ETL_FixRefdef(void)
     }
 }
 
+/*
+===============================================================================
+
+SHADER CLOCK (etl_shader_clock, 2026-12-18; 0 by default)
+
+A Quake III shader's waves and scrolls (rgbGen / alphaGen wave, tcMod scroll,
+turb, rotate, stretch, animMap), its deformVertexes, the sky's clouds and a
+portal camera's swing run on the renderer's clock. GL1 takes that from the
+view the client game draws (cg_view.c refdef.time = cg.time; tr_scene.c
+floatTime): ET's own game clock. Ours ran them on our client's
+(refdef_t.time = cl.time, view.c), which starts with our map's load and is
+not ET's, so at the same moment of ET's game - the test pictures are taken
+at stock's (shottimes.sh) - battery's sea foam (rgbGen wave sin 0.2 0.1 0 0.2
+and sin 0.15 0.1 0.1 0.15: 0.1 to 0.3 every 5 s) and pirates' (sin 0 0.3 0
+0.09) stood at another phase than stock's: battery view 2 came out 1.087
+times stock's light, 42% of its patches apart.
+
+1: refdef_t.shader_time is the time of ET's main view this frame
+(ete_view_t.time, the clock GL1 draws that scene at); 0: ours. Only what
+animates a Quake III shader reads it (vkpt: vkpt_q3_upload and its motion
+vectors, the program glows as lights, q3deform.c, vkpt_q3_sky_upload,
+vkpt_q3_quad_upload, cameras.c's portals; here q3lamps.c, whose lamps move
+with q3deform.c's). The rest keeps refdef_t.time: our own water, glass and
+Quake 1/2 effects, the sun, the frame time the eye's adaptation, bloom and
+the fog's history step by. ET's clock carries on from map to map
+(sv_serverTimeReset 0) and jumps when its game starts one again; a jump of a
+second or more is no motion to the stages' motion vectors (vertex_buffer.c),
+as our own clock's are (main.c time_prev). Before ET's first view of a map
+the clock is ours; a frame with no view of its keeps the last. Kept under a
+day, as vkpt_q3_upload keeps its own: a float of a long-running server's
+milliseconds would lose them.
+
+Not followed, as before: a remap's time offset (remapShader's third word,
+taken off the clock for that shader by GL1); an entity's shaderTime GL1
+leaves out too (tr_backend.c).
+
+===============================================================================
+*/
+
+float CL_ETL_ShaderTime(float ours)
+{
+    if (!etl_shader_clock || !etl_shader_clock->integer || !CL_ETL_Active())
+        return ours;
+
+    const ete_scene_t *scene = etl.api->scene();
+    const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
+    if (view) {
+        etl.view_time = view->time;
+        etl.have_clock = true;
+    }
+    if (!etl.have_clock)
+        return ours;
+
+    int ms = etl.view_time % 86400000;
+    if (ms < 0)
+        ms += 86400000;
+    return ms * 0.001f;
+}
+
 void CL_ETL_Init(void)
 {
     etl_game = Cvar_Get("etl_game", "0", 0);
@@ -2170,6 +2238,7 @@ void CL_ETL_Init(void)
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);
     etl_entities = Cvar_Get("etl_entities", "1", 0);
+    etl_shader_clock = Cvar_Get("etl_shader_clock", "0", 0);
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);

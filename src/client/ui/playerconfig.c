@@ -330,6 +330,7 @@ static void Preview_Draw(playerPreview_t *pv, menuFrameWork_t *self)
     int i;
 
     pv->refdef.time = uis.realtime * 0.001f;
+    pv->refdef.shader_time = pv->refdef.time;   // a Quake III skin's stages
 
     Preview_UpdateDrag(pv);
     Preview_RunFrame(pv);

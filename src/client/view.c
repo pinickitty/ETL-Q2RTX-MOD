@@ -832,6 +832,8 @@ void V_RenderView(void)
                          cl.refdef.height, &cl.refdef.fov_x, &cl.refdef.fov_y);
 
         cl.refdef.time = cl.time * 0.001f;
+        // ours, or ET's game's clock (etl.c SHADER CLOCK)
+        cl.refdef.shader_time = CL_ETL_ShaderTime(cl.refdef.time);
 
         if (cl.frame.areabytes) {
             cl.refdef.areabits = cl.frame.areabits;

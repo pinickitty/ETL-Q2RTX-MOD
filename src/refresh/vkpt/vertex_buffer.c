@@ -1972,8 +1972,8 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	// Doom 3's lights as the game has them now (LIVE LIGHTS), before copy_light
 	d3_levels_frame(lbo);
 
-	// the clock vkpt_q3_upload draws the programs at, below
-	light_time = vkpt_refdef.fd ? vkpt_refdef.fd->time : 0.f;
+	// the clock vkpt_q3_upload draws the programs at, below (refdef_t.shader_time)
+	light_time = vkpt_refdef.fd ? vkpt_refdef.fd->shader_time : 0.f;
 	if (++glow_frame == 0)
 		glow_frame = 1;
 	// the profiler's "lights" row (cpuprof.h): the lists and the lights, to the materials
@@ -2175,10 +2175,25 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	// table below records where each material's program landed. Straight into
 	// the mapped staging, each vec4 written once.
 	// time_prev: the UBO's, set earlier in vkpt_prepare_frame, so a moving
-	// picture's vector runs on the same clock as everything else's
+	// picture's vector runs on the same clock as everything else's. On a
+	// game's own shader clock (refdef_t.shader_time: client etl.c SHADER
+	// CLOCK) last frame's of that clock instead, by the UBO's rule: a jump of
+	// a second or more is no motion. Nor is the frame the clock changes hands
+	// on, either way: the picture before it was drawn at the other clock's.
 	{
-		const float now = vkpt_refdef.fd ? vkpt_refdef.fd->time : 0.f;
-		vkpt_q3_upload(lbo->q3_stages, now, vkpt_refdef.fd ? vkpt_refdef.uniform_buffer.time_prev : now);
+		static float shader_clock_last;
+		static bool shader_clock_own;	// last frame's was a game's own
+		const refdef_t *fd = vkpt_refdef.fd;
+		const float now = fd ? fd->shader_time : 0.f;
+		const bool own = fd && fd->shader_time != fd->time;
+		float prev = fd ? vkpt_refdef.uniform_buffer.time_prev : now;
+		if (own)
+			prev = (shader_clock_own && fabsf(now - shader_clock_last) < 1.f) ? shader_clock_last : now;
+		else if (shader_clock_own)
+			prev = now;
+		shader_clock_own = own;
+		shader_clock_last = now;
+		vkpt_q3_upload(lbo->q3_stages, now, prev);
 	}
 
 	// whether any row below uses what spec_q3 0 compiles out (main.c, update_q3_shaders)

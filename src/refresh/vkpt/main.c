@@ -7987,7 +7987,7 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 				vkpt_cameras_q1_gate(wm, n, *ubo->security_camera_data[n]);
 			// a Quake III portal: a transform of the ray, not a picture (cameras.c)
 			else if (wm->cameras[n].portal && wm->cameras[n].placed)
-				vkpt_cameras_q3_transform(wm, n, vkpt_refdef.fd ? vkpt_refdef.fd->time : 0.f, *ubo->security_camera_data[n]);
+				vkpt_cameras_q3_transform(wm, n, vkpt_refdef.fd ? vkpt_refdef.fd->shader_time : 0.f, *ubo->security_camera_data[n]);
 			else
 				prepare_camera(wm->cameras[n].pos, wm->cameras[n].dir, *ubo->security_camera_data[n]);
 		}
@@ -8371,7 +8371,8 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	if (render_world)
 	{
 		int num_entities = fd->num_entities;
-		const entity_t *entities = vkpt_q3_deform_entities(fd->entities, &num_entities, fd->time);
+		// on the shader clock (refdef_t.shader_time), as the stages
+		const entity_t *entities = vkpt_q3_deform_entities(fd->entities, &num_entities, fd->shader_time);
 		if (entities != fd->entities)
 		{
 			fd->entities = (entity_t *)entities;
@@ -8747,14 +8748,14 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	ubo->weapon_left_handed = upload_info.weapon_left_handed;
 
 	vkpt_physical_sky_update_ubo(ubo, &sun_light, render_world);
-	vkpt_q3_sky_upload(ubo, fd->time);
+	vkpt_q3_sky_upload(ubo, fd->shader_time);
 	vkpt_q3_lightmap_upload(ubo);	// an Enemy Territory map's lightmaps at the surface seen (pt_q3_lightmap)
 	// a Quake 1 sky's light: its scale, which the shader multiplies the clouds
 	// by, times pt_q1_sky_light (the cloud height's size; prepare_ubo divides
 	// both back out of the sky as seen)
 	if (q1_sky_shown() && ubo->q3_sky_cloud_height < 0.f)
 		ubo->q3_sky_cloud_height = -q1_sky_scale * q1_sky_light();
-	vkpt_q3_quad_upload(ubo, fd->time);
+	vkpt_q3_quad_upload(ubo, fd->shader_time);
 	vkpt_bloom_update(ubo, frame_time, ubo->medium != MEDIUM_NONE, qvk.frame_menu_mode, qvk.frame_ui_blur);
 	vkpt_motion_blur_update(frame_time);
 

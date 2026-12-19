@@ -679,6 +679,10 @@ typedef struct refdef_s {
     vec3_t      viewangles;
     vec4_t      blend;          // rgba 0-1 full screen blend
     float       time;               // time is uesed to auto animate
+    // [Q2RTX] the clock Quake III shaders, their deforms, skies and portal
+    // cameras animate by, seconds: `time`, or a game's own where the client
+    // has one (client/etl.c SHADER CLOCK)
+    float       shader_time;
     int         rdflags;            // RDF_UNDERWATER, etc
 
     byte        *areabits;          // if not NULL, only areas with set bits will be drawn
