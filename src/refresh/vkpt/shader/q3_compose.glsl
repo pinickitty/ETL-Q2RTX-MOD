@@ -943,6 +943,63 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	// the room the rules leave the trace (pt_q3_compose_calm_span): all of it where nothing holds the light
 	q3_light_span = (span_hi < 0.0) ? 1.0 : mix(1.0,
 		(span_hi > 1e-6) ? clamp((span_hi - span_lo) / span_hi, 0.0, 1.0) : 0.0, clamp(span_t, 0.0, 1.0));
+	/* THE GAME'S LIGHTNING (2026-12-18, Enemy Territory; global_ubo.h
+	   q3_lightning, client etl.c LIGHTNING, etl_dlights_directed). A light from
+	   a way - etl_warbell's thunder, radar's at its start - is laid by GL1 on
+	   every surface of the world and of a brush model that is not the sky nor
+	   blended, unshadowed, after its stages and under its fog, in the screen's
+	   numbers (tr_shade.c DynamicLightSinglePass): the colour x (1 + m), m per
+	   channel the sum over the lights of their colour x min(intensity x
+	   (n . way + 1/8), 1) - a light under 1/128 left out, a two-sided face lit
+	   from either side - at most 1. Here the same on the rules' light: what it
+	   shows on its texture (full light white) taken to the screen's numbers,
+	   multiplied, clipped at full light and brought back, channel by channel:
+	   that factor on the light. A model with its own light has the flash in
+	   it, as the game gives a model (etl.c etl_model_light), and is left as it
+	   is. warbell's courtyard (view 0) flashes so to 1.40 times its numbers.
+	   Nothing sent (etl_dlights_directed 0): one uniform test. */
+	if (global_ubo.q3_lightning[0].w > 0.0 && global_ubo.pt_maxlight > 0.0
+		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		// the face's material, as q3_seen_corners finds its triangle
+		bool own_light = false, two_sided = false;
+		const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+		if (vis.y != ~0u && (vis.x == ~0u || vis.x < MAX_MODEL_INSTANCES))
+		{
+			uint buffer_idx = VERTEX_BUFFER_WORLD;
+			uint prim = vis.y;
+			if (vis.x != ~0u)
+			{
+				own_light = global_ubo.pt_q3_model_light > 0.0
+					&& (instance_buffer.model_instances[vis.x].instance_pad0 & Q3_MODEL_LIGHT_FLAG) != 0u;
+				buffer_idx = instance_buffer.model_instances[vis.x].render_buffer_idx;
+				prim += instance_buffer.model_instances[vis.x].render_prim_offset;
+			}
+			two_sided = (primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].material_id
+				& MATERIAL_FLAG_DOUBLE_SIDED) != 0u;
+		}
+		vec3 m = vec3(0.0);
+		for (int i = 0; i < 4 && !own_light; i++)
+		{
+			const vec4 way = global_ubo.q3_lightning[i * 2];
+			if (way.w <= 0.0)
+				break;
+			const float facing = dot(normal, way.xyz);
+			const float k = way.w * ((two_sided ? abs(facing) : facing) + 0.125);
+			if (k >= 1.0 / 128.0)
+				m += global_ubo.q3_lightning[i * 2 + 1].rgb * min(k, 1.0);
+		}
+		m = clamp(m, vec3(0.0), vec3(1.0));
+		if (max(m.r, max(m.g, m.b)) > 0.0)
+		{
+			const vec3 shown = clamp(max(lit, vec3(0.0)) * base_color / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0));
+			const vec3 flashed = srgb_to_linear(min(linear_to_srgb(shown) * (vec3(1.0) + m), vec3(1.0)));
+			vec3 k;
+			for (int c = 0; c < 3; c++)
+				k[c] = (shown[c] > 1e-6) ? flashed[c] / shown[c] : pow(1.0 + m[c], 2.2);
+			Q3_LIGHT_TIMES(k)
+		}
+	}
 
 #undef Q3_LIGHT_ADD
 #undef Q3_LIGHT_TIMES

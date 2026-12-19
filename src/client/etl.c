@@ -83,6 +83,7 @@ static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_a
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
 static cvar_t *etl_coronas_numbers; // ... added in the picture's display numbers, this strength (1 the game's); 0 in light - see CORONAS
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
+static cvar_t *etl_dlights_directed; // ... a light from a way (a thunder's flash) as the game lays it on every surface, this strength (1 the game's); 0 a ball light - see LIGHTNING
 
 typedef enum {
     ETL_OFF,        // never started
@@ -157,6 +158,9 @@ static struct {
     int                 fx_dropped;     // etl_show: pieces with no picture or no room
     int                 quads_total;    // etl_show: quads drawn
     int                 lights_total;   // etl_show: lights added
+    // this frame's lights from a way (LIGHTNING), as refdef_t.q3_lightning has them
+    int                 num_lightning;
+    vec4_t              lightning[MAX_Q3_LIGHTNING * 2];
     int                 remap_serial;   // ete_scene_t.remap_serial last taken
     int                 num_remaps;     // ET's shader remaps in force
     int                 decal_serial;   // the scene whose decals were taken
@@ -957,12 +961,88 @@ bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
     return true;
 }
 
+/* LIGHTNING (2026-12-18, etl_dlights_directed). A dlight entity with angles
+   is a light from a way, not a place (g_misc.c SP_dlight, cgame cg_ents.c
+   CG_AddLightstyle: REF_DIRECTED_DLIGHT, ETE_DLIGHT_DIRECTED here): its origin
+   is the way the light comes from, a unit vector, its radius 256 for nothing,
+   its intensity the style's letter x 1/14 (up to 1.8 at 'z'), ten letters a
+   second. GL1 lays it on every surface of the world and of a brush model that
+   is not the sky nor blended, unshadowed, inside and out, after the stages
+   and under the fog, in the screen's numbers (tr_shade.c
+   DynamicLightSinglePass): the surface's colour x (1 + m), m its colour x
+   min(intensity x (n . way + 1/8), 1); and it adds intensity x 255 of its
+   colour to a model's directed light, from its way (tr_light.c
+   R_SetupEntityLighting). etl_warbell's thunder is five of them (lightning_01
+   to 05: pitch -45, yaw 0 to 180; "zawkd", "szbwd", "swbgfda", played once),
+   one every 14.7 s from world_clip in its script, the first at 14.55 s of
+   level time; radar has nine, one of five of them once at its start. Taken as
+   ball lights (below) each was a light a unit from the world's origin,
+   lighting nothing that is seen, while the game's courtyard (warbell view 0)
+   flashes from 14.65 to 15.0 s - the picture's numbers 1.40 times at the
+   brightest, 1.09 to 1.12 at 14.75 s, where the stock picture caught it, and
+   1.00 with r_dynamiclight 0 (review_day/fixes/b5_warbell). (Ours has the
+   same flash 0.7 s later on ET's clock: its game spawns the map twice and
+   the level starts again where the first left the clock.) Above 0: such a
+   light is no ball light; the renderer lays it on the world's surfaces as
+   the game does (refdef_t.q3_lightning, vkpt q3_compose.glsl THE GAME'S
+   LIGHTNING) and a model with its own light (etl_model_light) has it in its
+   directed light; the intensity x this (1 = the game's, at most 4). 0 = a
+   ball light, as before. */
+static void etl_take_lightning(const ete_scene_t *scene, const ete_view_t *view)
+{
+    const float strength = min(etl_dlights_directed->value, 4.f);
+
+    etl.num_lightning = 0;
+    for (int i = 0; strength > 0.f && i < view->num_lights && etl.num_lightning < MAX_Q3_LIGHTNING; i++) {
+        if (view->first_light + i >= scene->num_lights)
+            break;
+        const ete_light_t *l = &scene->lights[view->first_light + i];
+        vec3_t way;
+        VectorCopy(l->origin, way);
+        // (the game drops a light with no radius, whatever its kind: tr_scene.c RE_AddLightToScene)
+        if (!(l->flags & ETE_DLIGHT_DIRECTED) || l->radius <= 0.f || l->intensity <= 0.f || VectorNormalize(way) <= 0.f)
+            continue;
+        float *at = etl.lightning[etl.num_lightning * 2];
+        VectorCopy(way, at);
+        at[3] = l->intensity * strength;
+        // (a light with a shader of its own lights no model: R_SetupEntityLighting)
+        float *colour = etl.lightning[etl.num_lightning * 2 + 1];
+        VectorCopy(l->color, colour);
+        colour[3] = l->shader > 0 ? 0.f : 1.f;
+        etl.num_lightning++;
+        etl.lights_total++;
+    }
+    cl.refdef.num_q3_lightning = etl.num_lightning;
+    memcpy(cl.refdef.q3_lightning, etl.lightning, sizeof(etl.lightning[0]) * 2 * etl.num_lightning);
+}
+
 static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
 {
     if (e->model_type == ETE_MODEL_BRUSH)
         return false;
-    return CL_ETModelLight((e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin,
-                           e->hilight_intensity != 0.f ? 128.f * e->hilight_intensity : (e->renderfx & ETE_RF_MINLIGHT) ? 32.f : 0.f, ent);
+    if (!CL_ETModelLight((e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin,
+                         e->hilight_intensity != 0.f ? 128.f * e->hilight_intensity : (e->renderfx & ETE_RF_MINLIGHT) ? 32.f : 0.f, ent))
+        return false;
+
+    // a light from a way, added to the directed light as the game adds it, the
+    // way between the two by how much each has (LIGHTNING)
+    if (etl.num_lightning > 0) {
+        vec3_t dir, way;
+        VectorScale(ent->q3_directed, 255.f, dir);
+        VectorScale(ent->q3_light_way, VectorLength(dir), way);
+        for (int i = 0; i < etl.num_lightning; i++) {
+            const float *at = etl.lightning[i * 2], *colour = etl.lightning[i * 2 + 1];
+            if (colour[3] <= 0.f)
+                continue;
+            VectorMA(dir, at[3] * 255.f, colour, dir);
+            VectorMA(way, at[3] * 255.f, at, way);
+        }
+        for (int i = 0; i < 3; i++)
+            ent->q3_directed[i] = min(dir[i], 255.f) / 255.f;
+        if (VectorNormalize(way) > 0.f)
+            VectorCopy(way, ent->q3_light_way);
+    }
+    return true;
 }
 
 static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)
@@ -1574,6 +1654,7 @@ void CL_ETL_RenderView(void)
     etl.num_quads = 0;
     etl_take_remaps(scene);
     if (view) {
+        etl_take_lightning(scene, view);    // (before the models: their light has it)
         for (int i = 0; i < view->num_entities; i++) {
             const ete_entity_t *e = &scene->entities[view->first_entity + i];
             if (e->type == ETE_ENT_SPRITE && etl_effects->integer)
@@ -1598,6 +1679,9 @@ void CL_ETL_RenderView(void)
                 break;
             const ete_light_t *l = &scene->lights[view->first_light + i];
             if (l->radius <= 0 || l->intensity <= 0)
+                continue;
+            // (a light from a way is laid on every surface instead: LIGHTNING)
+            if ((l->flags & ETE_DLIGHT_DIRECTED) && etl_dlights_directed->value > 0)
                 continue;
             V_AddLight(l->origin, l->radius * l->intensity * etl_dlights->value, l->color[0], l->color[1], l->color[2]);
             etl.lights_total++;
@@ -2243,6 +2327,7 @@ void CL_ETL_Init(void)
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
+    etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);

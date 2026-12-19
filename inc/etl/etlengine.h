@@ -281,8 +281,12 @@ typedef struct ete_light_s {
     float       radius, intensity;
     float       color[3];
     int         shader;
-    int         flags;
+    int         flags;                  // ET's REF_*_DLIGHT bits
 } ete_light_t;
+
+// ET's REF_DIRECTED_DLIGHT (ete_light_t.flags): a light from a way, not a place -
+// origin is the way it comes from, a unit vector, and the radius means nothing
+#define ETE_DLIGHT_DIRECTED (1 << 29)
 
 typedef struct ete_corona_s {
     float       origin[3];

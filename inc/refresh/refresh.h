@@ -37,6 +37,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define MAX_ENTITIES    8192    // == MAX_PACKET_ENTITIES * 2
 #define MAX_PARTICLES   1000000
 #define MAX_LIGHTSTYLES 256
+#define MAX_Q3_LIGHTNING 4      // refdef_t.q3_lightning (vkpt global_ubo.h q3_lightning has room for as many)
 
 // An IMAGE's path - image_t names and a material's texture_* files. Longer
 // than MAX_QPATH (63 characters) because a .mat can name a loose file anywhere,
@@ -723,6 +724,14 @@ typedef struct refdef_s {
     // d3_lens_dir (vkpt main.c d3_lens_lights). 0 0 0: none.
     vec3_t              d3_lens_glow;
     vec3_t              d3_lens_dir;
+
+    // [Q2RTX] Enemy Territory's lights from a way, a thunder's flash (client
+    // etl.c LIGHTNING, etl_dlights_directed): for each the way the light comes
+    // from (unit) and its intensity, then its colour, w 1 = it lights models
+    // too. The renderer lays them on the world's surfaces as the game does
+    // (vkpt q3_compose.glsl THE GAME'S LIGHTNING). 0: none.
+    int                 num_q3_lightning;
+    vec4_t              q3_lightning[MAX_Q3_LIGHTNING * 2];
 
     int         decal_beg;
     int         decal_end;

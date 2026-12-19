@@ -8756,6 +8756,11 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	if (q1_sky_shown() && ubo->q3_sky_cloud_height < 0.f)
 		ubo->q3_sky_cloud_height = -q1_sky_scale * q1_sky_light();
 	vkpt_q3_quad_upload(ubo, fd->shader_time);
+	// Enemy Territory's lights from a way (refdef_t.q3_lightning: client etl.c
+	// LIGHTNING; q3_compose.glsl THE GAME'S LIGHTNING), none unless it sent them
+	memset(ubo->q3_lightning, 0, sizeof(ubo->q3_lightning));
+	memcpy(ubo->q3_lightning, fd->q3_lightning, sizeof(ubo->q3_lightning[0])
+	       * min(2 * max(fd->num_q3_lightning, 0), min(2 * MAX_Q3_LIGHTNING, (int)(sizeof(ubo->q3_lightning) / sizeof(ubo->q3_lightning[0])))));
 	vkpt_bloom_update(ubo, frame_time, ubo->medium != MEDIUM_NONE, qvk.frame_menu_mode, qvk.frame_ui_blur);
 	vkpt_motion_blur_update(frame_time);
 

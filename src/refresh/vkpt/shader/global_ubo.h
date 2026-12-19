@@ -851,6 +851,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	/* at distance 1 (0 = none); [1] the square's first side; [2..4] its      */ \
 	/* picture as a sky layer (Q3_SKY_LAYER_VEC4S).                           */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_sky_sun[2 + Q3_SKY_LAYER_VEC4S]) \
+	/* ENEMY TERRITORY'S LIGHTS FROM A WAY, a thunder's flash (client etl.c   */ \
+	/* LIGHTNING, etl_dlights_directed; refdef_t.q3_lightning, main.c): up to */ \
+	/* four (MAX_Q3_LIGHTNING), each the way the light comes from and its    */ \
+	/* intensity, then its colour (w: it lights models too, unread here).    */ \
+	/* [0].w 0 = none (q3_compose.glsl THE GAME'S LIGHTNING).                 */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_lightning[8]) \
 	\
 	UBO_CVAR_LIST // WARNING: Do not put any other members into global_ubo after this: the CVAR list is not vec4-aligned
 
