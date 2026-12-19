@@ -31,6 +31,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #ifndef _Q3_COMPOSE_GLSL_
 #define _Q3_COMPOSE_GLSL_
 
+// (the map's fog over what is seen through glass: q3_fog_through_on)
+#include "fog_q3.glsl"
+
 /* THE GAME'S CURVE WORKED EXACTLY (global_ubo.h pt_light_exact). The light, as a
    share of full light as light, under which a texture of brightness `a` (as
    light) shows at `share` of its own numbers - which is how the game shows it
@@ -88,10 +91,9 @@ float q3_whole_map_fog_at(float depth, bool sky, float sky_d, out vec3 color, ou
 	return f;
 }
 
-// ... for what the eye sees directly at `dist` along `dir`
-float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
+// ... for what the eye sees directly at `dist` along `dir` (`lin`: as above)
+float q3_whole_map_fog_lin(vec3 dir, float dist, out vec3 color, out float lin)
 {
-	float lin;
 	float along = abs(dot(dir, normalize(global_ubo.invV[2].xyz)));
 	/* THE SKY AS THE GAME FOGS IT (density.y 3, 2026-12-17; bsp_q3.c
 	   et_fog_over_sky says which maps). The game draws a fogged sky's clouds
@@ -112,6 +114,12 @@ float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
 	float sky_d = along / (1.75 * max(max(abs(dir.x), abs(dir.y)), max(abs(dir.z), 1e-4)));
 	return q3_whole_map_fog_at(dist * along,
 		dist >= float(PRIMARY_RAY_T_MAX) - 1.0, sky_d, color, lin);
+}
+
+float q3_whole_map_fog(vec3 dir, float dist, out vec3 color)
+{
+	float lin;
+	return q3_whole_map_fog_lin(dir, dist, color, lin);
 }
 
 /* One facing's picture of an Enemy Territory map's lightmap bake (q3_bake_*,
@@ -967,9 +975,24 @@ bool q3_fog_exact_on()
    the finished picture, in the screen's numbers - 1 is a white wall in full
    light. Not through glass, water or a mirror (a negative depth): the fog
    pass does those as it did (god_rays_filter.comp, which leaves this fog out
-   exactly where this puts it in). Not with the eye in a liquid.
+   exactly where this puts it in) - but what is seen straight through glass
+   under pt_fog_q3_through_glass (below). Not with the eye in a liquid.
    `mean` is the colour with little noise in it, as above (the colour itself
    where that has none): the blend bends too. */
+// (the blend: the fog's share `fog_f` of its colour over the colour)
+vec3 q3_compose_fog_blend(vec3 final_color, vec3 mean, float fog_f, vec3 fog_color)
+{
+	float white = max(global_ubo.pt_maxlight, 1e-3);
+	vec3 was = clamp(mean / white, vec3(0.0), vec3(64.0));
+	vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
+	vec3 fog_n = vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * fog_f;
+	vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f) + fog_n;
+	vec3 blended = vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white;
+	// (a line from the fog alone, at no light, through the mean's own blend)
+	vec3 bare = vec3(srgb_to_linear(fog_n.r), srgb_to_linear(fog_n.g), srgb_to_linear(fog_n.b)) * white;
+	return blended + (final_color - mean) * (blended - bare) / max(mean, vec3(1e-4));
+}
+
 vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 {
 	if (q3_fog_exact_on())
@@ -981,16 +1004,35 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 			vec3 fog_color;
 			float fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
 			if (fog_f > 0.0)
+				return q3_compose_fog_blend(final_color, mean, fog_f, fog_color);
+		}
+		/* WHAT IS SEEN STRAIGHT THROUGH GLASS (pt_fog_q3_through_glass,
+		   global_ubo.h): its path's legs were left without this fog, which
+		   reflect_refract.rgen marks on what the path lets through (fog_q3.glsl
+		   THE MARK: its fourth number below 0), and it is laid here as the game
+		   lays it on what it drew behind the pane before the pane went over it:
+		   at the depth of what the path ends on - the negative depth's size,
+		   from the eye, along the last leg (a pane bends the ray by a hair) -
+		   and over what this field shows of it, per unit of what the path lets
+		   through (the pane's 1 - alpha, the glass's tint): a share of the fog
+		   over the share of what is behind, not over that x 1 - alpha. The
+		   pane's own glow on this field is fogged with it, at that depth, not
+		   the pane's (on a dark pane next to nothing). (Held to a 64th and more
+		   let through: what is on the field at more than that - an effect in
+		   front of the pane - would pass the blend's own limit, 64 times full
+		   light, and come back dark.) */
+		else if (fog_depth < 0.0 && dot(fog_dir, fog_dir) > 0.0 && q3_fog_through_on())
+		{
+			vec4 through = texelFetch(TEX_PT_THROUGHPUT, ipos, 0);
+			if (through.a < 0.0)
 			{
-				float white = max(global_ubo.pt_maxlight, 1e-3);
-				vec3 was = clamp(mean / white, vec3(0.0), vec3(64.0));
-				vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
-				vec3 fog_n = vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * fog_f;
-				vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f) + fog_n;
-				vec3 blended = vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white;
-				// (a line from the fog alone, at no light, through the mean's own blend)
-				vec3 bare = vec3(srgb_to_linear(fog_n.r), srgb_to_linear(fog_n.g), srgb_to_linear(fog_n.b)) * white;
-				return blended + (final_color - mean) * (blended - bare) / max(mean, vec3(1e-4));
+				vec3 fog_color;
+				float fog_f = q3_whole_map_fog(normalize(fog_dir), -fog_depth, fog_color);
+				if (fog_f > 0.0)
+				{
+					through.rgb = max(through.rgb, vec3(1.0 / 64.0));
+					return q3_compose_fog_blend(final_color / through.rgb, mean / through.rgb, fog_f, fog_color) * through.rgb;
+				}
 			}
 		}
 	}

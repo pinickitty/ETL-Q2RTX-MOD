@@ -17,7 +17,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 */
 
 // Needs constants.h and global_ubo.h first. Shared by fog_medium.glsl and
-// god_rays_filter.comp, which does not include the whole medium.
+// god_rays_filter.comp, which does not include the whole medium, and by
+// q3_compose.glsl (q3_fog_through_on).
 
 #ifndef FOG_Q3_GLSL_
 #define FOG_Q3_GLSL_
@@ -73,6 +74,37 @@ bool q3_fog_skip_whole_map = false;
 bool q3_fog_medium_is_liquid(int medium)
 {
 	return medium == MEDIUM_WATER || medium == MEDIUM_SLIME || medium == MEDIUM_LAVA;
+}
+
+/* ... AND OVER WHAT IS SEEN STRAIGHT THROUGH GLASS (pt_fog_q3_through_glass,
+   global_ubo.h): that fog is then left off the legs of such a path here too, and
+   blended where the picture is composed, by the depth of what the path ends on
+   (q3_compose.glsl q3_compose_fog). The switch, and that pass's own gate
+   (q3_compose.glsl q3_fog_exact_on) written out. */
+bool q3_fog_through_on()
+{
+	return global_ubo.pt_fog_q3_through_glass > 0.0 && global_ubo.pt_fog_q3_exact > 0.0
+		&& global_ubo.pt_fog_q3_level > 0.0 && global_ubo.fog_enable != 0
+		&& global_ubo.pt_fog_extinction <= 0.0 && global_ubo.medium == MEDIUM_NONE;
+}
+
+/* ... for a path the eye still sees straight through: no mirror on it so far (its
+   checkerboard flags) and its last leg in air or glass, not in a liquid - as
+   god_rays_filter.comp's see-through test (pt_fog_through_glass) has it.
+   THE MARK. Only reflect_refract.rgen can ask this, bounce by bounce: the medium
+   is in PT_SHADING_POSITION's material, which the light's bounces write over
+   before the picture is composed (indirect_lighting.rgen, at two bounce rays and
+   more), and the flags have no bit left. So it leaves the answer where the later
+   passes find it: the fourth number of PT_THROUGHPUT - the path's length, which
+   only its own next bounce reads, for a texture's level - goes below 0 while the
+   eye has seen straight through ALL of the path so far. god_rays_filter.comp
+   (after the first bounce) and q3_compose_fog (after the last) read that sign
+   and nothing else, so the legs left without the fog and the fog laid over
+   them cannot disagree; a path once folded or under a liquid is never marked
+   again. The primary rays write a distance there, above 0, every frame. */
+bool q3_fog_through_path(int flags, int medium)
+{
+	return (flags & CHECKERBOARD_FLAG_MIRRORED) == 0 && (medium == MEDIUM_NONE || medium == MEDIUM_GLASS);
 }
 
 // fraction of a fog brush's density at depth u below its top, for a fade of depth f

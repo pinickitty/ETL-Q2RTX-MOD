@@ -413,37 +413,58 @@ float q3_pane_alpha(float encoded)
    compositing laid over it is taken off again first (q3_compose_fog, run backwards
    with the share and colour at this pixel - the pane is flat, the 5 x 5 at one
    depth); left on, a pane in fog took the fog's light for its own and what is behind
-   it lost as much. Then the sum is left as it was by the fog's share, as above. */
+   it lost as much. Then the sum is left as it was by the fog's share, as above.
+
+   THE MAP'S FOG THROUGH GLASS AS THE GAME BLENDS IT (pt_fog_q3_through_glass,
+   global_ubo.h). Field 1 then holds the fog at the depth of what it sees, laid over
+   it in the screen's numbers as the game lays it on what it drew behind the layer
+   (q3_compose.glsl q3_compose_fog) - so neither guard above is wanted: field 0's fog
+   is taken off every layer, not only a pane's, and the layer goes over what is
+   behind it as the game draws it, unfogged, at its alpha faded by the fog's straight
+   share at it (etlegacy tr_shade_calc.c RB_CalcModulateAlphasByFog, ACFF_MODULATE_ALPHA
+   on a blendFunc blend stage): railgun's cabin windows, 340 to 490 units into a fog
+   2560 deep, show 0.81 to 0.87 of their alpha. The ratio is taken on the sum the
+   fields hold, field 0's fog in it, so that sum comes out as that blend - field 0's
+   fog goes, as it is in field 1 already - and it is not faded to 1 by the fog's
+   share. Where the fog covers the layer whole only what is behind it is left. */
 vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
 {
     float white = global_ubo.pt_maxlight * STORAGE_SCALE_HDR;
     if (!(white > 0.0) || alpha <= 1.0 / 256.0 || alpha >= 255.0 / 256.0)
         return vec3(1.0);
+    const bool through_on = q3_fog_through_on();
 
-    // a pane: the map's fog over field 0 here, as compositing.comp laid it
-    // (q3_compose_fog) - its share, 0 where there is none, and its colour in the
-    // screen's numbers x that share - to take off the glow again (below)
+    // a pane (every layer through glass): the map's fog over field 0 here, as
+    // compositing.comp laid it (q3_compose_fog) - its share, 0 where there is none,
+    // and its colour in the screen's numbers x that share - to take off the glow
+    // again (below); and its straight share there (through glass)
     float pane_fog_f = 0.0;
     vec3 pane_fog_n = vec3(0.0);
-    if(pane && q3_fog_exact_on())
+    float pane_fog_lin = 0.0;
+    if((pane || through_on) && q3_fog_exact_on())
     {
         float fog_depth = imageLoad(IMG_PT_VIEW_DEPTH_A, p).x;
         vec3 fog_dir = imageLoad(IMG_PT_VIEW_DIRECTION, p).xyz;
         if(fog_depth >= 0.0 && dot(fog_dir, fog_dir) > 0.0)
         {
             vec3 fog_color;
-            pane_fog_f = clamp(q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color), 0.0, 1.0);
+            pane_fog_f = clamp(q3_whole_map_fog_lin(normalize(fog_dir), fog_depth, fog_color, pane_fog_lin), 0.0, 1.0);
             pane_fog_n = linear_to_srgb(clamp(fog_color * global_ubo.pt_fog_q3_level / max(global_ubo.pt_maxlight, 1e-3),
                 vec3(0.0), vec3(64.0))) * pane_fog_f;
         }
-        // (all fog: the sum as it was, as at the end)
-        if(pane_fog_f >= 1.0)
-            return vec3(1.0);
     }
+    // (through glass: only where the map has such a fog and field 0 is in it - a
+    // straight share above 0; everywhere else, and on every other map, as before)
+    const bool through = through_on && pane_fog_lin > 0.0;
+    // (all fog: the sum as it was, as at the end)
+    if(pane_fog_f >= 1.0 && !through)
+        return vec3(1.0);
 
     vec3 sum_layer = vec3(0.0);
     vec3 sum_behind = vec3(0.0);
     vec3 sum_held = vec3(0.0);      // a pane's glow as the fields hold it (below)
+    vec3 sum_fog0 = vec3(0.0);      // field 0's fog as the fields hold it (through glass)
+    float sum_n = 0.0;
     float sum_a = 0.0;
     float sum_1_a = 0.0;
     for(int oy = -2; oy <= 2; oy++)
@@ -472,15 +493,22 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
                 continue;
             vec3 layer_q = clamp(c_a.rgb, vec3(0.0), vec3(8.0 * white));
             vec3 behind_q = clamp(c_b, vec3(0.0), vec3(8.0 * white));
+            // (a pane: an alpha this small says too little of the glow: its step is 1/256)
+            if(pane && a_q < 1.0 / 64.0)
+                continue;
+            // field 0 without the map's fog, q3_compose_fog backwards (all of it fog: nothing left)
+            if((pane || through) && pane_fog_f > 0.0)
+            {
+                vec3 held_q = layer_q;
+                layer_q = (pane_fog_f >= 1.0) ? vec3(0.0)
+                    : srgb_to_linear(max((linear_to_srgb(min(layer_q / white, vec3(64.0))) - pane_fog_n)
+                        / (1.0 - pane_fog_f), vec3(0.0))) * white;
+                if(through)
+                    sum_fog0 += held_q - layer_q;
+            }
+            sum_n += 1.0;
             if(pane)
             {
-                // (an alpha this small says too little of the glow: its step is 1/256)
-                if(a_q < 1.0 / 64.0)
-                    continue;
-                // field 0 without the map's fog, q3_compose_fog backwards
-                if(pane_fog_f > 0.0)
-                    layer_q = srgb_to_linear(max((linear_to_srgb(min(layer_q / white, vec3(64.0))) - pane_fog_n)
-                        / (1.0 - pane_fog_f), vec3(0.0))) * white;
                 // the glow, a x the layer; what is left of field 1 is (1 - a) x what is
                 // behind (held at 0 on the mean, not the sample: field 0's noise, a
                 // reflection's, would lift it)
@@ -505,8 +533,21 @@ vec3 q3_split_in_numbers(ivec2 p, float alpha, bool pane)
     vec3 behind = max(sum_behind / (sum_1_a * white), vec3(0.0));
     vec3 layer_in = min(layer, vec3(1.0));
     vec3 behind_in = min(behind, vec3(1.0));
-    vec3 blended = srgb_to_linear(alpha * linear_to_srgb(layer_in) + (1.0 - alpha) * linear_to_srgb(behind_in))
-        + alpha * (layer - layer_in) + (1.0 - alpha) * (behind - behind_in);
+    // (through glass: the layer at its alpha as the game shows it in the fog)
+    float shown = through ? alpha * (1.0 - pane_fog_lin) : alpha;
+    vec3 blended = srgb_to_linear(shown * linear_to_srgb(layer_in) + (1.0 - shown) * linear_to_srgb(behind_in))
+        + shown * (layer - layer_in) + (1.0 - shown) * (behind - behind_in);
+    // (through glass: on the sum the fields hold - field 0's fog in it, a pane's glow
+    // without the bias given back - as that blend, unfaded)
+    if(through)
+    {
+        vec3 held = pane ? sum_held / (sum_a * white) : layer;
+        vec3 as_held = alpha * held + (1.0 - alpha) * behind + sum_fog0 / (max(sum_n, 1.0) * white);
+        vec3 ratio;
+        for(int c = 0; c < 3; c++)
+            ratio[c] = (as_held[c] > 1e-6) ? clamp(blended[c] / as_held[c], 0.0, 4.0) : 1.0;
+        return ratio;
+    }
     vec3 as_light = alpha * layer + (1.0 - alpha) * behind;
     vec3 ratio;
     for(int c = 0; c < 3; c++)

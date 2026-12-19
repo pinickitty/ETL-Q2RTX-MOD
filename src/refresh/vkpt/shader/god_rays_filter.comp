@@ -456,8 +456,17 @@ void main()
 				        / vec2(float(field_width), float(global_ubo.height));
 				vec3 dir0 = normalize((global_ubo.invV * vec4(projection_screen_to_view(uv, 1.0, false), 0.0)).xyz);
 				float dist0 = texelFetch(TEX_PT_PRIMARY_DIST, i_position.xy, 0).r;
+				/* pt_fog_q3_through_glass (global_ubo.h): on a path the eye still sees
+				   straight through (reflect_refract.rgen's mark, fog_q3.glsl), the map's
+				   fog over the whole map is left off both legs - where the picture is
+				   composed it is blended as the game blends it, by the depth of what
+				   the path ends on (q3_compose.glsl q3_compose_fog); the fog brushes
+				   stay here. */
+				const bool whole_map_later = q3_fog_through_on()
+					&& texelFetch(TEX_PT_THROUGHPUT, i_position.xy, 0).a < 0.0;
 				// the eye's column: in the water when the eye is (fog_q3.glsl)
 				q3_fog_leg_in_liquid = q3_fog_medium_is_liquid(global_ubo.medium);
+				q3_fog_skip_whole_map = whole_map_later;
 				float t0 = q3_fog_transmittance(global_ubo.cam_pos.xyz, dir0, dist0, q3_color);
 				q3_fog_leg_in_liquid = false;
 				vec3 glow0 = (1.0 - t0) * q3_fog_tint(q3_color);
@@ -471,6 +480,7 @@ void main()
 					int((leg_material & MATERIAL_LIGHT_STYLE_MASK) >> MATERIAL_LIGHT_STYLE_SHIFT));
 				float t1 = q3_fog_transmittance(hit1 - q3_dir * q3_leg.w, q3_dir, q3_leg.w, q3_color);
 				q3_fog_leg_in_liquid = false;
+				q3_fog_skip_whole_map = false;
 				vec3 glow1 = (t1 < 1.0) ? (1.0 - t1) * q3_fog_tint(q3_color) : vec3(0.0);
 
 				/* The eye's column is shared by both layers of a split pixel, which the

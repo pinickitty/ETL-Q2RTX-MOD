@@ -267,7 +267,8 @@ main()
 
 	vec4 throughput_distance = imageLoad(IMG_PT_THROUGHPUT, ipos);
 	vec3 throughput = throughput_distance.rgb;
-	float optical_path_length = throughput_distance.a;
+	// (below 0: the mark of pt_fog_q3_through_glass, fog_q3.glsl - never without that switch)
+	float optical_path_length = abs(throughput_distance.a);
 	vec4 transparent = imageLoad(IMG_PT_TRANSPARENT, ipos);
 	// pt_dlss_bt_guide 1: the OPAQUE part of the overlay above - the sky and emissive
 	// terms, without the effects - kept in step with every change to `transparent`
@@ -294,6 +295,13 @@ main()
 		lightfilter_through = q3_lightfilter_through(material_id, direction, geo_normal);
 
 	int primary_medium = int(material_id & MATERIAL_LIGHT_STYLE_MASK) >> MATERIAL_LIGHT_STYLE_SHIFT;
+	/* pt_fog_q3_through_glass (global_ubo.h; fog_q3.glsl THE MARK): whether the eye
+	   saw straight through all of the path up to here, so that its legs were left
+	   without the map's fog over the whole map - the first bounce starts at what the
+	   eye sees itself, a later one reads the mark the one before it left - and where
+	   the path came to this bounce (a camera's screen moves `position`). */
+	const bool fog_entry_straight = q3_fog_through_on() && (spec_bounce_index == 0 || throughput_distance.a < 0.0);
+	const vec3 fog_entry_position = position;
 	bool primary_is_weapon = (material_id & MATERIAL_FLAG_WEAPON) != 0;
 	
 	int correct_motion_vector = 0; // 1 -> flat reflection, 2 -> flat refraction
@@ -1164,13 +1172,50 @@ main()
 	   throughput, and everything after - this leg's effects, the sky, the surface it
 	   hits - is behind it. Only when the filter ran (fog_filter_active), or the
 	   near legs would be clear and the far ones fogged. Not on a leg under a
-	   liquid's surface: no fog brush in the water (fog_q3.glsl). */
+	   liquid's surface: no fog brush in the water (fog_q3.glsl).
+	   pt_fog_q3_through_glass (global_ubo.h): on a path the eye still sees straight
+	   through after this bounce (fog_straight), the map's fog over the whole map is
+	   left off this leg as god_rays_filter.comp left it off the first two; where
+	   the picture is composed it is blended by the depth of what the path ends on.
+	   Where this bounce ENDS such a path - it folds it, or takes it under a liquid -
+	   that pass leaves the path as it was, so the fog the column from the eye to
+	   here was left without is laid first, as one straight leg and the whole map's
+	   alone (the fog brushes on it are in already), at what the path let through
+	   up to here. Once ended it stays ended: out of the water again, the later
+	   legs are fogged here as before and nothing is blended over them. */
+	const bool fog_straight = fog_entry_straight && q3_fog_through_path(checkerboard_mirrored_flag, primary_medium);
+	if (Q3_SHADERS && spec_bounce_index != 0 && global_ubo.fog_filter_active != 0 && fog_entry_straight
+		&& !fog_straight && q3_fog_present())
+	{
+		float column = length(fog_entry_position - global_ubo.cam_pos.xyz);
+		if (column > 0.0)
+		{
+			vec3 to_here = (fog_entry_position - global_ubo.cam_pos.xyz) / column;
+			vec3 c_all, c_brushes;
+			float t_all = q3_fog_transmittance(global_ubo.cam_pos.xyz, to_here, column, c_all);
+			q3_fog_skip_whole_map = true;
+			float t_brushes = q3_fog_transmittance(global_ubo.cam_pos.xyz, to_here, column, c_brushes);
+			q3_fog_skip_whole_map = false;
+			// (the brushes' share taken out: exp(-optical depth), colour x optical depth summed)
+			float o_brushes = -log(t_brushes);
+			float o_whole = max(-log(t_all) - o_brushes, 0.0);
+			if (o_whole > 0.0)
+			{
+				vec3 c_whole = max(c_all * (o_whole + o_brushes) - c_brushes * o_brushes, vec3(0.0)) / o_whole;
+				float t_whole = exp(-o_whole);
+				vec3 q3_glow = (1.0 - t_whole) * q3_fog_tint(c_whole) * q3_fog_level();
+				transparent = alpha_blend_premultiplied(transparent, vec4(q3_glow * throughput_distance.rgb, 1.0 - t_whole));
+			}
+		}
+	}
 	if (Q3_SHADERS && spec_bounce_index != 0 && global_ubo.fog_filter_active != 0
 	    && global_ubo.fog_enable != 0 && global_ubo.pt_fog_extinction <= 0.0 && q3_fog_present()
 	    && !q3_fog_medium_is_liquid(primary_medium))
 	{
 		vec3 q3_color;
+		q3_fog_skip_whole_map = fog_straight;
 		float q3_t = q3_fog_transmittance(reflection_ray.origin, direction, reflection_ray.t_max, q3_color);
+		q3_fog_skip_whole_map = false;
 		if (q3_t < 1.0)
 		{
 			vec3 q3_glow = (1.0 - q3_t) * q3_fog_tint(q3_color)
@@ -1297,6 +1342,13 @@ main()
 		imageStore(IMG_PT_VIEW_DIRECTION, ipos, vec4(direction, float(checkerboard_flags | checkerboard_weapon_flag | checkerboard_mirror_flag | checkerboard_glass_flag | checkerboard_mirrored_flag | checkerboard_guide_flags)));
 		imageStore(IMG_PT_VIEW_DEPTH_A, ipos, vec4(-PRIMARY_RAY_T_MAX));
 		imageStore(IMG_PT_GODRAYS_THROUGHPUT_DIST, ipos, vec4(leg_throughput, PRIMARY_RAY_T_MAX));
+		// pt_fog_q3_through_glass: the mark, as at the bottom (and with it what the path
+		// let through to the sky, which this branch otherwise leaves as it came) - or
+		// the mark of the bounce before taken off, where this one ended such a path
+		if (fog_straight)
+			imageStore(IMG_PT_THROUGHPUT, ipos, vec4(throughput, -max(optical_path_length, 1e-3)));
+		else if (throughput_distance.a < 0.0)
+			imageStore(IMG_PT_THROUGHPUT, ipos, vec4(throughput_distance.rgb, optical_path_length));
 
 		// DLSS-RR guide buffers for "reflection/refraction ray hit the sky" pixels.
 		// direct_lighting.rgen bails out on material_id == 0, so without this these
@@ -1968,7 +2020,8 @@ main()
 		pt_tile_append(push_constants.tile_append_list - 1u, rt_LaunchID);
 #endif
 	imageStore(IMG_PT_VIEW_DIRECTION, ipos, vec4(direction, float(checkerboard_flags | checkerboard_weapon_flag | checkerboard_mirror_flag | checkerboard_glass_flag | checkerboard_mirrored_flag | checkerboard_guide_flags)));
-	imageStore(IMG_PT_THROUGHPUT, ipos, vec4(throughput, optical_path_length));
+	// (pt_fog_q3_through_glass: the path's length below 0 is the mark - fog_q3.glsl)
+	imageStore(IMG_PT_THROUGHPUT, ipos, vec4(throughput, fog_straight ? -max(optical_path_length, 1e-3) : optical_path_length));
 	imageStore(IMG_PT_TRANSPARENT, ipos, transparent);
 	if(track_opaque_overlay)
 		imageStore(IMG_PT_BEFORE_TRANSPARENT, ipos, opaque_overlay);
