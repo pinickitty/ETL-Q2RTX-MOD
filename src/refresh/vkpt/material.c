@@ -172,6 +172,8 @@ void MAT_Init()
 	// the same for the added env stage of a floor (q3stages.c, map_et_env_added), read when
 	// the map's programs are built
 	Cvar_Get("map_et_env_added", "0", 0);
+	// ... and for a reflection painted behind a mask (q3stages.c, map_et_env_masked), likewise
+	Cvar_Get("map_et_env_masked", "0", 0);
 	// ... and for a map's sky room (cameras.c, pt_q3_sky_room), which capuzzo's cfg turns on
 	Cvar_Get("pt_q3_sky_room", "0", 0);
 	// ... and for a sky fogged by the view's far distance (fog.c, pt_fog_q3_sky_far), which
@@ -182,6 +184,9 @@ void MAT_Init()
 	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);
 	// ... and on a map where none could be measured (bsp_mesh.c q3_cast_bake_none)
 	Cvar_Get("pt_q3_surfacelight_bake_none", "0", 0);
+	// ... and for autosprite2 quads that turn to face the eye (q3deform.c THE
+	// QUADS THAT TURN), read when the map's faces are collected
+	Cvar_Get("pt_q3_autosprite2", "0", 0);
 
 	load_global_materials();
 

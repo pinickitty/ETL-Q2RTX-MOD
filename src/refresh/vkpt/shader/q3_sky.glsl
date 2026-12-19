@@ -124,6 +124,16 @@ nothing changes. 0 = the anisotropic read, as before.
 pixel_angle below 0 reads the layers at their last mip, their mean: the sky
 without its stars, that primary_rays.rgen takes them off against
 (pt_dlss_sky_layer).
+
+NO FINER THAN pt_q3_sky_layer_mip (2026-12-19). A cloud layer read at its full
+detail shows all of its picture, and the 2x pack's copy is twice the game's
+own: battery's and etl_bergen's clouds (battery_clouds, 512 in the pack, 256 in
+the game) showed the picture's fine cells as a web of thin white veins above
+the horizon, where the game, at r_picmip 1 a quarter of the pack's size, shows
+soft cloud. least_lod is the mip the sky as seen reads its layers at, or a
+coarser one (env_map_sky passes pt_q3_sky_layer_mip there, 0 for the sky's
+light); 0 = as before. A mip is its picture's mean, so the sky's brightness
+stays.
 */
 
 /* q1_fog: a Quake 1 sky's fog as its rerelease draws it (global_ubo.h
@@ -133,8 +143,8 @@ without its stars, that primary_rays.rgen takes them off against
    the sky as SEEN passes it (env_map_seen); the light paths pass vec4(0).
    pixel_angle: the angle one pixel spans along this ray, in radians (above);
    0 = the layers at full detail, as the light paths read them; below 0 at
-   their mean (above). */
-vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_angle)
+   their mean (above). least_lod: the finest mip read (above); 0 = mip 0. */
+vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_angle, float least_lod)
 {
 	if (!Q3_SHADERS)    // spec_q3 0 (global_ubo.h)
 		return farbox;
@@ -190,7 +200,12 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_
 			float texels_x = length(uv_x * size), texels_y = length(uv_y * size);
 			// (pt_q3_sky_lod_iso: the larger side's mip, one tap, as the game reads it)
 			if (global_ubo.pt_q3_sky_lod_iso > 0.0)
-				src = global_textureLod(image, uv, min(log2(max(max(texels_x, texels_y), 1e-8)), most_lod));
+			{
+				float lod = min(log2(max(max(texels_x, texels_y), 1e-8)), most_lod);
+				if (least_lod > 0.0)
+					lod = max(lod, least_lod);
+				src = global_textureLod(image, uv, lod);
+			}
 			else
 			{
 				float lod = log2(max(max(min(texels_x, texels_y), max(texels_x, texels_y) * (1.0 / 16.0)), 1e-8));
@@ -199,6 +214,14 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_
 					float shrink = exp2(most_lod - lod);
 					uv_x *= shrink;
 					uv_y *= shrink;
+					lod = most_lod;
+				}
+				// (no finer than least_lod: the footprint grown to it, its shape kept)
+				if (least_lod > 0.0 && lod < least_lod)
+				{
+					float grow = exp2(least_lod - lod);
+					uv_x *= grow;
+					uv_y *= grow;
 				}
 				src = global_textureGrad(image, uv, uv_x, uv_y);
 			}
@@ -206,7 +229,7 @@ vec3 q3_sky_clouds_fogged(vec3 direction, vec3 farbox, vec4 q1_fog, float pixel_
 		else if (pixel_angle < 0.0)
 			src = global_textureLod(image, uv, 20.0);    // the layer's mean: its last mip (pt_dlss_sky_layer)
 		else
-			src = global_textureLod(image, uv, 0.0);
+			src = global_textureLod(image, uv, least_lod);
 		/* A CLOUD IMAGE THAT COMES DECODED (2026-12-09, Q3_SKY_LAYER_SRGB). The
 		   layers blend in the picture's own numbers (above), but an image the
 		   cache already holds as sRGB - a map surface loaded it first, or a
@@ -291,7 +314,7 @@ vec3 q3_sky_sun_picture(vec3 direction, vec3 sky)
 // at full detail, as light is read
 vec3 q3_sky_clouds(vec3 direction, vec3 farbox)
 {
-	return q3_sky_clouds_fogged(direction, farbox, vec4(0.0), 0.0);
+	return q3_sky_clouds_fogged(direction, farbox, vec4(0.0), 0.0, 0.0);
 }
 
 /*

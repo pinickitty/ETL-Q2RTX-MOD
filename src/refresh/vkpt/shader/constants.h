@@ -49,6 +49,14 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #define PRIMARY_RAY_T_MAX 10000
 
+/* pt_fog_q3_far_clip (global_ubo.h): the farthest the eye's ray goes to the
+   game's far plane - under the largest number the half floats of
+   PT_PRIMARY_DIST hold - and the depth PT_VIEW_DEPTH_A keeps for a surface
+   past PRIMARY_RAY_T_MAX: a whole step of those floats (8 units there) short
+   of the PRIMARY_RAY_T_MAX - 1 the sky is told by */
+#define Q3_FAR_CLIP_MAX 60000.0
+#define Q3_FAR_HIT_DEPTH (PRIMARY_RAY_T_MAX - 16.0)
+
 // security cameras and portals - Quake III's, and Quake 1's teleporters (up to
 // 15 on one map: mg3/dm1, mg1/mgdm2). A power of two, at most 16: the camera
 // number is 4 bits of the camera UV word (primary_rays.rgen) and the slot,

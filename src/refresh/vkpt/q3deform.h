@@ -55,9 +55,9 @@ bool vkpt_q3_deform_model(const model_t *model);
 void vkpt_q3_deform_reset(void);
 
 // The frame's entities with one more per model, its frames picked for `time`
-// (seconds): `entities` itself when there are none, else a copy. *num_entities
-// is updated.
-const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entities, float time);
+// (seconds) - or, for autosprite2 quads, for the view's yaw (degrees):
+// `entities` itself when there are none, else a copy. *num_entities is updated.
+const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entities, float time, float view_yaw);
 
 // The cluster one of these models' meshes lies in, for its light list; false
 // for any other model.

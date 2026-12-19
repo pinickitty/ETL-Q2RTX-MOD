@@ -51,6 +51,17 @@ colour and texture-coordinate matrices; what is left here depends on the hit.
 // opaque. primary_rays / reflect_refract take it as the triangle's alpha.
 float q3_surface_alpha = -1.0;
 
+/* WHAT A SEE-THROUGH LAYER LETS THROUGH, IN ITS COLOUR (pt_q3_through_tint,
+   global_ubo.h). q3_program_material: a see-through program that multiplies
+   what is behind it by a plain colour ($whiteimage, blendfunc filter) - the
+   gold crate's empty place on the truck and the jeep (textures/mapfx/
+   translucent_red) - leaves its transmission here, per channel (C11 - C10),
+   -1 where it has none such or the cvar is 0. get_material copies it to
+   q3_surface_through with q3_surface_alpha, for the split's field that goes
+   through and for each further face of the same model the ray passes. */
+vec3 q3_program_through = vec3(-1.0);
+vec3 q3_surface_through = vec3(-1.0);
+
 /* An Enemy Territory pane's own light at this hit, as the game shows it, 0..1
    - blended from the triangle's corners (Triangle.custom_w, THE CORNER CHANNEL
    in constants.h; bsp_q3.c A PANE BY THE GAME'S CORNER LIGHT) - or -1 where
@@ -144,6 +155,46 @@ uint q3_program_offset(uint material_id)
 		return 0u;
 	uint index = material_id & MATERIAL_INDEX_MASK;
 	return light_buffer.material_table[index * MATERIAL_UINTS + 9] >> 16;
+}
+
+/* pt_q3_pane_in_numbers, pt_q3_pane_layers (global_ubo.h): whether it is A PANE BY THE
+   GAME'S CORNER LIGHT (bsp_q3.c) the game blends by its coverage, which
+   primary_rays.rgen's q3_split_by_coverage leaves out for its glow: every stage it
+   draws takes the corner light (Q3P_STAGE_CORNER_LIGHT, drawn unlit where the hit
+   carries that light - the caller's test) and is laid over
+   what is behind it by its alpha, and no glow of another kind is added (a .mat
+   entry's glow, a stage<N>_emissive_factor, q3map_surfacelight). Its glow is then the
+   image x the corner light x its alpha, on both fields as the split weights it: the
+   layer itself, which the combine pass takes back out of the two. One plain blend
+   (blendFunc blend, or the same turned round): ONE / ONE_MINUS_SRC_ALPHA's glow is not
+   its alpha x a layer. Every corner-lit pane on the 28 maps is one stage of
+   blendFunc blend. */
+bool q3_pane_by_coverage(uint material_id)
+{
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return false;
+	uint base = prog - 1u;
+	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
+	if ((header & (Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)) != 0u)
+		return false;
+	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
+	bool drawn = false;
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		uint flags = info.x >> 16;
+		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT)) != 0u)
+			continue;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		if ((flags & Q3P_STAGE_CORNER_LIGHT) == 0u
+			|| !((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
+				|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)))
+			return false;
+		drawn = true;
+	}
+	return drawn;
 }
 
 #include "q3_blend.glsl"
@@ -497,6 +548,7 @@ bool q3_program_material(
 	albedo = vec3(0);
 	emission = vec3(0);
 	alpha = 1.0;
+	q3_program_through = vec3(-1.0);
 	q3_shine_on = false;
 	q3_shine = 0.0;
 	q3_shine_metal = false;
@@ -526,6 +578,9 @@ bool q3_program_material(
 	// pt_q3_glow_in_numbers (global_ubo.h; q3stages.c Q3P_PROG_GLOW_IN_NUMBERS): C00
 	// put together in the picture's numbers, made light after the loop
 	bool glow_in_numbers = global_ubo.pt_q3_glow_in_numbers > 0.0 && (header & Q3P_PROG_GLOW_IN_NUMBERS) != 0u;
+	// pt_q3_through_tint (global_ubo.h): a plain colour multiplied over what is behind
+	bool through_tint = translucent && global_ubo.pt_q3_through_tint > 0.0;
+	bool tinted = false;
 	float share = 0.0;      // how much of c10 a reflection map made
 
 	// RB_CalcEnvironmentTexCoords: the reflected view direction, in the
@@ -647,6 +702,22 @@ bool q3_program_material(
 		if (glow_in_numbers)
 			s0.rgb = linear_to_srgb(max(tex.rgb, vec3(0))) * color.rgb;
 
+		/* pt_q3_through_tint: a plain colour multiplied over all before it and what
+		   is behind (blendfunc filter on $whiteimage, rgbGen const) is a factor the
+		   game puts on the frame's NUMBERS: translucent_red's ( 1.0 0.6 0.6 ) keeps
+		   0.6 of each green and blue number, 0.32 of their light. As a factor on
+		   light it is that colour decoded - on what is behind and on the reflection
+		   map added under it alike. */
+		if (through_tint && (flags & Q3P_STAGE_WHITE) != 0u
+			// (a plain colour only: not one the light or a pane's corner light goes into)
+			&& (flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT | Q3P_STAGE_CORNER_LIGHT)) == 0u
+			&& ((src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_ZERO) || (src_f == Q3P_BF_ZERO && dst_f == Q3P_BF_SRC_COLOR)))
+		{
+			s0.rgb = srgb_to_linear(clamp(rgb, vec3(0), vec3(1)));
+			s1.rgb = s0.rgb;
+			tinted = true;
+		}
+
 		vec4 c10_before = c10;
 		c00 =s0 * q3_blend_factor(src_f, s0, c00) + c00 * q3_blend_factor(dst_f, s0, c00);
 		if (glow_in_numbers)
@@ -723,6 +794,9 @@ bool q3_program_material(
 	{
 		vec3 through = clamp(c11.rgb - c10.rgb, vec3(0), vec3(1));
 		alpha = clamp(1.0 - (through.r + through.g + through.b) * (1.0 / 3.0), 0.0, 1.0);
+		// pt_q3_through_tint: ... and in its colour (q3_program_through)
+		if (tinted)
+			q3_program_through = through;
 		// what is left of the surface reflects the light that falls on it; the
 		// split in primary_rays weights it by alpha again
 		if (alpha > 0.01)

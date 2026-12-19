@@ -1427,6 +1427,8 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             tok = q3_parse(&text, false);
             if (!Q_stricmpn(tok, "autosprite", 10)) {
                 s->deform_autosprite = true;
+                if (!Q_stricmp(tok, "autosprite2"))
+                    s->deform_autosprite2 = true;
             } else {
                 s->deform_wave = true;
                 parse_deform(s, tok, &text);

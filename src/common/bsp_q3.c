@@ -595,7 +595,29 @@ bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
    models/mapobjects/capuzzo/sky_terrain, 85940; stiglitz_b1's), which have
    no script either and are not a room's furniture. Flat faces (2) are not
    measured: one is a brush's side, small where the compiler chose its corners
-   for it. */
+   for it.
+   ... AND ONE WHOSE $lightmap STAGE THE GAME DRAWS BY ITS CORNERS
+   (map_et_own_light_lightmap_stage, read with it; 0 by default, 2026-12-19). A
+   shader with a $lightmap stage was left out above on the view that the game
+   draws that stage white on a face with no lightmap. It does not: the stage's
+   image is white, and its colour the corners' (etlegacy tr_shader.c ParseStage:
+   "if shader stage references a lightmap, but no lightmap is present
+   (vertex-approximated surfaces), then set cgen to vertex", CGEN_EXACT_VERTEX).
+   So such a face is drawn as its picture x its corners' colours, as an
+   implicitMap one is. etl_warbell's wall shields (misc_model
+   models/mapobjects/etl_props/emblem4: envmap_slate, then emblem4.tga over it,
+   then the $lightmap multiplied in; lightmap -3, corners 1 to 96 of 255, the
+   oak leaves the brightest) were lit by the trace in their dark recess: view
+   0's leaves 38 of 255 where the game shows 58; the game's picture x corner
+   colours through its gamma gives 57 (review_day/fixes/b10_panes, gl1full.py).
+   1 = a $lightmap stage multiplied in (blendFunc filter) counts as the corners'
+   light, when the colour stage takes none of its own (rgbGen identity, or none
+   stated). On the 28 maps that adds 258 small triangle-model surfaces at the
+   default map_et_own_light_opaque 1: etl_warbell's shields, knights and
+   candles, etl_braundorf's shield and candles, the Opel Blitz trucks' parts on
+   etl_base and etl_frostbite, etl_bergen's xmetal_m02a pieces, bremen_final's
+   vases (review_day/fixes/b10_panes/lmscan.txt); flat faces only under
+   map_et_own_light_opaque 2. Cut-outs (BSP_Q3_OwnLight) are left as they are. */
 static bool BSP_Q3_OwnLightOpaque(const q3shader_t *sh, int lightmapNum)
 {
     if (!q3_liquid_map_is_et || (lightmapNum != -3 && lightmapNum != -2))
@@ -607,14 +629,24 @@ static bool BSP_Q3_OwnLightOpaque(const q3shader_t *sh, int lightmapNum)
         return false;
     if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
         return false;
+    const bool by_stage = Cvar_Get("map_et_own_light_lightmap_stage", "0", 0)->integer > 0;
+    bool lightmap_stage = false;
     for (int i = 0; i < sh->num_stages; i++) {
         const q3stage_t *st = &sh->stages[i];
-        if (st->lightmap || st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+        if (st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
             return false;
+        if (st->lightmap) {
+            // (map_et_own_light_lightmap_stage: one multiplied in, drawn by the corners)
+            if (!by_stage || st->env_map || st->blend != Q3BLEND_FILTER)
+                return false;
+            lightmap_stage = true;
+        }
     }
     const q3stage_t *colour = &sh->stages[sh->diffuse_stage];
     if (sh->implicit == Q3IMPLICIT_MAP)
         return true;
+    if (lightmap_stage)
+        return !sh->implicit && (colour->rgbgen == Q3RGB_DEFAULT || colour->rgbgen == Q3RGB_IDENTITY);
     return colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
 }
 
@@ -1751,6 +1783,30 @@ static float own_light_of(const byte *c)
     return min(peak, 64) * (1.0f / 64);
 }
 
+/* ... AND A FLAT FACE AT FULL LIGHT AT EVERY CORNER (map_et_own_light_flat_full,
+   read as the map loads; 0 by default, 2026-12-19). Under map_et_own_light_opaque
+   1 a flat face lit at its corners is lit by the trace, which on the whole shows
+   such faces as the game does (the 7 maps that have them, 35 views: 0.97 to 1.04
+   of the game's light over them, review_day/fixes/b10_panes/pred_flat.txt). Not
+   where the compiler gave a face more than full light at every corner though the
+   face lies in shade: et_village's window reveals (textures/egypt_walls_sd/
+   stucco08d, lightmap -3, corners 106 to 213 of 255, four times over in the
+   game), which the game shows bright cream, as in sunlight, and the trace dull
+   grey in the recess: view 4's top and bottom faces 80 and 105 where the game
+   shows 154 and 169. 1 = such a face, every corner at full light or over (its
+   strongest channel 64 or more), keeps its corners' light as map_et_own_light_
+   opaque 2 would keep it, also under 1: 112 faces on et_village, about 1000 on
+   each of battery, fueldump, oasis, radar, railgun and venice, most of them in
+   sunlight, where the trace has them at full light already
+   (review_day/fixes/b10_panes/pred_flat_sat.txt). */
+static bool corners_at_full_light(const q3load_t *L, int fv, int nv)
+{
+    for (int k = 0; k < nv; k++)
+        if (own_light_of(L->verts[fv + k].color) < 1.0f)
+            return false;
+    return nv > 0;
+}
+
 /* ... AND THE SKY PORTAL'S ROOM, LIT AT ITS CORNERS (map_et_own_light_portal,
    2026-12-19, read as the map loads; 1 by default, 0 = as before). An Enemy Territory sky
    portal (props_skyportal; vkpt cameras.c) is a closed room of the map the game
@@ -1863,6 +1919,67 @@ static bool portal_corner_lit(const q3shader_t *sh, int lightmapNum)
     return !sh->implicit && colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
 }
 
+/* ... OR A LARGE ONE WHOSE CORNERS' NORMALS ARE NOT ITS FACES'
+   (map_et_own_light_opaque_bent, 2026-12-19, read as the map loads with
+   map_et_own_light_opaque; 0 by default = none, as before). The size limit
+   above leaves a large model to the trace, held to the lightmaps gathered by
+   place, on the ground that the game's corner light follows its faces there.
+   That holds only where the compiler lit the corners by normals that are the
+   faces'. etl_bergen's ten sea rocks and islands
+   (textures/temperate_sd/rock_grayvar, misc_models of 722 to 4193 units, no
+   script) have corner normals that lie nearly flat whatever the face (the
+   area-weighted mean cosine between a face and its corners' normals 0.23 to
+   0.40; the next lowest on the 28 test maps, bark_small trunks on etl_supply
+   and etl_braundorf, 0.43 to 0.50, and almost every other model over 0.7), so
+   their corner light is not the sun on their faces: view 3's island (nearly
+   all of its faces look up) has 0.4 to 0.5 of full light over most of it and
+   full light on one flank, and the game shows it as one dull fogged shape
+   (its picture there goes with the corner light, correlation 0.75, more than
+   with the sun on the faces, 0.53). Here it had a bright top over a dark band,
+   100 to 105 of 255 over 80 where the game has 88 to 96 and 88: a step at one
+   height (about 32 units, 80 over the sea) straight across faces the sun meets
+   alike, so not the sun on its faces either; taken to be a step of the
+   gathered light it is held to (not shot apart). Lit by its corners it has
+   neither. (The "etl_bergen's cliffs (4193)" above are these.) Above 0: a
+   triangle model past map_et_own_light_opaque_size is taken as well when that
+   mean cosine is under this value. 0.42 takes etl_bergen's rocks and no other
+   opaque model on the 28 maps (etl_braundorf's ivy and bushes are under it
+   too, but they are cut-outs, lit by their corners already; a model drawn on
+   both sides would come out near 0 as well). */
+static float corner_normals_agree(const q3load_t *L, const q3dsurface_t *s)
+{
+    const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
+    const int fi = LittleLong(s->firstIndex), ni = LittleLong(s->numIndexes);
+    double sum = 0.0, area = 0.0;
+
+    if (fi < 0 || ni < 3 || fi + ni > L->numindexes)
+        return 1.0f;
+    for (int t = 0; t + 2 < ni; t += 3) {
+        q3vtx_t v[3];
+        int k;
+        for (k = 0; k < 3; k++) {
+            const int idx = LittleLong(L->indexes[fi + t + k]);
+            if (idx < 0 || idx >= nv)
+                break;
+            vertex_from_draw(&L->verts[fv + idx], &v[k]);
+        }
+        if (k < 3)
+            continue;
+        // (the face's normal as the game's winding has it: the front is clockwise)
+        vec3_t e1, e2, n;
+        VectorSubtract(v[2].xyz, v[0].xyz, e1);
+        VectorSubtract(v[1].xyz, v[0].xyz, e2);
+        CrossProduct(e1, e2, n);
+        const float twice = VectorNormalize(n);
+        if (twice <= 0.0f)
+            continue;
+        for (k = 0; k < 3; k++)
+            sum += twice * DotProduct(n, v[k].normal) / 3.0;
+        area += twice;
+    }
+    return area > 0.0 ? (float)(sum / area) : 1.0f;
+}
+
 static void build_own_light(q3load_t *L)
 {
     int surfaces = 0, corners = 0, in_room = 0, room_corners = 0;
@@ -1873,6 +1990,8 @@ static void build_own_light(q3load_t *L)
     const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer > 0;
     const int opaque = Cvar_Get("map_et_own_light_opaque", "1", 0)->integer;
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
+    const float opaque_bent = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_bent", "0", 0)->value : 0.0f;
+    const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "0", 0)->integer > 0;
     int solid = 0, solid_corners = 0;
     vec3_t room_mins, room_maxs;
     const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
@@ -1901,8 +2020,10 @@ static void build_own_light(q3load_t *L)
                 in_room++;
                 room_corners += nv;
             } else {
-                // (an opaque one: a triangle model's by 1, a flat face's as well by 2)
-                if (opaque <= 0 || (type == Q3_MST_PLANAR && opaque < 2) || !BSP_Q3_OwnLightOpaque(sh, n))
+                // (an opaque one: a triangle model's by 1, a flat face's as well by 2 -
+                // or by map_et_own_light_flat_full when at full light at every corner)
+                if (opaque <= 0 || (type == Q3_MST_PLANAR && opaque < 2 && !(flat_full && corners_at_full_light(L, fv, nv))) ||
+                    !BSP_Q3_OwnLightOpaque(sh, n))
                     continue;
                 // (a triangle model's only when small: BSP_Q3_OwnLightOpaque)
                 if (type == Q3_MST_TRIANGLE_SOUP && opaque_size > 0.0f) {
@@ -1914,7 +2035,9 @@ static void build_own_light(q3load_t *L)
                             lo[j] = min(lo[j], L->verts[fv + k].xyz[j]);
                             hi[j] = max(hi[j], L->verts[fv + k].xyz[j]);
                         }
-                    if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size)
+                    // (or a large one whose corners' normals are not its faces': corner_normals_agree)
+                    if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size &&
+                        !(opaque_bent > 0.0f && corner_normals_agree(L, s) < opaque_bent))
                         continue;
                 }
                 solid++;

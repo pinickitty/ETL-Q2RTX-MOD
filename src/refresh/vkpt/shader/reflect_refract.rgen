@@ -78,6 +78,30 @@ get_primary_ray(vec2 screen_pos)
    glass material with a metallic map of its own: without one a surface's
    metallic is its normal map's alpha (get_material), which on glass says
    nothing of the kind. */
+/* pt_q3_added_past_sheet (global_ubo.h): whether a Quake III program is a mist
+   sheet - the first picture it draws is added over what is behind it (GL_ONE
+   as the blend's second word) and fades by the map's corner alpha (alphaGen
+   vertex, oneMinusVertex): etl_adlernest's _fog_grey. Not a lamp's glow card
+   or a flare, which the game may as well draw before a pane in front of it. */
+bool q3_added_by_corner_alpha(uint material_id)
+{
+	uint prog = q3_program_offset(material_id);
+	if (prog == 0u)
+		return false;
+	uint base = prog - 1u;
+	uint num_stages = min(floatBitsToUint(light_buffer.q3_stages[base].x) & 0xffu, uint(Q3P_MAX_STAGES));
+	for (uint i = 0u; i < num_stages; i++)
+	{
+		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
+		uint flags = info.x >> 16;
+		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT | Q3P_STAGE_LIGHTMAP)) != 0u)
+			continue;
+		return ((info.y >> 4) & 0xfu) == Q3P_BF_ONE
+			&& (flags & (Q3P_STAGE_VERTEX_ALPHA | Q3P_STAGE_ONE_MINUS_VERTEX_ALPHA)) != 0u;
+	}
+	return false;
+}
+
 float glass_coat(uint material_id, ivec2 ipos)
 {
 	if(global_ubo.pt_glass_coat <= 0.0)
@@ -1917,12 +1941,34 @@ main()
 	// kind TRANSP_MODEL, not kind WATER.
 	bool alpha_is_refractive = is_water(material_id) || is_slime(material_id);
 
+	// pt_q3_pane_layers (global_ubo.h): how much of what is behind a pane met past
+	// the split shows through it (below)
+	float pane_layer_through = 1.0;
+
 	if (triangle.alpha <= 0.0 && !alpha_is_refractive
 		&& (triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT)
 	{
 		// only light added over what is behind it: straight through, no split
 		// (as in primary_rays.rgen)
 		material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
+
+		/* pt_q3_added_past_sheet (global_ubo.h): a mist sheet first met by the
+		   field that went through a blended sheet the eye's ray split on - its
+		   alpha parked in field 0 for the combine pass (q3_split_alpha there) -
+		   gives its light as the game adds it, over the sheet: over 1 - that
+		   alpha, which the combine takes back, to the cvar's power (the glow is
+		   added and the fields put together in the screen's numbers, where a
+		   light's share shows as its 2.2th root) */
+		if (global_ubo.pt_q3_added_past_sheet > 0.0 && spec_bounce_index == 0 && rt_LaunchID.z != 0
+			&& global_ubo.pt_fullres_fields != 0 && q3_surface_alpha >= 0.0
+			&& q3_added_by_corner_alpha(triangle.material_id))
+		{
+			const float parked = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos - ivec2(global_ubo.pt_field_offset, 0)).a;
+			// (an alpha below 1: one of 1 is an opaque texel parked, pt_fog_q3_glass_opaque)
+			if (parked <= -REFLECTED_ALBEDO_Q3_SPLIT_BIAS && parked > -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + 1.0))
+				primary_emissive /= pow(max(1.0 + REFLECTED_ALBEDO_Q3_SPLIT_BIAS + parked, 1.0 / 16.0),
+					min(global_ubo.pt_q3_added_past_sheet, 4.0));
+		}
 	}
 	else if (triangle.alpha < 1.0 && !alpha_is_refractive)
 	{
@@ -1942,7 +1988,16 @@ main()
 			{
 				// This field goes through the surface.
 				material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
-				throughput *= 1.0 - triangle.alpha;
+				// pt_q3_through_tint: in the layer's colour, its glow still at
+				// 1 - alpha (as in primary_rays.rgen)
+				if (all(greaterThanEqual(q3_surface_through, vec3(0))))
+				{
+					const vec3 through = max(q3_surface_through, vec3(1e-3));
+					throughput *= through;
+					primary_emissive *= (1.0 - triangle.alpha) / through;
+				}
+				else
+					throughput *= 1.0 - triangle.alpha;
 
 				// ... past a 'lightfilter' water, as in primary_rays.rgen: the sea
 				// seen in a mirror, or past a glow over it. 1: the next bounce
@@ -1962,9 +2017,40 @@ main()
 			// If the path was split *on the same model* before, continue tracing.
 			// We don't want to show the internal geometry of a translucent model.
 			uint primary_instance_index = imageLoad(IMG_PT_VISBUF_PRIM_A, ipos).x;
-			if (primary_instance_index == triangle.instance_index)
+			/* pt_q3_pane_layers (global_ubo.h): but a pane by the game's corner light
+			   that the game blends by its coverage - the far face of a window brush,
+			   or another pane behind the first - is a layer the game draws over what
+			   is behind it: the path goes on through it, its glow is added (below),
+			   and what lies behind it is dimmed by 1 - its alpha. Only on a path a
+			   see-through surface split (not water's, a mirror's or a screen's), and
+			   only with a bounce left to go on through it: with none it is left as
+			   it was. */
+			if (global_ubo.pt_q3_pane_layers != 0
+				&& (checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) == (CHECKERBOARD_FLAG_PRIMARY | CHECKERBOARD_FLAG_REFRACTION)
+				&& push_constants.bounce_index < int(global_ubo.pt_reflect_refract - 1)
+				&& (triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT
+				&& !is_blood(triangle.material_id)
+				&& q3_corner_pane_light(dot(triangle.custom_w, bary)) >= 0.0
+				&& q3_pane_by_coverage(triangle.material_id))
 			{
 				material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
+				pane_layer_through = 1.0 - triangle.alpha;
+			}
+			else if (primary_instance_index == triangle.instance_index)
+			{
+				material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
+				/* pt_q3_through_tint (global_ubo.h): the game draws every face of
+				   such a layer (cull none) and each multiplies all behind it by its
+				   colour again - translucent_red's crate crosses 4 faces on most
+				   rays, 0.6^4 of each green and blue number. So a face of it passed
+				   here multiplies the path on by its colour too; its own glow (added
+				   below at the throughput) is under the faces before it only. */
+				if (all(greaterThanEqual(q3_surface_through, vec3(0))))
+				{
+					const vec3 through = max(q3_surface_through, vec3(1e-3));
+					throughput *= through;
+					primary_emissive /= through;
+				}
 			}
 			// BLOOD SEEN THROUGH WATER. The water surface has already spent the
 			// split on reflection/refraction, so the one above cannot happen and
@@ -1995,6 +2081,10 @@ main()
 		transparent = alpha_blend_premultiplied(transparent, vec4(primary_emissive * throughput, 0));
 		opaque_overlay.rgb += primary_emissive * throughput;
 	}
+
+	// pt_q3_pane_layers: what lies behind such a pane, its glow added in front of it
+	if (pane_layer_through < 1.0)
+		throughput *= pane_layer_through;
 
 	{
 		uvec2 vis_buf;

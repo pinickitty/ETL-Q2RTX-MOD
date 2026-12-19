@@ -1103,7 +1103,19 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 		if (fog_depth >= 0.0 && dot(fog_dir, fog_dir) > 0.0)
 		{
 			vec3 fog_color;
-			float fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
+			float fog_f;
+			/* (pt_fog_q3_far_clip: a surface past PRIMARY_RAY_T_MAX, held at
+			   Q3_FAR_HIT_DEPTH, is fogged by its true distance) */
+			float far_dist = (global_ubo.pt_fog_q3_far_clip > 0.0 && fog_depth >= Q3_FAR_HIT_DEPTH - 8.0
+				&& fog_depth < float(PRIMARY_RAY_T_MAX) - 1.0) ? texelFetch(TEX_PT_PRIMARY_DIST, ipos, 0).x : 0.0;
+			if (far_dist > fog_depth)
+			{
+				float far_lin;
+				fog_f = q3_whole_map_fog_at(far_dist * abs(dot(normalize(fog_dir), normalize(global_ubo.invV[2].xyz))),
+					false, 0.0, fog_color, far_lin);
+			}
+			else
+				fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
 			if (fog_f > 0.0)
 				return q3_compose_fog_blend(final_color, mean, fog_f, fog_color);
 		}

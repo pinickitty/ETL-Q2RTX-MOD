@@ -44,6 +44,9 @@ layout(set = 2, binding = 2, std140) uniform UBO {
 	int numbers_source;
 	int numbers_src_width, numbers_src_height;
 	int numbers_out_width, numbers_out_height;
+	// ... and the screen's gamma they go under (etl_coronas_gamma): + on the numbers,
+	// - on the light, 0 none
+	float numbers_gamma;
 #endif
 };
 
@@ -185,6 +188,22 @@ main()
 #ifndef VKPT_D3D12
 			if (spec_tone_mapping_hdr == 0 && numbers_source >= 0) {
 				const vec3 under = clamp(numbers_view(), vec3(0), vec3(1));
+				/* etl_coronas_gamma (draw.c): GL1 adds them before the screen's gamma
+				   (tr_flares.c, then tr_gamma.c over the whole frame): the numbers
+				   taken back to before it, the halo added, the gamma put on again */
+				if (numbers_gamma != 0.0) {
+					const float g = abs(numbers_gamma);
+					vec3 shown;
+					if (numbers_gamma > 0.0) {
+						const vec3 before = pow(linear_to_srgb(under), vec3(g));
+						shown = srgb_to_linear(pow(min(before + add, vec3(1)), vec3(1.0 / g)));
+					} else {
+						const vec3 before = linear_to_srgb(pow(under, vec3(g)));
+						shown = pow(srgb_to_linear(min(before + add, vec3(1))), vec3(1.0 / g));
+					}
+					outColor = vec4(max(shown - under, vec3(0)), 0.0);
+					return;
+				}
 				outColor = vec4(max(srgb_to_linear(min(linear_to_srgb(under) + add, vec3(1))) - under, vec3(0)), 0.0);
 				return;
 			}

@@ -165,7 +165,12 @@ get_primary_ray(vec2 screen_pos)
    A Quake III program's picture (tcMod rotate / scroll / stretch - the q3dm11
    fan) moves the same way, by an affine map rather than a slide: q3stages.c
    MOTION works out where last frame showed the texel this pixel shows, for the
-   stage the surface's picture is, and it is added in here. */
+   stage the surface's picture is, and it is added in here.
+
+   A see-through Quake III layer takes it too under pt_q3_scroll_mv_layers
+   (global_ubo.h): a TRANSPARENT program surface whose sliding picture covers
+   what is under it (q3stages.c puts that in the program's header, .z) -
+   stiglitz_b1's waterfall. Its own motion only: no flowing rate. */
 vec3 texture_scroll_prev_offset(Triangle triangle, vec2 tex_coord)
 {
 	if(global_ubo.pt_scroll_mv == 0)
@@ -175,12 +180,17 @@ vec3 texture_scroll_prev_offset(Triangle triangle, vec2 tex_coord)
 		return vec3(0);
 
 	uint kind = triangle.material_id & MATERIAL_KIND_MASK;
+	bool layer = false;
 	if(kind != MATERIAL_KIND_REGULAR && kind != MATERIAL_KIND_LAVA)
-		return vec3(0);
+	{
+		if(!Q3_SHADERS || global_ubo.pt_q3_scroll_mv_layers == 0 || kind != MATERIAL_KIND_TRANSPARENT)
+			return vec3(0);
+		layer = true;
+	}
 
 	// time_prev == time on the first frame, after a level load and after a
 	// jump in game time (vkpt_prepare_frame), so a pause or a seek gives zero.
-	vec2 rate = tex_coord_scroll_rate(triangle.material_id, triangle.texture_flags);
+	vec2 rate = layer ? vec2(0) : tex_coord_scroll_rate(triangle.material_id, triangle.texture_flags);
 	vec2 delta_uv = (global_ubo.time - global_ubo.time_prev) * rate;
 
 	// q3_program_offset is 0 under spec_q3 0, which compiles this out
@@ -188,6 +198,8 @@ vec3 texture_scroll_prev_offset(Triangle triangle, vec2 tex_coord)
 	if(prog != 0u)
 	{
 		uint motion_at = floatBitsToUint(light_buffer.q3_stages[prog - 1u].y);
+		if(layer && floatBitsToUint(light_buffer.q3_stages[prog - 1u].z) == 0u)
+			motion_at = 0u;
 		if(motion_at != 0u)
 		{
 			vec4 a = light_buffer.q3_stages[prog - 1u + motion_at];
@@ -360,11 +372,18 @@ bool q3_sheet_by_coverage(uint material_id)
 		uint flags = info.x >> 16;
 		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT)) != 0u)
 			continue;
+		uint src_f = info.y & 0xfu;
+		uint dst_f = (info.y >> 4) & 0xfu;
+		/* (pt_q3_sheet_idle_lightmap, global_ubo.h: a $lightmap stage blended
+		   GL_DST_COLOR GL_ONE_MINUS_SRC_COLOR leaves what is drawn as it was,
+		   L x it + it x (1 - L): no light in the sheet) */
+		if (global_ubo.pt_q3_sheet_idle_lightmap > 0.0
+			&& (flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_ENV)) == Q3P_STAGE_LIGHTMAP
+			&& src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_ONE_MINUS_SRC_COLOR)
+			continue;
 		if ((flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT | Q3P_STAGE_CORNER_LIGHT
 			| Q3P_STAGE_ENV | Q3P_STAGE_GLOW)) != 0u)
 			return false;
-		uint src_f = info.y & 0xfu;
-		uint dst_f = (info.y >> 4) & 0xfu;
 		if (!((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
 			|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)))
 			return false;
@@ -373,43 +392,45 @@ bool q3_sheet_by_coverage(uint material_id)
 	return blended;
 }
 
-/* pt_q3_pane_in_numbers (global_ubo.h): ... and whether it is A PANE BY THE GAME'S
-   CORNER LIGHT (bsp_q3.c) the game blends by its coverage, which the test above leaves
-   out for its glow: every stage it draws takes the corner light (Q3P_STAGE_CORNER_LIGHT,
-   drawn unlit where the hit carries that light - the caller's test) and is laid over
-   what is behind it by its alpha, and no glow of another kind is added (a .mat
-   entry's glow, a stage<N>_emissive_factor, q3map_surfacelight). Its glow is then the
-   image x the corner light x its alpha, on both fields as the split weights it: the
-   layer itself, which the combine pass takes back out of the two. One plain blend
-   (blendFunc blend, or the same turned round): ONE / ONE_MINUS_SRC_ALPHA's glow is not
-   its alpha x a layer. Every corner-lit pane on the 28 maps is one stage of
-   blendFunc blend. */
-bool q3_pane_by_coverage(uint material_id)
+/* pt_q3_sheet_adds_in_numbers (global_ubo.h): ... or a sheet that adds pictures over
+   its layers and whose glow is put together in the picture's numbers
+   (pt_q3_glow_in_numbers, Q3P_PROG_GLOW_IN_NUMBERS: see-through, no stage lit, a
+   layer blended by its alpha and a picture added) - the siwa_water fountains and
+   pools, pirates' shore, battery's sea. Every factor it blends by is its own, none
+   the colour under it, so the game's framebuffer ends as what is behind it
+   x (1 - alpha) plus the glow G, both in the screen's numbers. */
+bool q3_sheet_adds_by_coverage(uint material_id)
 {
+	if (global_ubo.pt_q3_sheet_adds_in_numbers <= 0.0 || global_ubo.pt_q3_glow_in_numbers <= 0.0)
+		return false;
 	uint prog = q3_program_offset(material_id);
 	if (prog == 0u)
 		return false;
-	uint base = prog - 1u;
-	uint header = floatBitsToUint(light_buffer.q3_stages[base].x);
-	if ((header & (Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)) != 0u)
-		return false;
-	uint num_stages = min(header & 0xffu, uint(Q3P_MAX_STAGES));
-	bool drawn = false;
-	for (uint i = 0u; i < num_stages; i++)
-	{
-		uvec2 info = floatBitsToUint(light_buffer.q3_stages[base + 1u + i * uint(Q3P_STAGE_VEC4S)].xy);
-		uint flags = info.x >> 16;
-		if ((flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT)) != 0u)
-			continue;
-		uint src_f = info.y & 0xfu;
-		uint dst_f = (info.y >> 4) & 0xfu;
-		if ((flags & Q3P_STAGE_CORNER_LIGHT) == 0u
-			|| !((src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
-				|| (src_f == Q3P_BF_ONE_MINUS_SRC_ALPHA && dst_f == Q3P_BF_SRC_ALPHA)))
-			return false;
-		drawn = true;
-	}
-	return drawn;
+	uint header = floatBitsToUint(light_buffer.q3_stages[prog - 1u].x);
+	return (header & Q3P_PROG_GLOW_IN_NUMBERS) != 0u;
+}
+
+/* ... and its layer for the combine pass: that blends a x encode(L) + (1 - a) x
+   encode(B) from field 0 over its alpha, L, so for the game's encode(G) + (1 - a) x
+   encode(B) the layer is decode(encode(G) / a), in the screen's numbers of full light
+   (pt_maxlight, as q3_compose.glsl takes a glow). Not G / a, as for a sheet that
+   only blends.
+   Where the glow's numbers are over the alpha (pirates' foam at the peak of both its
+   waves, over the sea layer's 0.225) no layer within full light gives them: the
+   layer is held at full light and what of the glow is over decode(a) goes on top of
+   it as light, which the combine pass adds over its blend as it stands
+   (q3_split_in_numbers: shown x (layer - layer_in)) - the game's numbers over black,
+   a little under them over something bright, and not the glow cut down to the
+   alpha. */
+vec3 q3_sheet_adds_layer(vec3 glow, float alpha)
+{
+	float white = global_ubo.pt_maxlight / max(global_ubo.flt_scale_overlay, 1e-6);
+	if (!(white > 0.0))
+		return glow / alpha;
+	vec3 g = clamp(glow / white, vec3(0.0), vec3(1.0));
+	vec3 n = linear_to_srgb(g) / alpha;
+	vec3 over = max(g - srgb_to_linear(vec3(alpha)), vec3(0.0)) / alpha;
+	return (srgb_to_linear(min(n, vec3(1.0))) + mix(vec3(0.0), over, greaterThan(n, vec3(1.0)))) * white;
 }
 
 /* pt_fog_q3_see_through (global_ubo.h): whether the game sorts such a pane
@@ -1155,6 +1176,32 @@ sky_fogged_whole_map()
 	return false;
 }
 
+/* THE GAME'S FAR PLANE UNDER A WHOLE-MAP FOG (pt_fog_q3_far_clip, global_ubo.h):
+   how far the eye's ray along `dir` goes - to the fog's distance along the
+   view's own axis, or the view's far distance where fog.c has it and it is
+   nearer (density.z) - or `t_max` where no such fog is blended where the
+   picture is composed (q3_compose.glsl q3_fog_exact_on, written out) */
+float
+q3_game_far_clip(vec3 dir, float t_max)
+{
+	if (global_ubo.fog_enable == 0 || global_ubo.pt_fog_q3_exact <= 0.0 || global_ubo.pt_fog_q3_level <= 0.0
+		|| global_ubo.pt_fog_extinction > 0.0 || global_ubo.medium != MEDIUM_NONE)
+		return t_max;
+	for (int i = 0; i < MAX_FOG_VOLUMES; i++)
+	{
+		uint a = global_ubo.fog_volumes[i].is_active;
+		if (a == 0u)
+			break;
+		if (a != 2u || global_ubo.fog_volumes[i].density.y == 0.0 || global_ubo.fog_volumes[i].density.w <= 0.0)
+			continue;
+		float along = abs(dot(dir, normalize(global_ubo.invV[2].xyz)));
+		float far_depth = (global_ubo.fog_volumes[i].density.z > 0.0 ? global_ubo.fog_volumes[i].density.z : 1.0)
+			/ global_ubo.fog_volumes[i].density.w;
+		return min(far_depth / max(along, 1e-3), Q3_FAR_CLIP_MAX);
+	}
+	return t_max;
+}
+
 void
 store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 {
@@ -1471,6 +1518,9 @@ main()
 	const vec2 inUV = primary_sample_uv(pixel_center);
 
 	Ray ray = get_primary_ray(inUV);
+	// the game's far plane (pt_fog_q3_far_clip): past it the sky
+	if (global_ubo.pt_fog_q3_far_clip > 0.0)
+		ray.t_max = q3_game_far_clip(ray.direction, ray.t_max);
 
 	/* The crosshair's pixel - what 'mat' edits, 'mat print' names and the
 	   look-at cluster report: the SCREEN centre, found by where this ray goes
@@ -1547,6 +1597,20 @@ main()
 			cull_mask |= AS_FLAG_CUSTOM_SKY;
 
 		trace_geometry_ray(ray, true, cull_mask);
+
+		/* (pt_fog_q3_far_clip: past PRIMARY_RAY_T_MAX only a plain surface is
+		   taken. Water, glass, a mirror or a see-through sheet there would go on
+		   through reflect_refract.rgen, whose depths read anything that far as
+		   the sky and leave the map's fog off it: such a ray ends at
+		   PRIMARY_RAY_T_MAX, as before) */
+		if (global_ubo.pt_fog_q3_far_clip > 0.0 && ray.t_max > float(PRIMARY_RAY_T_MAX)
+			&& found_intersection(ray_payload_geometry)
+			&& ray_payload_geometry.hit_distance > Q3_FAR_HIT_DEPTH
+			&& IS_REFLECT_REFRACT_KIND(get_hit_material_id(ray_payload_geometry)))
+		{
+			ray.t_max = float(PRIMARY_RAY_T_MAX);
+			trace_geometry_ray(ray, true, cull_mask);
+		}
 
 		// HEAT HAZE: bent through any it crossed, and traced on (bend_through_haze)
 		if (global_ubo.haze_count > 0 && global_ubo.pt_heat_haze > 0.0)
@@ -2000,7 +2064,11 @@ main()
 	motion.xy = screen_pos_prev - screen_pos_curr;
 	motion.z = distance_prev - distance_curr;
 
-	imageStore(IMG_PT_VIEW_DEPTH_A, ipos, vec4(distance_curr));
+	/* (pt_fog_q3_far_clip: a surface past PRIMARY_RAY_T_MAX is held short of it,
+	   where every pass that tests this depth for the sky reads a surface; its
+	   true distance is PT_PRIMARY_DIST's, which the map's fog is laid by) */
+	imageStore(IMG_PT_VIEW_DEPTH_A, ipos, vec4(global_ubo.pt_fog_q3_far_clip > 0.0
+		? min(distance_curr, Q3_FAR_HIT_DEPTH) : distance_curr));
 	// The copy reflect_refract will not overwrite - see PT_PRIMARY_DIST in
 	// global_textures.h.
 	imageStore(IMG_PT_PRIMARY_DIST, ipos, vec4(distance_curr));
@@ -2290,9 +2358,14 @@ main()
 		   so that field 0 over the alpha is the sheet and field 1 over 1 - alpha what is
 		   behind it, and the combine pass puts the two together in the screen's numbers.
 		   The sum is what it was. */
-		const bool sheet_in_numbers = global_ubo.pt_q3_sheet_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
+		/* (pt_q3_sheet_adds_in_numbers: or one that adds pictures over itself, its
+		   glow put together in numbers - q3_sheet_adds_by_coverage) */
+		const bool sheet_adds = global_ubo.pt_q3_sheet_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
 			&& q3_surface_alpha > 0.0 && !is_blood(triangle.material_id)
-			&& q3_sheet_by_coverage(triangle.material_id);
+			&& q3_sheet_adds_by_coverage(triangle.material_id);
+		const bool sheet_in_numbers = sheet_adds || (global_ubo.pt_q3_sheet_in_numbers != 0 && global_ubo.pt_fullres_fields != 0
+			&& q3_surface_alpha > 0.0 && !is_blood(triangle.material_id)
+			&& q3_sheet_by_coverage(triangle.material_id));
 
 		if (!is_odd_checkerboard)
 		{
@@ -2331,7 +2404,8 @@ main()
 				vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
 				imageStore(IMG_PT_REFLECTED_ALBEDO, ipos,
 					vec4(reflected_albedo, -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + triangle.alpha)));
-				primary_emissive /= triangle.alpha;
+				primary_emissive = sheet_adds ? q3_sheet_adds_layer(primary_emissive, triangle.alpha)
+					: primary_emissive / triangle.alpha;
 			}
 			/* pt_q3_pane_in_numbers (global_ubo.h): a pane by the game's corner light
 			   that the game blends by its coverage (q3_pane_by_coverage), at a hit that
@@ -2357,7 +2431,17 @@ main()
 		{
 			// This field goes through the surface.
 			material_id = (material_id & ~MATERIAL_KIND_MASK) | transparency_kind;
-			throughput *= 1.0 - triangle.alpha;
+			/* pt_q3_through_tint (global_ubo.h; q3_stages.glsl q3_surface_through): what
+			   is behind takes the layer's own colour, not the grey 1 - alpha. Its glow
+			   on this field stays at 1 - alpha, so it still counts once over the two. */
+			if (all(greaterThanEqual(q3_surface_through, vec3(0))))
+			{
+				const vec3 through = max(q3_surface_through, vec3(1e-3));
+				throughput *= through;
+				primary_emissive *= (1.0 - triangle.alpha) / through;
+			}
+			else
+				throughput *= 1.0 - triangle.alpha;
 
 			// pt_q3_sheet_in_numbers: none of the sheet's glow on this one
 			if (sheet_in_numbers)

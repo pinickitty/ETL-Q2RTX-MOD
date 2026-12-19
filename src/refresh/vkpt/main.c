@@ -8497,8 +8497,10 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	if (render_world)
 	{
 		int num_entities = fd->num_entities;
-		// on the shader clock (refdef_t.shader_time), as the stages
-		const entity_t *entities = vkpt_q3_deform_entities(fd->entities, &num_entities, fd->shader_time);
+		// on the shader clock (refdef_t.shader_time), as the stages; autosprite2
+		// quads by the view's yaw
+		const entity_t *entities = vkpt_q3_deform_entities(fd->entities, &num_entities, fd->shader_time,
+			fd->viewangles[YAW]);
 		if (entities != fd->entities)
 		{
 			fd->entities = (entity_t *)entities;

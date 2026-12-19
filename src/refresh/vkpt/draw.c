@@ -102,7 +102,10 @@ typedef struct {
 	int32_t numbers_source;
 	int32_t numbers_src_width, numbers_src_height;
 	int32_t numbers_out_width, numbers_out_height;
-	int32_t numbers_pad[3];
+	// ... and the screen's gamma they are added under (etl_coronas_gamma): above 0
+	// on the numbers, below 0 on the light, 0 none
+	float numbers_gamma;
+	int32_t numbers_pad[2];
 } StretchPic_UBO_t;
 
 /* The final blit of this frame (note_final_blit): which source, its covered
@@ -157,10 +160,43 @@ extern cvar_t* cvar_tm_hdr_saturation_scale;
    images, and only in HDR. */
 static cvar_t *cvar_ui_hdr_video_gamma;
 
+/* etl_coronas_gamma (2026-12-19, Enemy Territory; shader/stretch_pic.frag): GL1
+   draws its coronas into the frame (tr_flares.c RB_RenderFlares, at the end of
+   the view) and only then raises the whole frame to 1 / r_gamma (tr_gamma.c
+   R_ScreenGamma, in RB_SwapBuffers); R_2D_ADD_NUMBERS added them to the picture
+   the screen's gamma (tm_gamma, et.cfg's 1.3) had already raised. Added under the
+   gamma, a halo's faint tail comes up most: 0.02 over a wall at 13 of 255 shows as
+   +9 levels, not +5. Worked out from the halo pairs batch 4 shot (pictures/b4g_cv2,
+   review_day/fixes/b10_glow/scripts/halo_gamma.py), the light added round etl_supply
+   view 2's lamp in rings out to 8, 20, 40, 70 px of 960: 44 31 16 7 levels today,
+   56 42 23 11 this way, the game's 58 44 24 11; view 4 45 34 19 9 -> 49 39 24 13
+   (49 42 26 16); etl_frostbite view 0 32 13 5 2 -> 41 19 7 3 (40 19 7 2). 1 = the
+   halo added to the numbers as they were before the gamma, the gamma then put back
+   (tm_gamma_encoded's way, on the numbers, or on the light without it). 0 = added
+   to the finished numbers, as before. Live. */
+static cvar_t *cvar_etl_coronas_gamma;
+
 void
 vkpt_draw_init_cvars(void)
 {
 	cvar_ui_hdr_video_gamma = Cvar_Get("ui_hdr_video_gamma", "2.2", CVAR_ARCHIVE);
+	cvar_etl_coronas_gamma = Cvar_Get("etl_coronas_gamma", "0", 0);
+}
+
+// stretch_pic.frag's numbers_gamma: the screen's gamma R_2D_ADD_NUMBERS adds under
+// (etl_coronas_gamma, above), + on the numbers, - on the light, 0 for none
+static float
+draw_numbers_gamma(void)
+{
+	extern cvar_t *cvar_tm_gamma, *cvar_tm_gamma_encoded;
+	if (!cvar_etl_coronas_gamma || cvar_etl_coronas_gamma->integer == 0)
+		return 0.f;
+	if (!cvar_tm_gamma || !cvar_tm_gamma_encoded)
+		return 0.f;
+	const float gamma = cvar_tm_gamma->value;
+	if (gamma == 1.f || !(gamma > 0.f))
+		return 0.f;
+	return cvar_tm_gamma_encoded->value > 0.f ? gamma : -gamma;
 }
 
 /* stretch_pic.frag's UBO, as both renderers fill it: the UI's brightness on an HDR
@@ -1054,6 +1090,7 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	ubo->numbers_src_height = (int32_t)final_blit_last_extent.height;
 	ubo->numbers_out_width = (int32_t)qvk.extent_unscaled.width;
 	ubo->numbers_out_height = (int32_t)qvk.extent_unscaled.height;
+	ubo->numbers_gamma = draw_numbers_gamma();
 	buffer_unmap(ubo_res);
 	ubo = NULL;
 

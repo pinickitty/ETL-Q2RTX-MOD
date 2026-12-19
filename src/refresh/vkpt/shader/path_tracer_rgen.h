@@ -147,7 +147,8 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen, float pixel
 		envmap = textureLod(TEX_ENVMAP, direction.xzy, 0).rgb;
 		// a Quake III sky's cloud layers, over its far box
 		if (Q3_SHADERS && global_ubo.q3_sky_num_layers > 0)
-			envmap = q3_sky_clouds_fogged(world_direction, envmap, q1_fog, pixel_angle);
+			envmap = q3_sky_clouds_fogged(world_direction, envmap, q1_fog, pixel_angle,
+			                              seen ? max(global_ubo.pt_q3_sky_layer_mip, 0.0) : 0.0);    // (no finer than this mip as seen)
 		// an Enemy Territory sky's sun or moon picture, where it is seen
 		if (seen)
 			envmap = q3_sky_sun_picture(world_direction, envmap);
@@ -3055,6 +3056,7 @@ get_material(
 	out float specular_factor)
 {
 	q3_surface_alpha = -1.0;
+	q3_surface_through = vec3(-1.0);
 
 	// Blood droplets (cl_blood_spheres) are procedurally generated geometry with
 	// no material entry, no albedo texture and no UV unwrap - which is exactly
@@ -3299,7 +3301,11 @@ get_material(
 				srgb_to_linear(linear_to_srgb(base_color.g) * q3_vertex_light),
 				srgb_to_linear(linear_to_srgb(base_color.b) * q3_vertex_light));
 		if ((triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT)
+		{
 			q3_surface_alpha = q3_alpha;
+			// pt_q3_through_tint: what it lets through in its colour, -1 for none
+			q3_surface_through = q3_program_through;
+		}
 	}
 
 	normal = geo_normal;

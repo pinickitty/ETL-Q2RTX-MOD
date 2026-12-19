@@ -169,6 +169,7 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary)
 	uint texture_index = info.x;
 	float alpha = uintBitsToFloat(info.y);
 	vec4 color = global_textureLod(texture_index, uv, 0);
+	const vec3 picture = color.rgb;    // (before its tint: pt_q3_effect_numbers)
 
 	/* info.w bit 5 (SPRITE_INFO_GLOW): a Doom 3 added particle - fire, smoke
 	   puffs (transparency.c EFFECT MATERIALS). Doom 3 added its picture times
@@ -220,6 +221,21 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary)
 	if ((info.w & 16u) != 0u)
 	{
 		color.a *= alpha;
+		/* AN ENEMY TERRITORY EFFECT IN ITS OWN COLOUR (pt_q3_effect_numbers,
+		   global_ubo.h): the game lays the picture's numbers times its colour
+		   over the screen. So the picture back to its numbers (it is read
+		   decoded), times the colour, made light once, at a white wall in full
+		   light: etl_ice's white chimney smoke 120 of 255 as the game's, where
+		   decoded twice and at the exposure's grey it was 0.6 of that light.
+		   Only where the map has the game's full light (pt_maxlight). */
+		if (global_ubo.pt_q3_effect_numbers > 0.0 && global_ubo.pt_maxlight > 0.0)
+		{
+			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
+			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
+			vec3 shown = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint, vec3(0.0), vec3(1.0));
+			color.rgb = srgb_to_linear(shown) * global_ubo.pt_maxlight * color.a;
+			return color;
+		}
 		color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2)) * color.a * (global_ubo.prev_adapted_luminance / 0.18);
 		return color;
 	}

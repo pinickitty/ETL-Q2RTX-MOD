@@ -82,7 +82,26 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    plant is lit as the game lights it while it sways: without it raid_final's
    trees swayed at the trace's dark level (2026-12-17). Only those two lights
    come: the half's other uses - the vertex alpha, a decal's or a pane's light
-   - a moved face never had here, and still has not. */
+   - a moved face never had here, and still has not.
+
+   THE QUADS THAT TURN (pt_q3_autosprite2, read at map load; 0 = they stand
+   still in the world, as before). deformVertexes autosprite2 turns each quad
+   of the shader round its long axis to face the eye (GL1 Autosprite2Deform):
+   stiglitz_b1's 485 hillside trees (textures/stiglitz/tree1_dark/_med/_light)
+   are single upright cards 128 wide, compiled facing x or y. Left as they
+   were built, the camera of the map's first view sees the copse by the
+   waterfall at 53-65% of its width and the second view's tree by the roof at
+   31%: tall dark slivers where the game draws round crowns. An upright axis
+   turns with the view's yaw alone (the axis crossed with the view direction
+   is level whatever the pitch), so the turn is baked like a wave: TURN_FRAMES
+   frames over a whole turn of the yaw, frame k with the view looking along
+   yaw 360 k / TURN_FRAMES, and the entity picks the two either side of the
+   view's yaw instead of the time. Each quad is turned round the middle of
+   its own diagonal so that the face's own front looks back along the view -
+   which is where GL1's re-projection puts it too (its texture is never seen
+   mirrored). A quad whose long axis does not stand upright, or a triangle
+   that is not half a rectangle, stays as it was built. Lights and shaders
+   that also wave are left alone. */
 
 #ifndef Vector2Copy
 #define Vector2Copy(a, b)       ((b)[0] = (a)[0], (b)[1] = (a)[1])
@@ -96,9 +115,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define DEFORM_MAX_PERIOD       60.f    // seconds; past it two waves share no period
 #define DEFORM_ENTITY_ID        0x3ffe  // entity_hash_t.entity is 14 bits; the model tells them apart
 #define DEFORM_WELD_GRID        8.f     // positions closer than 1/8 unit smooth together
+#define TURN_FRAMES             64      // frames over a whole turn of the view's yaw (THE QUADS THAT TURN)
 
 static cvar_t *cvar_pt_q3_deform = NULL;
 static cvar_t *cvar_pt_q3_deform_mb = NULL;
+static cvar_t *cvar_pt_q3_autosprite2 = NULL;
 
 typedef struct {
 	vec3_t                  pos[3];
@@ -110,11 +131,17 @@ typedef struct {
 	int                     cluster;
 	uint32_t                texture_flags;  // the face's, as collect_surfaces made them (TEXTURE_FLAG_ET_FOLIAGE)
 	uint16_t                corner_w[3];    // its corners' own light, as halves; 0 = none (THE CORNERS' OWN LIGHT)
+	// THE QUADS THAT TURN: whether it does, the middle of its quad it turns
+	// round, and the yaw its face's own front looks along (radians)
+	bool                    turns;
+	vec3_t                  pivot;
+	float                   front;
 } deform_tri_t;
 
 static deform_tri_t *s_tris = NULL;
 static int s_num_tris = 0, s_alloc_tris = 0;
 static bool s_collecting = false;
+static bool s_turning = false;     // pt_q3_autosprite2 at this map's load
 
 typedef struct {
 	model_t                 *model;
@@ -131,6 +158,9 @@ typedef struct {
 	// TEXTURE_FLAG_ET_FOLIAGE when every face it took is an Enemy Territory
 	// foliage tuft (build_model), for its instances (vkpt_q3_deform_texture_flags)
 	uint32_t                texture_flags;
+	// its frames are a turn of the view's yaw, not a period of time (THE
+	// QUADS THAT TURN)
+	bool                    turns;
 } deform_model_t;
 
 static deform_model_t s_models[DEFORM_MAX_MODELS];
@@ -150,6 +180,11 @@ static void register_cvars(void)
 	// Most memory one moving shader's frames may take on the GPU, in MB; fewer
 	// frames (coarser motion) past it. Read at map load.
 	cvar_pt_q3_deform_mb = Cvar_Get("pt_q3_deform_mb", "48", 0);
+
+	// 1 = autosprite2 quads turn round their long axis to face the eye, as
+	// in the game (THE QUADS THAT TURN); 0 = they stand as built, as before.
+	// Read at map load.
+	cvar_pt_q3_autosprite2 = Cvar_Get("pt_q3_autosprite2", "0", 0);
 }
 
 void vkpt_q3_deform_reset(void)
@@ -173,6 +208,7 @@ void vkpt_q3_deform_reset(void)
 	s_tris = NULL;
 	s_num_tris = s_alloc_tris = 0;
 	s_collecting = false;
+	s_turning = false;
 }
 
 void vkpt_q3_deform_begin(const bsp_t *bsp)
@@ -180,6 +216,7 @@ void vkpt_q3_deform_begin(const bsp_t *bsp)
 	register_cvars();
 	vkpt_q3_deform_reset();
 	s_collecting = bsp && bsp->q3 && cvar_pt_q3_deform->integer != 0;
+	s_turning = s_collecting && cvar_pt_q3_autosprite2->integer != 0;
 }
 
 /*
@@ -216,6 +253,12 @@ static bool shader_moves(const q3shader_t *q3)
 		if (deform_period(&q3->deforms[i]) > 0.f)
 			return true;
 	return false;
+}
+
+// autosprite2, and no other move (THE QUADS THAT TURN)
+static bool shader_turns(const q3shader_t *q3)
+{
+	return s_turning && q3->deform_autosprite2 && !shader_moves(q3);
 }
 
 // The period the vertex-animation frames have to cover for one deform: a move
@@ -327,7 +370,12 @@ bool vkpt_q3_deform_wants(const pbr_material_t *material, uint32_t material_id, 
 		return false;
 
 	const q3shader_t *q3 = MAT_Q3Shader(material);
-	if (!q3 || !shader_moves(q3))
+	if (!q3)
+		return false;
+	// a light that turned would leave its light polys behind
+	if (shader_turns(q3))
+		return !(material_id & MATERIAL_FLAG_LIGHT);
+	if (!shader_moves(q3))
 		return false;
 
 	/* A light comes only if the shader just moves: one still frame, so its
@@ -372,6 +420,52 @@ static uint16_t corner_own_light(uint32_t custom_zw)
 	return (halfToFloat(w) <= (float)Q3_OWN_LIGHT_BELOW) ? w : 0;
 }
 
+/* An autosprite2 triangle: half a rectangle, cut along its diagonal. Its
+   longest edge is that diagonal, whose middle is the quad's middle; the longer
+   of the other two is the quad's long axis. It turns when that axis stands
+   upright, within about 8 degrees (THE QUADS THAT TURN); its front is the
+   face's normal on the side its corners' normals are, level. */
+static void turn_setup(deform_tri_t *t)
+{
+	vec3_t e[3], fn, vn;
+	float len[3];
+
+	t->turns = false;
+	VectorClear(t->pivot);
+	t->front = 0.f;
+
+	for (int i = 0; i < 3; i++)
+	{
+		VectorSubtract(t->pos[(i + 1) % 3], t->pos[i], e[i]);
+		len[i] = VectorLength(e[i]);
+	}
+	int d = 0;
+	for (int i = 1; i < 3; i++)
+		if (len[i] > len[d])
+			d = i;
+	const int a = (d + 1) % 3, b = (d + 2) % 3;    // the sides, meeting at the right angle
+	if (!(len[a] > 0.f) || !(len[b] > 0.f))
+		return;
+	if (fabsf(DotProduct(e[a], e[b])) > 0.02f * len[a] * len[b])
+		return;
+	const int major = (len[a] >= len[b]) ? a : b;
+	if (fabsf(e[major][2]) < 0.99f * len[major])
+		return;
+
+	CrossProduct(e[0], e[1], fn);
+	VectorAdd(t->normal[0], t->normal[1], vn);
+	VectorAdd(vn, t->normal[2], vn);
+	if (DotProduct(fn, vn) < 0.f)
+		VectorInverse(fn);
+	if (!(fn[0] * fn[0] + fn[1] * fn[1] > 0.f))
+		return;
+
+	VectorAdd(t->pos[d], t->pos[(d + 1) % 3], t->pivot);
+	VectorScale(t->pivot, 0.5f, t->pivot);
+	t->front = atan2f(fn[1], fn[0]);
+	t->turns = true;
+}
+
 void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *prims, int count)
 {
 	if (!s_collecting || count <= 0)
@@ -410,6 +504,14 @@ void vkpt_q3_deform_collect(const pbr_material_t *material, const VboPrimitive *
 		t->corner_w[0] = corner_own_light(p->custom0[1]);
 		t->corner_w[1] = corner_own_light(p->custom1[1]);
 		t->corner_w[2] = corner_own_light(p->custom2[1]);
+		if (shader_turns(q3))
+			turn_setup(t);
+		else
+		{
+			t->turns = false;
+			VectorClear(t->pivot);
+			t->front = 0.f;
+		}
 	}
 }
 
@@ -427,6 +529,9 @@ typedef struct {
 	vec3_t      pos, normal, tangent;
 	vec2_t      uv;
 	uint16_t    corner_w;   // its corner's own light (THE CORNERS' OWN LIGHT)
+	bool        turns;      // THE QUADS THAT TURN: its quad's, as deform_tri_t
+	vec3_t      pivot;
+	float       front;
 } weld_vert_t;
 
 typedef struct {
@@ -484,10 +589,20 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 	float fastest = 0.f;
 	float period = shader_period(q3, &fastest);
 	const double per_frame = (double)num_tris * sizeof(VboPrimitive);
+	const bool turning = shader_turns(q3);
 
 	// only moves (the skull lamp's body): one still frame, carried by the origin
 	int frames = 1;
-	if (period > 0.f && fastest > 0.f)
+	if (turning)
+	{
+		// a turn of the view's yaw, not a period of time
+		const double budget = max(1.0, (double)cvar_pt_q3_deform_mb->value) * 1024.0 * 1024.0;
+		frames = TURN_FRAMES;
+		if (per_frame * frames > budget)
+			frames = max(DEFORM_MIN_FRAMES, (int)(budget / per_frame));
+		period = 0.f;
+	}
+	else if (period > 0.f && fastest > 0.f)
 	{
 		frames = (int)ceilf(DEFORM_STEPS_PER_CYCLE * period / fastest);
 		frames = max(DEFORM_MIN_FRAMES, min(DEFORM_MAX_FRAMES, frames));
@@ -572,6 +687,8 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 			h = hash_floats(t->normal[c], 3, h);
 			h = hash_floats(t->tangent[c], 3, h);
 			h = (h ^ t->corner_w[c]) * 16777619u;
+			if (t->turns)
+				h = hash_floats(t->pivot, 3, h);
 			const int bucket = (int)(h & (uint32_t)(vert_table_size - 1));
 
 			int v;
@@ -580,7 +697,8 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 				const weld_vert_t *w = verts + v;
 				if (w->mesh == m && VectorCompare(w->pos, t->pos[c]) && w->uv[0] == t->uv[c][0] && w->uv[1] == t->uv[c][1]
 					&& VectorCompare(w->normal, t->normal[c]) && VectorCompare(w->tangent, t->tangent[c])
-					&& w->corner_w == t->corner_w[c])
+					&& w->corner_w == t->corner_w[c]
+					&& w->turns == t->turns && VectorCompare(w->pivot, t->pivot))
 					break;
 			}
 
@@ -595,6 +713,9 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 				VectorCopy(t->tangent[c], w->tangent);
 				Vector2Copy(t->uv[c], w->uv);
 				w->corner_w = t->corner_w[c];
+				w->turns = t->turns;
+				VectorCopy(t->pivot, w->pivot);
+				w->front = t->front;
 				if (w->corner_w)
 					meshes[m].own_light = true;
 				vert_next[v] = vert_head[bucket];
@@ -754,6 +875,47 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 			ClearBounds(frame->bounds[0], frame->bounds[1]);
 			VectorSet(frame->scale, 1.f, 1.f, 1.f);
 
+			if (turning)
+			{
+				/* THE QUADS THAT TURN: the view looking along this yaw, each
+				   quad turned round its middle so its front looks back at it */
+				const float yaw = 2.f * (float)M_PI * (float)f / (float)frames;
+
+				for (int v = 0; v < num_verts; v++)
+				{
+					const weld_vert_t *w = verts + v;
+					maliasmesh_t *mesh = model->meshes + w->mesh;
+					const int at = f * mesh->numverts + w->local;
+					vec3_t p, n, t;
+
+					VectorCopy(w->pos, p);
+					VectorCopy(w->normal, n);
+					VectorCopy(w->tangent, t);
+					if (w->turns)
+					{
+						const float turn = yaw + (float)M_PI - w->front;
+						const float cs = cosf(turn), sn = sinf(turn);
+						const float x = p[0] - w->pivot[0], y = p[1] - w->pivot[1];
+						p[0] = w->pivot[0] + cs * x - sn * y;
+						p[1] = w->pivot[1] + sn * x + cs * y;
+						const float nx = n[0], tx = t[0];
+						n[0] = cs * nx - sn * n[1];
+						n[1] = sn * nx + cs * n[1];
+						t[0] = cs * tx - sn * t[1];
+						t[1] = sn * tx + cs * t[1];
+					}
+
+					VectorCopy(p, mesh->positions[at]);
+					VectorCopy(n, mesh->normals[at]);
+					VectorCopy(t, mesh->tangents[at]);
+					Vector2Copy(w->uv, mesh->tex_coords[at]);
+					AddPointToBounds(p, frame->bounds[0], frame->bounds[1]);
+				}
+
+				frame->radius = RadiusFromBounds(frame->bounds[0], frame->bounds[1]);
+				continue;
+			}
+
 			for (int v = 0; v < num_verts; v++)
 				deform_point(q3, verts[v].pos, verts[v].normal, verts[v].uv, time, moved[v]);
 
@@ -817,6 +979,7 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 	dm->shader = q3;
 	dm->lights = NULL;
 	dm->num_lights = 0;
+	dm->turns = turning;
 
 	/* FOLIAGE THAT WAVES. A model's triangles carry no flags of their own
 	   (vertex_buffer.c writes 0), so an Enemy Territory foliage tuft's
@@ -839,9 +1002,17 @@ static void build_model(const q3shader_t *q3, const int *tri_index, int num_tris
 			own_tris++;
 	}
 
+	int turn_tris = 0;
+	for (int i = 0; i < num_tris; i++)
+		if (s_tris[tri_index[i]].turns)
+			turn_tris++;
+
 	Com_DPrintf("q3deform: %s: %d triangles (%d with their own light), %d meshes, %d frames over %.2f s, %.1f MB%s\n",
 		q3->name, num_tris, own_tris, num_meshes, frames, period, per_frame * frames / (1024.0 * 1024.0),
 		dm->texture_flags ? ", foliage" : "");
+	if (turning)
+		Com_Printf("q3deform: %s: %d of %d triangles turn to face the eye (autosprite2), %d frames\n",
+			q3->name, turn_tris, num_tris, frames);
 	goto done;
 
 fail:
@@ -955,7 +1126,7 @@ bool vkpt_q3_deform_model(const model_t *model)
 	return false;
 }
 
-const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entities, float time)
+const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entities, float time, float view_yaw)
 {
 	static entity_t frame_entities[MAX_ENTITIES];
 	static int frame_base = 0;     // how many of them are the client's
@@ -993,9 +1164,10 @@ const entity_t *vkpt_q3_deform_entities(const entity_t *entities, int *num_entit
 		const int frames = dm->model->numframes;
 		int k = 0;
 		float backlerp = 0.f;
-		if (dm->period > 0.f && frames > 1)
+		if ((dm->turns || dm->period > 0.f) && frames > 1)
 		{
-			double cycles = (double)time / (double)dm->period;
+			// THE QUADS THAT TURN go round with the view's yaw
+			double cycles = dm->turns ? (double)view_yaw / 360.0 : (double)time / (double)dm->period;
 			cycles -= floor(cycles);
 			const double at = cycles * frames;
 			k = (int)at;

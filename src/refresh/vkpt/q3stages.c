@@ -72,6 +72,7 @@ typedef struct {
     bool        has_env;                // a reflection-map stage, for pt_q3_env_shine
     bool        shine_metal;            // ... and the shader reads as metal (shine_is_metal)
     bool        env_as_drawn;           // ... drawn as the game draws it, never gloss (vkpt_q3_env_as_drawn)
+    bool        env_masked;             // ... a reflection painted behind a mask, lit: never gloss (env_masked_as_drawn)
     bool        has_props;              // a stage has prop_flags: Q3P_PROG_PROPS
     uint32_t    off;                    // 1 << stage: "stage<N>_map off", left out ('mat print')
     int         num_stages;
@@ -521,6 +522,55 @@ static bool env_stage_moves(const q3stage_t *st)
         }
     }
     return false;
+}
+
+/* A REFLECTION PAINTED BEHIND A MASK, LIT (map_et_env_masked, 0; 2026-12-19).
+   bremen_final's windows are painted into its walls: textures/bremen/villw1 to
+   villw6, villd, door_glass and floor_marble draw a reflection map (envmap_slate,
+   then villw1_r.tga - a picture of the map's own street - tcGen environment),
+   multiply it by a mask white on the glass and black on the stone (villw1_a,
+   blendFunc filter), add the wall's picture over it (villw1.tga, the glass in it
+   near black) and multiply the lightmap in. The reflection is part of the lit
+   colour: the game shows the part of villw1_r the view's reflection points at,
+   times the lightmap. Ours took it for a stand-in for a shine (pt_q3_env_shine):
+   the picture's average in its place and a gloss of the real sky over the glass -
+   view 2's and 3's window rows a pale lilac at 1.36 of the game's light where the
+   wall round them is at 1.09, view 0's lit window (villw6: villw4_r behind
+   villw5_a, villwin_c15 added) 93 73 61 where the game shows 91 65 42, pinkish.
+   A model of the game's stages (review_day/fixes/b10_panes/gl1full.py) gives
+   those glass pixels to 1.03 and 1.02. 1 = such a shader - every reflection map
+   in it still, not the lightmap, with a $lightmap multiplied in after it and an
+   image multiplied in as the next stage that is not a reflection map, its mask -
+   draws its reflection maps as the game reads them (pt_q3_env_as_game) and stands
+   for no gloss. Only on an Enemy Territory map. A chrome shader (no program) is
+   left as it is: bremen_final's vases. On the 28 maps only bremen_final's nine
+   shaders are such (review_day/fixes/b10_panes/envscan.txt); the metals
+   that draw their image over the reflection by its alpha (tinfx under xmetal,
+   the knights) keep their shine. Read as the program is built (a map load, 'mat
+   reload'). 0 = a shine, as before. */
+static bool env_masked_as_drawn(const q3shader_t *q3)
+{
+    bool any = false;
+
+    if (!BSP_Q3_IsEnemyTerritory() || Cvar_Get("map_et_env_masked", "0", 0)->integer == 0)
+        return false;
+    for (int i = 0; i < q3->num_stages; i++) {
+        const q3stage_t *st = &q3->stages[i];
+        if (!st->env_map || st->lightmap || env_stage_moves(st))
+            continue;
+        if (!lightmap_filter_after(q3, i))
+            return false;
+        int next = i + 1;
+        while (next < q3->num_stages && q3->stages[next].env_map && !q3->stages[next].lightmap)
+            next++;
+        if (next >= q3->num_stages)
+            return false;
+        const q3stage_t *mask = &q3->stages[next];
+        if (mask->lightmap || mask->white || mask->video || !mask->map[0] || mask->blend != Q3BLEND_FILTER)
+            return false;
+        any = true;
+    }
+    return any;
 }
 
 static float q3_light_curve(void);
@@ -1027,6 +1077,7 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
     p->shine_metal = shine_is_metal(q3);
     p->env_as_drawn = vkpt_q3_env_as_drawn(q3);
+    p->env_masked = env_masked_as_drawn(q3);
 
     /* A PANE BY THE GAME'S CORNER LIGHT (bsp_q3.c, map_et_pane_light): a
        see-through surface drawn by its stages whose colour comes from the map's
@@ -1461,10 +1512,11 @@ void vkpt_q3_build_move_program(pbr_material_t *mat, float degrees_per_second, c
 /* pt_q3_env_shine: a reflection map standing in for a shine - not on a
    see-through program, where the reflection map is the effect itself, drawn
    over what is behind it (q3dm0's floating logo is a sphere of two spinning
-   reflection maps, which as gloss went flat cyan). */
+   reflection maps, which as gloss went flat cyan). Nor on one whose reflection
+   is painted behind a mask under the light (env_masked_as_drawn). */
 static bool program_shines(const q3program_t *p)
 {
-    return p->has_env && !(p->flags & Q3P_PROG_TRANSLUCENT) && !p->env_as_drawn;
+    return p->has_env && !(p->flags & Q3P_PROG_TRANSLUCENT) && !p->env_as_drawn && !p->env_masked;
 }
 
 bool vkpt_q3_program_shines(const pbr_material_t *mat, bool *metal)
@@ -1718,6 +1770,28 @@ static bool stage_covers(const q3pstage_t *ps)
     return ps->dst_blend != Q3BF_ONE;
 }
 
+extern cvar_t *cvar_pt_q3_scroll_mv_layers;
+
+static bool scroll_mv_layers(void)
+{
+    return cvar_pt_q3_scroll_mv_layers && cvar_pt_q3_scroll_mv_layers->integer != 0;
+}
+
+// whether a tcMod of the stage slides, turns or stretches its picture
+static bool stage_slides(const q3pstage_t *ps)
+{
+    for (int i = 0; i < ps->num_tcmods; i++) {
+        const q3tcmod_t *mod = &ps->tcmods[i];
+        if (mod->type == Q3TCMOD_SCROLL && (mod->v[0] != 0.f || mod->v[1] != 0.f))
+            return true;
+        if (mod->type == Q3TCMOD_ROTATE && mod->v[0] != 0.f)
+            return true;
+        if (mod->type == Q3TCMOD_STRETCH)
+            return true;
+    }
+    return false;
+}
+
 /* The stage the surface's picture is: the first picture stage. A glow or a
    pulse added over a still base therefore keeps the base's zero, as before.
 
@@ -1734,6 +1808,28 @@ static bool stage_covers(const q3pstage_t *ps)
    q3dm11 fans, with just the lightmap over them, still do. */
 static const q3pstage_t *motion_stage(const q3program_t *p)
 {
+    /* pt_q3_scroll_mv_layers (global_ubo.h): no still skin to keep - every
+       picture stage slides - and the vector follows the top one that covers,
+       the picture on top where they are blended: stiglitz_b1's waterfall,
+       foam sliding at 0.5 a second and the dark water over it at 0.75. */
+    if (scroll_mv_layers()) {
+        const q3pstage_t *top = NULL;
+        int pictures = 0;
+        bool all_slide = true;
+        for (int s = 0; s < p->num_stages; s++) {
+            const q3pstage_t *ps = &p->stages[s];
+            if (!stage_is_picture(ps))
+                continue;
+            pictures++;
+            if (!stage_slides(ps))
+                all_slide = false;
+            if (stage_covers(ps))
+                top = ps;
+        }
+        if (pictures > 1 && all_slide && top)
+            return top;
+    }
+
     for (int s = 0; s < p->num_stages; s++) {
         const q3pstage_t *ps = &p->stages[s];
         if (!stage_is_picture(ps))
@@ -1971,9 +2067,14 @@ void vkpt_q3_upload(vec4 *dst, float time, float time_prev)
             header |= Q3P_PROG_SHINE | (p->shine_metal ? Q3P_PROG_SHINE_METAL : 0);
         if (p->has_props)
             header |= Q3P_PROG_PROPS;
-        // .y: where the MOTION block is, from this vec4 (0 = the picture is still)
+        // .y: where the MOTION block is, from this vec4 (0 = the picture is still);
+        // .z: 1 when that picture covers what is under it, which a see-through
+        // surface's vector asks under pt_q3_scroll_mv_layers (primary_rays.rgen
+        // texture_scroll_prev_offset)
         const uint32_t motion_at = moves ? stages_size + props_size : 0;
-        put_uvec4(&out[0], header, motion_at, 0, 0);
+        const q3pstage_t *mps = (moves && scroll_mv_layers()) ? motion_stage(p) : NULL;
+        const uint32_t motion_covers = (mps && stage_covers(mps)) ? 1 : 0;
+        put_uvec4(&out[0], header, motion_at, motion_covers, 0);
         for (int s = 0; s < p->num_stages; s++)
             write_stage(out + 1 + s * Q3P_STAGE_VEC4S, &p->stages[s], time);
         for (int s = 0; p->has_props && s < p->num_stages; s++)

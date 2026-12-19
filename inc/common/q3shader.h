@@ -289,6 +289,7 @@ typedef struct q3shader_s {
     bool        polygon_offset;     // polygonOffset: a decal lying on a wall
 
     bool        deform_autosprite;  // autosprite / autosprite2
+    bool        deform_autosprite2; // autosprite2: each quad turned round its long axis to face the eye
     bool        deform_wave;        // wave / bulge / move / normal
     int         num_deforms;        // the moving ones, in script order
     q3deform_t  deforms[Q3S_MAX_DEFORMS];
