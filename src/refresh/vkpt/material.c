@@ -174,6 +174,9 @@ void MAT_Init()
 	Cvar_Get("map_et_env_added", "0", 0);
 	// ... and for a map's sky room (cameras.c, pt_q3_sky_room), which capuzzo's cfg turns on
 	Cvar_Get("pt_q3_sky_room", "0", 0);
+	// ... and for a sky fogged by the view's far distance (fog.c, pt_fog_q3_sky_far), which
+	// maps/et.cfg turns on
+	Cvar_Get("pt_fog_q3_sky_far", "0", 0);
 	// ... and how strong it is, from the map's own lightmaps (bsp_mesh.c A
 	// SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT), likewise
 	Cvar_Get("pt_q3_surfacelight_bake", "0", 0);

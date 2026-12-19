@@ -1752,7 +1752,7 @@ static float own_light_of(const byte *c)
 }
 
 /* ... AND THE SKY PORTAL'S ROOM, LIT AT ITS CORNERS (map_et_own_light_portal,
-   2026-12-19, read as the map loads; 0 = as before). An Enemy Territory sky
+   2026-12-19, read as the map loads; 1 by default, 0 = as before). An Enemy Territory sky
    portal (props_skyportal; vkpt cameras.c) is a closed room of the map the game
    draws where its sky is, from the portal's origin. Its hills are models the
    compiler lit at their corners (lightmap -3) with no shader of their own, and
@@ -1875,7 +1875,7 @@ static void build_own_light(q3load_t *L)
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
     int solid = 0, solid_corners = 0;
     vec3_t room_mins, room_maxs;
-    const bool room = Cvar_Get("map_et_own_light_portal", "0", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
+    const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
