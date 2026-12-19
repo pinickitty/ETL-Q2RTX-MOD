@@ -565,7 +565,7 @@ bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
 }
 
 /* ... AND AN OPAQUE FACE THE COMPILER LIT AT ITS CORNERS (map_et_own_light_opaque,
-   2026-12-19, read as the map loads; 0 by default = left out, as before). The
+   2026-12-19, read as the map loads; 1 by default, 0 = left out, as before). The
    game draws a solid face with no lightmap the same way: its picture x its
    corners' colours (etlegacy tr_shader.c SetImplicitShaderStages:
    LIGHTMAP_BY_VERTEX -3 and LIGHTMAP_WHITEIMAGE -2 take CGEN_EXACT_VERTEX, an
@@ -1870,7 +1870,7 @@ static void build_own_light(q3load_t *L)
         return;
     const bool list = Cvar_Get("map_et_own_light_list", "0", 0)->integer != 0;
     const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer > 0;
-    const int opaque = Cvar_Get("map_et_own_light_opaque", "0", 0)->integer;
+    const int opaque = Cvar_Get("map_et_own_light_opaque", "1", 0)->integer;
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
     int solid = 0, solid_corners = 0;
     vec3_t room_mins, room_maxs;
