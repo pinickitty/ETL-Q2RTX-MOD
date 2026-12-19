@@ -524,11 +524,32 @@ bool BSP_Q3_DarkDecal(const q3shader_t *sh)
    colours the game never shows. Not a liquid, not a sky; not one with a
    $lightmap stage (on a face with none the game draws that stage white); not one
    that reads its corners' alpha, which has the same place to travel in
-   (bsp_mesh.c corner_fade). */
+   (bsp_mesh.c corner_fade).
+   ... AND ONE WITH A LIGHTMAP OF ITS OWN AS WELL (map_et_own_light_lightmapped,
+   2026-12-19, read as the map loads; 0 = left out, as before). The compiler
+   gives a lightmap to every face that has no "nolightmap", whatever its shader
+   draws, and a shader that has no $lightmap stage never shows it: the game draws
+   rgbGen vertex by the corners' colours on any face (etlegacy tr_bsp.c
+   ParseTriSurf, tr_shade.c CGEN_VERTEX). textures/metals_sd/grate_b is such a
+   cut-out with a lightmap on etl_braundorf, etl_bergen, battery and etl_supply
+   (68 faces; and etl_frostbite's textures/decals/oil_slick, 2); the renderer
+   lit it by that lightmap (bsp_mesh.c THE LIGHTMAPS THEMSELVES), whose pool of
+   lamplight in the middle of each 64 x 256 strip of etl_braundorf's floor is at
+   full light where the game blends its corners' 0.45 to 0.80 across it: the
+   floor grates of view 0 at 44 of 255 where the game shows 34, the view 1.031
+   of the game's light; etl_bergen view 1's at 33 where it shows 21. 1 = such a
+   face keeps its corners' light too, by the same rules; an implicit shader on a
+   face with a lightmap draws the lightmap and is left as it is. (The map's file
+   is read before its cfgs run - the server's and the client's loads come before
+   the renderer's, which finds it loaded - so a mapcvar in maps/et.cfg is too
+   late for the map it is read on: set it before the map starts, "+set" on the
+   command line or in a config of the player's.) */
 bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
 {
-    if (!q3_liquid_map_is_et || !sh || lightmapNum >= 0 || !sh->alpha_test || sh->translucent || sh->additive ||
+    if (!q3_liquid_map_is_et || !sh || !sh->alpha_test || sh->translucent || sh->additive ||
         sh->no_draw || sh->sky || sh->portal || sh->chrome || sh->fake_effect || sh->diffuse_stage < 0)
+        return false;
+    if (lightmapNum >= 0 && (sh->implicit || Cvar_Get("map_et_own_light_lightmapped", "0", 0)->integer <= 0))
         return false;
     if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
         return false;
@@ -1660,10 +1681,11 @@ So each corner of such a cut-out keeps the light the game shows there, 0..1 of
 full light by its brightest channel. Not its hue: there is one half-float a
 corner to carry it in (vkpt bsp_mesh.c create_poly), and the renderer takes the
 hue from the light round about. Only flat faces and triangle models (types 1
-and 3) with no lightmap, whose shader the game lights by its corners
-(BSP_Q3_OwnLight). Opaque terrain and models lit at their corners stay as they
-were - the volume has them, with its edges of sunlight - and so do curves and
-foliage (a foliage tuft's light is its instance's colour: a step of its own).
+and 3) with no lightmap (or with one: map_et_own_light_lightmapped), whose
+shader the game lights by its corners (BSP_Q3_OwnLight). Opaque terrain and
+models lit at their corners stay as they were - the volume has them, with its
+edges of sunlight - and so do curves and foliage (a foliage tuft's light is its
+instance's colour: a step of its own).
 0 = none kept: every surface as before.
 */
 static float own_light_of(const byte *c)
@@ -1681,6 +1703,7 @@ static void build_own_light(q3load_t *L)
     if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer)
         return;
     const bool list = Cvar_Get("map_et_own_light_list", "0", 0)->integer != 0;
+    const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "0", 0)->integer > 0;
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
@@ -1688,7 +1711,8 @@ static void build_own_light(q3load_t *L)
         const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
         char name[sizeof(L->shaders[0].shader) + 1];
 
-        if ((type != Q3_MST_PLANAR && type != Q3_MST_TRIANGLE_SOUP) || n >= 0 || shader < 0 || shader >= L->numshaders)
+        // (one with a lightmap only by map_et_own_light_lightmapped: BSP_Q3_OwnLight)
+        if ((type != Q3_MST_PLANAR && type != Q3_MST_TRIANGLE_SOUP) || (n >= 0 && !with_lightmap) || shader < 0 || shader >= L->numshaders)
             continue;
         if (fv < 0 || nv < 3 || fv + nv > L->numverts)
             continue;

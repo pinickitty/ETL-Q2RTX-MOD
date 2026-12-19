@@ -1246,14 +1246,23 @@ main()
 	   tramglass2), in water and in mirrors. After the leg's effects and fog,
 	   which are in front of the sky, as primary_rays.rgen's sky portal. Not
 	   through a security camera's screen: its motion vector reads the hit's
-	   place (camera_portal_delta), and the room is not where the copy is. */
+	   place (camera_portal_delta), and the room is not where the copy is.
+	   ... AND AN ENEMY TERRITORY SKY PORTAL'S VIEW (pt_sky_portal_through,
+	   global_ubo.h; vkpt cameras.c AN ENEMY TERRITORY SKY PORTAL): the leg made
+	   over from the portal's origin, the same way, as primary_rays.rgen does the
+	   eye's ray - the game draws the portal's view first, behind everything that
+	   is drawn over the sky. q3_sky_room.w is 0 then: the path so far does not
+	   count for the room's mips, which are as the portal's camera sees them. */
 	bool sky_room = false;
-	if (global_ubo.q3_sky_room.w > 0.0 && global_ubo.pt_show_sky == 0 && portal_camera_id < 0
+	const bool sky_portal_leg = global_ubo.q3_sky_room.w <= 0.0 && global_ubo.pt_sky_portal_through > 0.0
+		&& global_ubo.q3_sky_portal.w > 0.0;
+	if ((global_ubo.q3_sky_room.w > 0.0 || sky_portal_leg) && global_ubo.pt_show_sky == 0 && portal_camera_id < 0
 		&& (!found_intersection(ray_payload_geometry) || is_sky(get_hit_material_id(ray_payload_geometry))))
 	{
 		const RayPayloadGeometry sky_hit = ray_payload_geometry;
 		Ray room_ray = reflection_ray;
-		room_ray.origin = global_ubo.q3_sky_room.xyz + reflection_ray.origin * global_ubo.q3_sky_room.w;
+		room_ray.origin = sky_portal_leg ? global_ubo.q3_sky_portal.xyz
+			: global_ubo.q3_sky_room.xyz + reflection_ray.origin * global_ubo.q3_sky_room.w;
 		room_ray.t_min = 0.0;
 		room_ray.t_max = PRIMARY_RAY_T_MAX;
 		trace_geometry_ray(room_ray, true, reflection_cull_mask | AS_FLAG_SKY);
