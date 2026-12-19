@@ -564,6 +564,59 @@ bool BSP_Q3_OwnLight(const q3shader_t *sh, int lightmapNum)
     return colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
 }
 
+/* ... AND AN OPAQUE FACE THE COMPILER LIT AT ITS CORNERS (map_et_own_light_opaque,
+   2026-12-19, read as the map loads; 0 by default = left out, as before). The
+   game draws a solid face with no lightmap the same way: its picture x its
+   corners' colours (etlegacy tr_shader.c SetImplicitShaderStages:
+   LIGHTMAP_BY_VERTEX -3 and LIGHTMAP_WHITEIMAGE -2 take CGEN_EXACT_VERTEX, an
+   implicitMap or a script with no stages at all as much as an implicitMask), and
+   the renderer lit it by the trace, held to the lightmaps gathered by place and
+   facing (pt_q3_bake_fill) - the floor and walls round it, which its own shadow
+   does not darken as it darkens its corners. radar's bunks (misc_model
+   models/mapobjects/props_sd/bunks_sd.md3, bunk_sd1 to 3, implicitMap, -3) have
+   0.49 to 0.80 of full light at their corners, and the aisle beside them 0.92
+   to 1.00 in its lightmap: the mattresses of view 4 came out 1.11 to 1.17 of
+   the game's light with every shine out, the view 1.030 with it. 1 = such a face
+   of a triangle model (a misc_model, type 3) keeps its corners' light as a
+   cut-out does; 2 = a flat face's too (type 1: one whose lightmap the compiler
+   swapped for its corners' colours, -approx). No script at all is the game's
+   implicit one. Not one that reads its corners' alpha, nor one with a $lightmap
+   stage, as above.
+   ... AND ONLY A SMALL ONE (map_et_own_light_opaque_size, read with it; 192 by
+   default, 0 = any size). A triangle model's surface is taken only when the
+   longest side of its bounds is no more than this many units: the fault is
+   one of things about the size of the volume's cells (21 to 72 units) - a
+   bunk (110 to 114), a chair, a barrel, a crate - which take in the light of
+   the room beside them. A large model the volume does tell apart, and it
+   keeps the traced sun's edge across it: battery's sea wall rocks (3591
+   units), etl_bergen's cliffs (4193), oasis's tunnels (1634), the tree trunks
+   (300 to 700) - and the terrain models of a sky room (capuzzo's mountains,
+   models/mapobjects/capuzzo/sky_terrain, 85940; stiglitz_b1's), which have
+   no script either and are not a room's furniture. Flat faces (2) are not
+   measured: one is a brush's side, small where the compiler chose its corners
+   for it. */
+static bool BSP_Q3_OwnLightOpaque(const q3shader_t *sh, int lightmapNum)
+{
+    if (!q3_liquid_map_is_et || (lightmapNum != -3 && lightmapNum != -2))
+        return false;
+    if (!sh)
+        return true;
+    if (sh->alpha_test || sh->translucent || sh->additive || sh->no_draw || sh->sky || sh->portal ||
+        sh->chrome || sh->fake_effect || sh->diffuse_stage < 0)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
+        return false;
+    for (int i = 0; i < sh->num_stages; i++) {
+        const q3stage_t *st = &sh->stages[i];
+        if (st->lightmap || st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+            return false;
+    }
+    const q3stage_t *colour = &sh->stages[sh->diffuse_stage];
+    if (sh->implicit == Q3IMPLICIT_MAP)
+        return true;
+    return colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
+}
+
 static void translate_shaders(q3load_t *L)
 {
     q3_liquid_map_is_et = LittleLong(L->header->version) == ET_BSPVERSION;
@@ -1684,8 +1737,9 @@ hue from the light round about. Only flat faces and triangle models (types 1
 and 3) with no lightmap (or with one: map_et_own_light_lightmapped), whose
 shader the game lights by its corners (BSP_Q3_OwnLight). Opaque terrain and
 models lit at their corners stay as they were - the volume has them, with its
-edges of sunlight - and so do curves and foliage (a foliage tuft's light is its
-instance's colour: a step of its own).
+edges of sunlight - unless map_et_own_light_opaque says otherwise
+(BSP_Q3_OwnLightOpaque), and so do curves and foliage (a foliage tuft's light is
+its instance's colour: a step of its own).
 0 = none kept: every surface as before.
 */
 static float own_light_of(const byte *c)
@@ -1704,6 +1758,9 @@ static void build_own_light(q3load_t *L)
         return;
     const bool list = Cvar_Get("map_et_own_light_list", "0", 0)->integer != 0;
     const bool with_lightmap = Cvar_Get("map_et_own_light_lightmapped", "1", 0)->integer > 0;
+    const int opaque = Cvar_Get("map_et_own_light_opaque", "0", 0)->integer;
+    const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
+    int solid = 0, solid_corners = 0;
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
@@ -1718,8 +1775,27 @@ static void build_own_light(q3load_t *L)
             continue;
         memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
         name[sizeof(name) - 1] = 0;
-        if (!BSP_Q3_OwnLight(Q3Shader_Find(name), n))
-            continue;
+        const q3shader_t *sh = Q3Shader_Find(name);
+        if (!BSP_Q3_OwnLight(sh, n)) {
+            // (an opaque one: a triangle model's by 1, a flat face's as well by 2)
+            if (opaque <= 0 || (type == Q3_MST_PLANAR && opaque < 2) || !BSP_Q3_OwnLightOpaque(sh, n))
+                continue;
+            // (a triangle model's only when small: BSP_Q3_OwnLightOpaque)
+            if (type == Q3_MST_TRIANGLE_SOUP && opaque_size > 0.0f) {
+                vec3_t lo, hi;
+                VectorCopy(L->verts[fv].xyz, lo);
+                VectorCopy(L->verts[fv].xyz, hi);
+                for (int k = 1; k < nv; k++)
+                    for (int j = 0; j < 3; j++) {
+                        lo[j] = min(lo[j], L->verts[fv + k].xyz[j]);
+                        hi[j] = max(hi[j], L->verts[fv + k].xyz[j]);
+                    }
+                if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size)
+                    continue;
+            }
+            solid++;
+            solid_corners += nv;
+        }
 
         // (1 + the light: 0, as memory comes cleared, is none)
         if (!L->vertown)
@@ -1738,8 +1814,10 @@ static void build_own_light(q3load_t *L)
             Com_Printf("  own light %s at %.0f %.0f %.0f: %.2f to %.2f over %d corners\n", name,
                        L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], lo, hi, nv);
     }
-    if (surfaces)
-        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces, corners);
+    if (surfaces > solid)
+        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid, corners - solid_corners);
+    if (solid)
+        Com_Printf("Enemy Territory map: %d solid faces lit by the light at their corners (%d corners; map_et_own_light_opaque %d)\n", solid, solid_corners, opaque);
 }
 
 static int build_trisurf(q3load_t *L, int surfnum)
