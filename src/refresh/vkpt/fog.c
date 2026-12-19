@@ -242,6 +242,48 @@ bool vkpt_fog_world_is_q3(void)
 	return world_is_q3;
 }
 
+/* AN ENEMY TERRITORY SKY FOGGED BY THE VIEW'S FAR DISTANCE (pt_fog_q3_sky_far,
+   2026-12-19; 0 = as before). The game draws a fogged sky's clouds on a box
+   round the eye whose half-size is the view's far distance over 1.75 (tr_sky.c
+   MakeSkyVec), and that distance is the farthest corner of the bounds of the
+   leaves it draws (tr_main.c R_SetFarClip, tr_world.c R_AddLeafSurfaces), held
+   to the fog's own distance. bsp_q3.c et_fog_over_sky took it as the fog's
+   distance always, and left a sky whose fog is deeper than the map clear (1,
+   sky_deep) for want of the walk. oasis (textures/skies/sd_siwafog, 0.77 0.64
+   0.46 at 20480 units) shows its sky 0.12 fogged in the game: view 1's sky
+   125 140 161 here where the game shows 134 145 161 - the game's own sky
+   picture through 1 - 0.12 of the fog, to a level - and views 0, 1 and 2 0.984,
+   0.973 and 0.980 of the game's light; their far distances by that walk 4360,
+   5138 and 5111 units, and 4372, 5116 and 5140 read back from the game's
+   pictures (review_day/fixes/b8_stig). 1 = main.c walks the map as the game
+   does each frame (et_view_far) and such a sky is fogged by that box: as 3, the
+   box's depth over the fog's distance x that far distance over the fog's, in
+   density.z (q3_compose.glsl q3_whole_map_fog_at, fog_q3.glsl
+   q3_fog_transmittance). A sky fogged by the box already (3: radar) has its box
+   held to the far distance as well: past its fog's on radar's outdoor views (0,
+   1 and 4), short of it on its indoor 2 and 3 (1396 and 2280 units), which see
+   little sky. Live. */
+static float view_far = 0.f;
+
+static cvar_t* cvar_pt_fog_q3_sky_far = NULL;
+
+bool vkpt_fog_wants_view_far(void)
+{
+	if (!cvar_pt_fog_q3_sky_far)
+		cvar_pt_fog_q3_sky_far = Cvar_Get("pt_fog_q3_sky_far", "0", 0);
+	if (cvar_pt_fog_q3_sky_far->integer <= 0)
+		return false;
+	for (int i = 0; i < num_q3_volumes; i++)
+		if (q3_volumes[i].sky == 3 || (q3_volumes[i].sky == 1 && q3_volumes[i].sky_deep))
+			return true;
+	return false;
+}
+
+void vkpt_fog_set_view_far(float dist)
+{
+	view_far = dist;
+}
+
 void vkpt_fog_upload(ShaderFogVolume* dst)
 {
 	ShaderFogVolume* first = dst;
@@ -353,6 +395,12 @@ void vkpt_fog_upload(ShaderFogVolume* dst)
 			dst->density[3] = 1.f / max(v->distance, 1.f);
 			dst->density[0] = 0.f;
 			dst->density[1] = (float)v->sky;
+			// (by the view's far distance: pt_fog_q3_sky_far, above)
+			if (view_far > 0.f && (v->sky == 3 || (v->sky == 1 && v->sky_deep)))
+			{
+				dst->density[1] = 3.f;
+				dst->density[2] = min(view_far / max(v->distance, 1.f), 1.f);
+			}
 			// (decoded as the sky picture is: pt_env_srgb, global_ubo.h)
 			for (int k = 0; k < 3; k++)
 				dst->color[k] = vkpt_q3_picture_decode(v->color[k]);

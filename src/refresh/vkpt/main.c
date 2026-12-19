@@ -6991,6 +6991,118 @@ static bool R_BotMatchView(void)
 	return bot_match && bot_match->integer == 1;
 }
 
+/* THE GAME'S FAR DISTANCE FOR A VIEW (pt_fog_q3_sky_far, fog.c): the farthest
+   corner, from the eye, of the bounds of the leaves the game draws - those in
+   the eye's cluster's PVS that no side of the view's frustum leaves wholly
+   behind it, a node's bounds culling all under it (etlegacy tr_world.c
+   R_RecursiveWorldNode, R_AddLeafSurfaces; tr_main.c R_SetupFrustum,
+   R_SetFarClip). The PVS is the map's own, as the game reads it, not the
+   renderer's patched one (bsp_mesh.c build_pvs2). Left out, as nothing here
+   knows them: the game's closed areas (its areamask) and leaves with no
+   surfaces of their own, which on oasis's five views moves it by nothing
+   (review_day/fixes/b8_stig/scripts/zfar.py). 0 with no world. */
+static float
+et_view_far(bsp_t *bsp, const refdef_t *fd)
+{
+	if (!bsp || !bsp->nodes)
+		return 0.f;
+
+	static byte pvs[VIS_MAX_BYTES];
+	const mleaf_t *eye = BSP_PointLeaf(bsp->nodes, fd->vieworg);
+	const bool all = !bsp->vis || eye->cluster < 0 || eye->cluster >= bsp->vis->numclusters;
+	if (!all) {
+		// (the row as the map has it: BSP_ClusterVis would give the patched matrix's)
+		const byte *in = (const byte *)bsp->vis + bsp->vis->bitofs[eye->cluster][DVIS_PVS];
+		const byte *in_end = (const byte *)bsp->vis + bsp->numvisibility;
+		byte *out = pvs, *out_end = pvs + min(bsp->visrowsize, VIS_MAX_BYTES);
+		while (out < out_end && in < in_end) {
+			if (*in) {
+				*out++ = *in++;
+				continue;
+			}
+			int c = (in + 1 < in_end) ? in[1] : 0;
+			in += 2;
+			for (; c > 0 && out < out_end; c--)
+				*out++ = 0;
+		}
+		while (out < out_end)
+			*out++ = 0;
+	}
+
+	vec3_t axis[3], frustum[4];
+	float dist[4];
+	AngleVectors(fd->viewangles, axis[0], axis[1], axis[2]);
+	VectorInverse(axis[1]);	// (the game's second axis points left)
+	for (int k = 0; k < 2; k++) {
+		const float ang = DEG2RAD(k ? fd->fov_y : fd->fov_x) * 0.5f;
+		const float xs = sinf(ang), xc = cosf(ang);
+		const float *side = axis[1 + k];
+		for (int s = 0; s < 2; s++) {
+			float *n = frustum[2 * k + s];
+			VectorScale(axis[0], xs, n);
+			VectorMA(n, s ? -xc : xc, side, n);
+			dist[2 * k + s] = DotProduct(fd->vieworg, n);
+		}
+	}
+
+	vec3_t mins = { 1e30f, 1e30f, 1e30f }, maxs = { -1e30f, -1e30f, -1e30f };
+	bool any = false;
+	struct { const mnode_t *node; int bits; } stack[1024];
+	int top = 0;
+	stack[top].node = bsp->nodes;
+	stack[top++].bits = 15;
+	while (top > 0) {
+		const mnode_t *node = stack[--top].node;
+		int bits = stack[top].bits;
+		bool culled = false;
+		for (int k = 0; k < 4 && !culled; k++) {
+			if (!(bits & (1 << k)))
+				continue;
+			// (the box's nearest and farthest corner along the plane's normal)
+			float lo = 0.f, hi = 0.f;
+			for (int a = 0; a < 3; a++) {
+				const float n = frustum[k][a];
+				lo += n * (n > 0.f ? node->mins[a] : node->maxs[a]);
+				hi += n * (n > 0.f ? node->maxs[a] : node->mins[a]);
+			}
+			if (hi < dist[k])
+				culled = true;
+			else if (lo >= dist[k])
+				bits &= ~(1 << k);
+		}
+		if (culled)
+			continue;
+		if (node->plane) {
+			if (top + 2 > (int)q_countof(stack))
+				return 0.f;
+			stack[top].node = node->children[0];
+			stack[top++].bits = bits;
+			stack[top].node = node->children[1];
+			stack[top++].bits = bits;
+			continue;
+		}
+		const mleaf_t *leaf = (const mleaf_t *)node;
+		if (leaf->cluster < 0 || (!all && !Q_IsBitSet(pvs, leaf->cluster)))
+			continue;
+		for (int a = 0; a < 3; a++) {
+			mins[a] = min(mins[a], leaf->mins[a]);
+			maxs[a] = max(maxs[a], leaf->maxs[a]);
+		}
+		any = true;
+	}
+	if (!any)
+		return 0.f;
+
+	float far2 = 0.f;
+	for (int i = 0; i < 8; i++) {
+		const vec3_t corner = { (i & 1) ? mins[0] : maxs[0], (i & 2) ? mins[1] : maxs[1], (i & 4) ? mins[2] : maxs[2] };
+		vec3_t to;
+		VectorSubtract(corner, fd->vieworg, to);
+		far2 = max(far2, DotProduct(to, to));
+	}
+	return sqrtf(far2);
+}
+
 static void
 prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, const vec3_t sky_matrix[3], bool render_world, int waterLevel)
 {
@@ -7176,6 +7288,8 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	// index 0 (see vkpt_light_buffer_upload_to_staging).
 	ubo->num_static_lights = render_world ? vkpt_refdef.bsp_mesh_world.num_light_polys : 0;
 
+	// (an Enemy Territory sky fogged by the view's far distance: fog.c pt_fog_q3_sky_far)
+	vkpt_fog_set_view_far((render_world && vkpt_fog_wants_view_far()) ? et_view_far(bsp_world_model, fd) : 0.f);
 	vkpt_fog_upload(ubo->fog_volumes);
 
 	// The rerelease's per-map atmospheric fog. Unlike fog_volumes above (which

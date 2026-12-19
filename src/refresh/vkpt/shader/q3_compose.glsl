@@ -77,7 +77,10 @@ float q3_whole_map_fog_at(float depth, bool sky, float sky_d, out vec3 color, ou
 		   from there, and the last tenth up to all of it. Measured in the game's
 		   lightmap-only pictures of railgun and radar: 0.04 of fog at 0.07 of the
 		   distance, 0.09 at 0.12, 0.34 at 0.37.) */
-		float d = (sky && global_ubo.fog_volumes[i].density.y == 3.0) ? sky_d
+		/* (density.z above 0: the box held to the view's far distance, that over
+		   the fog's - fog.c pt_fog_q3_sky_far) */
+		float d = (sky && global_ubo.fog_volumes[i].density.y == 3.0)
+			? sky_d * ((global_ubo.fog_volumes[i].density.z > 0.0) ? global_ubo.fog_volumes[i].density.z : 1.0)
 			: depth * global_ubo.fog_volumes[i].density.w;
 		float s = (sky && global_ubo.fog_volumes[i].density.y == 2.0) ? 1.0 : (d >= 0.96875) ? 1.0
 			: (d > 0.90625) ? mix(0.8685, 1.0, (d - 0.90625) / 0.0625) : max(0.9926 * (d - 0.03125), 0.0);

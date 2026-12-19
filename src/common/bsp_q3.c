@@ -1750,9 +1750,121 @@ static float own_light_of(const byte *c)
     return min(peak, 64) * (1.0f / 64);
 }
 
+/* ... AND THE SKY PORTAL'S ROOM, LIT AT ITS CORNERS (map_et_own_light_portal,
+   2026-12-19, read as the map loads; 0 = as before). An Enemy Territory sky
+   portal (props_skyportal; vkpt cameras.c) is a closed room of the map the game
+   draws where its sky is, from the portal's origin. Its hills are models the
+   compiler lit at their corners (lightmap -3) with no shader of their own, and
+   the game shows each as its picture x its corners' colour, blended across each
+   triangle (etlegacy tr_shader.c SetImplicitShaderStages: CGEN_EXACT_VERTEX) -
+   no shadow but what the corners hold. Here they were lit by the path tracer's
+   sun and sky, which threw the hard shadow of an overhang across stiglitz_b1's
+   left mountain (textures/stiglitz/skyportal, 733 corners, a corner's light 0.2
+   to 1 of full): view 0's mountain 44 of 255 where the game shows 39, its rows
+   under the overhang 27 where the game shows 33 and the slope below 32 to 49
+   where it shows 23 to 38. The game's picture x corner light through its gamma
+   gives 39.3 there, to a level on every band of rows (review_day/fixes/b8_stig,
+   portal_model.py). 1 = such a face in the portal's room - its every corner
+   inside the bounds of the leaves the portal's origin sees, a room seeing at
+   most an eighth of the map's clusters - keeps its corners' light as a cut-out
+   does (A CUT-OUT'S OWN LIGHT, above; pt_q3_own_light), when the game lights it
+   by them: an implicit shader (or none) at lightmap -3 or -2, or an opaque one
+   whose colour stage is rgbGen vertex or exactVertex with no $lightmap stage.
+   etl_ice's room (textures/rock/roc_m01aa, roc_m01p, 880 corners) is reached
+   too; no other of the 28 test maps has a portal. */
+static bool portal_room_bounds(const q3load_t *L, vec3_t mins, vec3_t maxs)
+{
+    vec3_t origin;
+    bool found = false;
+
+    if (!L->entities || L->entlen <= 0 || !L->numnodes || !L->numleafs || L->vislen < 8)
+        return false;
+    char *ents = Z_Malloc(L->entlen + 1);
+    memcpy(ents, L->entities, L->entlen);
+    ents[L->entlen] = 0;
+    const char *at = strstr(ents, "\"props_skyportal\"");
+    if (at) {
+        const char *start = at, *end = strchr(at, '}');
+        while (start > ents && *start != '{')
+            start--;
+        for (const char *k = strstr(start, "\"origin\""); k && (!end || k < end); k = strstr(k + 1, "\"origin\"")) {
+            if (sscanf(k + 8, " \"%f %f %f\"", &origin[0], &origin[1], &origin[2]) == 3) {
+                found = true;
+                break;
+            }
+        }
+    }
+    Z_Free(ents);
+    if (!found)
+        return false;
+
+    // the leaf the origin is in, and the clusters its own (unpatched) PVS row holds
+    int n = 0;
+    for (int steps = 0; n >= 0 && steps < L->numnodes; steps++) {
+        if (n >= L->numnodes)
+            return false;
+        const q3dnode_t *node = &L->nodes[n];
+        const int pn = LittleLong(node->planeNum);
+        if (pn < 0 || pn >= L->numplanes)
+            return false;
+        const q3dplane_t *p = &L->planes[pn];
+        const float d = LittleFloat(p->normal[0]) * origin[0] + LittleFloat(p->normal[1]) * origin[1]
+                      + LittleFloat(p->normal[2]) * origin[2] - LittleFloat(p->dist);
+        n = LittleLong(node->children[d >= 0 ? 0 : 1]);
+    }
+    if (n >= 0 || -n - 1 >= L->numleafs)
+        return false;
+    const int cluster = LittleLong(L->leafs[-n - 1].cluster);
+    const int numclusters = LittleLong(((const int32_t *)L->vis)[0]);
+    const int rowbytes = LittleLong(((const int32_t *)L->vis)[1]);
+    if (cluster < 0 || cluster >= numclusters || rowbytes <= 0 || 8 + (int64_t)numclusters * rowbytes > L->vislen)
+        return false;
+    const byte *row = L->vis + 8 + (size_t)cluster * rowbytes;
+
+    int seen = 0;
+    for (int c = 0; c < numclusters; c++)
+        seen += Q_IsBitSet(row, c) || c == cluster;
+    if (seen > max(numclusters / 8, 1))
+        return false;   // (not a closed room)
+
+    ClearBounds(mins, maxs);
+    for (int i = 0; i < L->numleafs; i++) {
+        const int c = LittleLong(L->leafs[i].cluster);
+        if (c < 0 || c >= numclusters || !(Q_IsBitSet(row, c) || c == cluster))
+            continue;
+        for (int a = 0; a < 3; a++) {
+            mins[a] = min(mins[a], (float)LittleLong(L->leafs[i].mins[a]));
+            maxs[a] = max(maxs[a], (float)LittleLong(L->leafs[i].maxs[a]));
+        }
+    }
+    return mins[0] <= maxs[0];
+}
+
+// (the game lights it by its corners and draws it opaque: see above)
+static bool portal_corner_lit(const q3shader_t *sh, int lightmapNum)
+{
+    if (lightmapNum >= 0)
+        return false;
+    if (!sh)
+        return lightmapNum == -3 || lightmapNum == -2;
+    if (sh->sky || sh->portal || sh->no_draw || sh->translucent || sh->additive || sh->alpha_test ||
+        sh->chrome || sh->fake_effect || sh->diffuse_stage < 0 ||
+        (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG)))
+        return false;
+    for (int i = 0; i < sh->num_stages; i++) {
+        const q3stage_t *st = &sh->stages[i];
+        if (st->lightmap || st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+            return false;
+    }
+    if (sh->implicit == Q3IMPLICIT_MAP)
+        return lightmapNum == -3 || lightmapNum == -2;
+    const q3stage_t *colour = &sh->stages[sh->diffuse_stage];
+    return !sh->implicit && colour->rgbgen == Q3RGB_LIGHTING && !colour->rgbgen_diffuse;
+}
+
 static void build_own_light(q3load_t *L)
 {
-    int surfaces = 0, corners = 0;
+    int surfaces = 0, corners = 0, in_room = 0, room_corners = 0;
 
     if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer)
         return;
@@ -1761,6 +1873,8 @@ static void build_own_light(q3load_t *L)
     const int opaque = Cvar_Get("map_et_own_light_opaque", "0", 0)->integer;
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
     int solid = 0, solid_corners = 0;
+    vec3_t room_mins, room_maxs;
+    const bool room = Cvar_Get("map_et_own_light_portal", "0", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
 
     for (int i = 0; i < L->numsurfaces; i++) {
         const q3dsurface_t *s = &L->surfaces[i];
@@ -1777,24 +1891,34 @@ static void build_own_light(q3load_t *L)
         name[sizeof(name) - 1] = 0;
         const q3shader_t *sh = Q3Shader_Find(name);
         if (!BSP_Q3_OwnLight(sh, n)) {
-            // (an opaque one: a triangle model's by 1, a flat face's as well by 2)
-            if (opaque <= 0 || (type == Q3_MST_PLANAR && opaque < 2) || !BSP_Q3_OwnLightOpaque(sh, n))
-                continue;
-            // (a triangle model's only when small: BSP_Q3_OwnLightOpaque)
-            if (type == Q3_MST_TRIANGLE_SOUP && opaque_size > 0.0f) {
-                vec3_t lo, hi;
-                VectorCopy(L->verts[fv].xyz, lo);
-                VectorCopy(L->verts[fv].xyz, hi);
-                for (int k = 1; k < nv; k++)
-                    for (int j = 0; j < 3; j++) {
-                        lo[j] = min(lo[j], L->verts[fv + k].xyz[j]);
-                        hi[j] = max(hi[j], L->verts[fv + k].xyz[j]);
-                    }
-                if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size)
+            // (or a face of the sky portal's room the game lights by its corners: above)
+            bool in_portal = room && portal_corner_lit(sh, n);
+            for (int k = 0; k < nv && in_portal; k++)
+                for (int a = 0; a < 3 && in_portal; a++)
+                    in_portal = L->verts[fv + k].xyz[a] >= room_mins[a] - 1.f && L->verts[fv + k].xyz[a] <= room_maxs[a] + 1.f;
+            if (in_portal) {
+                in_room++;
+                room_corners += nv;
+            } else {
+                // (an opaque one: a triangle model's by 1, a flat face's as well by 2)
+                if (opaque <= 0 || (type == Q3_MST_PLANAR && opaque < 2) || !BSP_Q3_OwnLightOpaque(sh, n))
                     continue;
+                // (a triangle model's only when small: BSP_Q3_OwnLightOpaque)
+                if (type == Q3_MST_TRIANGLE_SOUP && opaque_size > 0.0f) {
+                    vec3_t lo, hi;
+                    VectorCopy(L->verts[fv].xyz, lo);
+                    VectorCopy(L->verts[fv].xyz, hi);
+                    for (int k = 1; k < nv; k++)
+                        for (int j = 0; j < 3; j++) {
+                            lo[j] = min(lo[j], L->verts[fv + k].xyz[j]);
+                            hi[j] = max(hi[j], L->verts[fv + k].xyz[j]);
+                        }
+                    if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size)
+                        continue;
+                }
+                solid++;
+                solid_corners += nv;
             }
-            solid++;
-            solid_corners += nv;
         }
 
         // (1 + the light: 0, as memory comes cleared, is none)
@@ -1814,10 +1938,13 @@ static void build_own_light(q3load_t *L)
             Com_Printf("  own light %s at %.0f %.0f %.0f: %.2f to %.2f over %d corners\n", name,
                        L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], lo, hi, nv);
     }
-    if (surfaces > solid)
-        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid, corners - solid_corners);
+    if (surfaces > solid + in_room)
+        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid - in_room, corners - solid_corners - room_corners);
     if (solid)
         Com_Printf("Enemy Territory map: %d solid faces lit by the light at their corners (%d corners; map_et_own_light_opaque %d)\n", solid, solid_corners, opaque);
+    if (in_room)
+        Com_Printf("Enemy Territory map: %d faces of the sky portal's room lit by the light at their corners (%d corners, map_et_own_light_portal)\n",
+                   in_room, room_corners);
 }
 
 static int build_trisurf(q3load_t *L, int surfnum)
@@ -2339,16 +2466,19 @@ TWO SKIES KEEP OTHERWISE:
   map of 16349): then the far distance is never held to the fog's, and the box
   is only as big as the farthest corner of what is in view - which only the
   game's own walk of the map knows. The share is small then, a fifth to a
-  third, and changes with the view. Left clear: 1, as it was.
+  third, and changes with the view. Left clear: 1, as it was, and `deep` set:
+  the renderer can walk the map as the game does and fog it by that box
+  (vkpt fog.c pt_fog_q3_sky_far, main.c et_view_far).
 
 map_et_fog_sky 0 = the rule before: "fogclip" in the worldspawn covers the sky
 whole, nothing else touches it. Read when the map loads.
 */
-static int et_fog_over_sky(const q3load_t *L, int fognum, float distance, char *how, size_t how_size)
+static int et_fog_over_sky(const q3load_t *L, int fognum, float distance, char *how, size_t how_size, bool *deep)
 {
     bool fogged = false, draws = false;
 
     how[0] = 0;
+    *deep = false;
     if (!Cvar_Get("map_et_fog_sky", "1", 0)->integer) {
         // "fogclip" in the worldspawn, the first entity
         for (int k = 0; k + 9 < L->entlen && L->entities[k] != '}'; k++) {
@@ -2400,6 +2530,7 @@ static int et_fog_over_sky(const q3load_t *L, int fognum, float distance, char *
     if (distance >= VectorLength(size)) {
         Q_snprintf(how, how_size, ", the sky left clear (fogged in the game only as deep as the view, "
                    "and the fog is deeper than the map's %.0f units)", VectorLength(size));
+        *deep = true;
         return 1;
     }
     Q_snprintf(how, how_size, ", over the sky as the game fogs its sky box (%.0f units out along an axis)",
@@ -2463,7 +2594,7 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
                 VectorSet(v->maxs, 131072, 131072, 131072);
                 VectorCopy(gsh->fog_color, v->color);
                 v->distance = gsh->fog_distance;
-                v->sky = et_fog_over_sky(L, i, v->distance, how, sizeof(how));
+                v->sky = et_fog_over_sky(L, i, v->distance, how, sizeof(how), &v->sky_deep);
                 Com_Printf("Enemy Territory map fog: %s over the whole map, colour %.2f %.2f %.2f, opaque at %.0f units%s\n",
                            name, v->color[0], v->color[1], v->color[2], v->distance, how);
             }
@@ -2519,6 +2650,7 @@ static int build_fog_volumes(const q3load_t *L, mfogvolume_t *out)
             VectorCopy(sh->fog_color, v->color);
             v->distance = sh->fog_distance;
             v->sky = 0;
+            v->sky_deep = false;
         }
         count++;
     }

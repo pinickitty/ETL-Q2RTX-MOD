@@ -87,6 +87,8 @@ typedef struct {
     int         sky;            // 0: a brush. An Enemy Territory map's fog over the
                                 // whole map (bsp_q3.c): 1 = not over the sky, 2 = the sky too,
                                 // 3 = over the sky as the game fogs its sky box (et_fog_over_sky)
+    bool        sky_deep;       // 1, but only as the fog is deeper than the map: the game fogs
+                                // the sky by its view's far distance (vkpt fog.c pt_fog_q3_sky_far)
 } mfogvolume_t;
 
 typedef struct {

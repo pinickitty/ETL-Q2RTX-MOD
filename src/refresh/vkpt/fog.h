@@ -45,4 +45,10 @@ void vkpt_fog_set_world(const struct bsp_s* bsp);
 // True while a Quake III map is loaded - see resolve_volumetric_scale.
 bool vkpt_fog_world_is_q3(void);
 
+// The game's far distance for this frame's view (main.c et_view_far), for an
+// Enemy Territory map's fog over its sky (pt_fog_q3_sky_far); 0 = not known.
+// Wanted only while that is on and the map has such a fog.
+bool vkpt_fog_wants_view_far(void);
+void vkpt_fog_set_view_far(float dist);
+
 #endif // __FOG_H_

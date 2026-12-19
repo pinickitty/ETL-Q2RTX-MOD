@@ -239,9 +239,11 @@ float q3_fog_transmittance(vec3 origin, vec3 dir, float dist, out vec3 color)
 		   corners, not past the whole fog. (The game's box is round the eye; this
 		   leg's starts at the glass or the mirror, which is near enough.) */
 		float leg = dist;
+		// (density.z above 0: the box held to the view's far distance - fog.c pt_fog_q3_sky_far)
 		if (global_ubo.fog_volumes[i].density.y == 3.0 && dist >= float(PRIMARY_RAY_T_MAX) - 1.0)
-			leg = 1.0 / (1.75 * global_ubo.fog_volumes[i].density.w
-			             * max(max(abs(dir.x), abs(dir.y)), max(abs(dir.z), 1e-4)));
+			leg = ((global_ubo.fog_volumes[i].density.z > 0.0) ? global_ubo.fog_volumes[i].density.z : 1.0)
+			      / (1.75 * global_ubo.fog_volumes[i].density.w
+			         * max(max(abs(dir.x), abs(dir.y)), max(abs(dir.z), 1e-4)));
 		vec3 t1 = (global_ubo.fog_volumes[i].mins - origin) * inv_dir;
 		vec3 t2 = (global_ubo.fog_volumes[i].maxs - origin) * inv_dir;
 		vec3 tmin = min(t1, t2), tmax = max(t1, t2);
