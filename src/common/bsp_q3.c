@@ -78,6 +78,7 @@ extern mtexinfo_t nulltexinfo;
 
 static cvar_t *map_q3_curve_error;
 static cvar_t *map_q3_curve_clip_error;
+static cvar_t *map_q3_eye_liquid;
 
 #define Q3_MAX_LIGHTMAP_PAGES   4096    // a lightmapNum past this is taken for none
 #define Q3_CURVE_MAX_STEPS      24      // per bezier span, per direction
@@ -2911,7 +2912,14 @@ static int build_leaf_brushes(q3load_t *L)
             *(int *)array_push(&L->leafbrushlist) = numq3brushes + f;
         }
 
-        // ...and those of the curves Quake III lists here, by bounding box
+        // ...and those of the curves Quake III lists here, by bounding box. This box is still read
+        // through LittleLong, which is unsigned: a leaf with a negative side has it about 4.29e9
+        // out, and the test then adds nothing there. Left so on purpose (2026-12-19). The tree walk
+        // above is complete by its own rule: a facet it does not list here has all six corners
+        // Q3_FACET_LEAF_SLACK or more beyond one of this leaf's planes, so no point of this leaf is
+        // in it, and a box that touches it is also in a leaf that does list it. Read signed, the
+        // test would add some 11,000 such entries on the 28 ET test maps (to the 2,573 it adds
+        // now) and nothing a trace needs.
         vec3_t lmins, lmaxs;
         for (int j = 0; j < 3; j++) {
             lmins[j] = (float)LittleLong(in->mins[j]) - 2;
@@ -3726,9 +3734,12 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         int cluster = LittleLong(in->cluster);
         vec3_t mins, maxs, center;
 
+        // the box the centre below is taken from: signed under map_q3_eye_liquid 1 (LIQUID AT THE
+        // EYE), else the old unsigned reading, a negative bound about 4.29e9
+        const bool signed_box = map_q3_eye_liquid->integer != 0;
         for (int k = 0; k < 3; k++) {
-            mins[k] = (float)LittleLong(in->mins[k]);
-            maxs[k] = (float)LittleLong(in->maxs[k]);
+            mins[k] = signed_box ? (float)(int32_t)LittleLong(in->mins[k]) : (float)LittleLong(in->mins[k]);
+            maxs[k] = signed_box ? (float)(int32_t)LittleLong(in->maxs[k]) : (float)LittleLong(in->maxs[k]);
         }
 
         if (cluster < 0) {
@@ -3764,8 +3775,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
 
 #if USE_REF
         // The leaf's box as the map has it (signed: LittleLong is unsigned, and a negative bound read
-        // through it was about 4.29e9). The centre above still takes the old reading - which liquid a
-        // leaf counts as is left as it was.
+        // through it was about 4.29e9). The centre above takes it only under map_q3_eye_liquid 1.
         for (int k = 0; k < 3; k++) {
             out->mins[k] = (float)(int32_t)LittleLong(in->mins[k]);
             out->maxs[k] = (float)(int32_t)LittleLong(in->maxs[k]);
@@ -4202,6 +4212,29 @@ void BSP_Q3_Init(void)
     // them again. Curves that meet are cut alike whatever it is (plan_patch_steps).
     map_q3_curve_error = Cvar_Get("map_q3_curve_error", "0.25", 0);
     map_q3_curve_clip_error = Cvar_Get("map_q3_curve_clip_error", "2", 0);
+
+    /* LIQUID AT THE EYE (2026-12-19). A Quake III leaf is not split at a
+       liquid's surface (its brushes do not cut the tree), so the liquid at a
+       leaf's centre says little about the rest of it, and the path tracer took the
+       eye's medium from that centre (vkpt main.c prepare_ubo). Under water the
+       eye goes dark and teal and the map's fog is left out. warbell's pond leaf
+       (1024..2048, 1024..1536, 320..448) has its centre on the water's top
+       (384) and more than 80% of its open space is air: a head above the pond,
+       or the grass beside it, was "under water". Enemy Territory asks at the
+       eye itself (cg_view.c, CG_PointContents). The centre was also read
+       unsigned (LittleLong), so a leaf with a negative side never counted as a
+       liquid at all: 460 leaves on 9 of the 28 test maps, which left the eye's
+       medium there to ET's own flag - by luck the right answer. Read signed
+       with nothing else changed, capuzzo's leaf at (1024..2048, -4096..-3336,
+       -256..168) would count as water from its centre, 2% of it wet; so the
+       two go together.
+
+       1: the eye's medium on a Quake III map is the liquid of the world's
+       brushes at the eye, as Enemy Territory has it (live), and a leaf's own
+       liquid is taken at the true centre of its box (at a map load, not for a
+       map that is already loaded). 0: both as before.
+       NOT TESTED in a game yet. */
+    map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "0", 0);
 }
 
 /*

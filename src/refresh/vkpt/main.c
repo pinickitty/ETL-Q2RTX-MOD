@@ -7252,6 +7252,18 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 
 	int camera_cluster_contents = viewleaf ? viewleaf->contents : 0;
 
+	/* LIQUID AT THE EYE (bsp_q3.c): a Quake III leaf is not split at a liquid's
+	   surface, so its contents are only the liquid at its centre. Under
+	   map_q3_eye_liquid 1 the eye asks the world's brushes at the eye itself
+	   instead, as Enemy Territory's CG_PointContents does. */
+	{
+		static cvar_t *cvar_map_q3_eye_liquid;
+		if (!cvar_map_q3_eye_liquid)
+			cvar_map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "0", 0);
+		if (viewleaf && bsp_world_model->q3 && cvar_map_q3_eye_liquid->integer)
+			camera_cluster_contents = CM_PointContents(fd->vieworg, bsp_world_model->nodes);
+	}
+
 	if (camera_cluster_contents & CONTENTS_WATER)
 		ubo->medium = MEDIUM_WATER;
 	else if (camera_cluster_contents & CONTENTS_SLIME)
