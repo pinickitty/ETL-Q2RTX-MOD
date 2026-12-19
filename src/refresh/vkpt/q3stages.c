@@ -800,6 +800,63 @@ static bool blend_in_numbers_fits(const q3program_t *p)
     return first_layer >= 0 && last_filter > last_layer;
 }
 
+/* THE GLOW PUT TOGETHER IN THE PICTURE'S NUMBERS (pt_q3_glow_in_numbers,
+   global_ubo.h; 2026-12-19). A see-through program that lights none of its
+   stages is all glow, C00, which q3_stages.glsl puts together from its
+   pictures made light: each stage's picture decoded from sRGB, times its colour
+   as it stands, the stages added and blended as light. The game does all of it
+   in the framebuffer's numbers. Where a picture is added over the layers with a
+   colour of its own the two part most: rgbGen wave's 0.1 is a number the game
+   multiplies the picture's numbers by, and as a factor on the light it shows as
+   0.35; the added light is then bright where the picture is and dark where it is
+   not. battery's sea (textures/battery/ocean_1 and ocean_0to1: seawall_specular
+   added by tcGen environment, sea_bright_na blended over it at 0.8,
+   seawall_foam added twice at rgbGen wave 0.1 and 0.2) showed its foam far
+   whiter and its troughs darker than the game's: view 2's sea 1.054 of the
+   game's light where its land is 1.016, its spread 1.30 of the game's, and a
+   model of the stages per pixel (review_day/fixes/b9_sea), the screen's gamma
+   taken off the pictures, gives ours as the stages made light (each of them
+   x 0.96 to 1.03, R2 0.97; by the numbers 0.84) and the game's by the numbers
+   (R2 0.90; made light 0.78). Such a program: see-through, on
+   an Enemy Territory map, no stage lit (the lightmap, rgbGen vertex or
+   lightingDiffuse unadded, an implicit or a pane's corner light), no filter
+   (a factor of the colour under it), no glow of another kind (a .mat glow
+   stage, stage<N>_emissive_factor, q3map_surfacelight, stage settings), with
+   a layer blended by its alpha and a picture added (blendFunc add, or
+   GL_SRC_ALPHA GL_ONE). On the 28 maps' world, by their scripts: battery's three
+   sea shaders (ocean_0 too, whose added picture is the reflection map - left
+   out, its edge with ocean_0to1 would show), the siwa_water fountains (caen2,
+   capuzzo, et_mor, et_village, oasis, teuthonia_final), pirates' shore and
+   shore_port, etl_warbell's water_inside_black. A sheet that only blends its
+   layers by their alpha is pt_q3_sheet_in_numbers'; a flame or a beam that only
+   adds is left as it was. */
+static bool glow_in_numbers_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() || !(p->flags & Q3P_PROG_TRANSLUCENT) || p->has_props ||
+        (p->flags & (Q3P_PROG_IMPLICIT_LIT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+
+    bool adds = false, blends = false;
+    for (int s = 0; s < p->num_stages; s++) {
+        const q3pstage_t *ps = &p->stages[s];
+        if (ps->flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT))
+            continue;
+        if (ps->flags & (Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT |
+                         Q3P_STAGE_CORNER_LIGHT | Q3P_STAGE_GLOW))
+            return false;
+        if (ps->src_blend == Q3BF_DST_COLOR || ps->src_blend == Q3BF_ONE_MINUS_DST_COLOR ||
+            ps->dst_blend == Q3BF_SRC_COLOR || ps->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
+            return false;
+        if (ps->dst_blend == Q3BF_ONE && !(ps->flags & Q3P_STAGE_WHITE) &&
+            (ps->src_blend == Q3BF_ONE || ps->src_blend == Q3BF_SRC_ALPHA))
+            adds = true;
+        if ((ps->src_blend == Q3BF_SRC_ALPHA && ps->dst_blend == Q3BF_ONE_MINUS_SRC_ALPHA) ||
+            (ps->src_blend == Q3BF_ONE_MINUS_SRC_ALPHA && ps->dst_blend == Q3BF_SRC_ALPHA))
+            blends = true;
+    }
+    return adds && blends;
+}
+
 // the same picture: files of one name, in any directory, of any format -
 // materialDev/textures/sfx/proto_zzztpink.jpg is textures/sfx/proto_zzztpink.tga
 static bool same_picture(const char *a, const char *b)
@@ -1208,6 +1265,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
     if (blend_in_numbers_fits(p))
         p->flags |= Q3P_PROG_BLEND_IN_NUMBERS;
+    if (glow_in_numbers_fits(p))
+        p->flags |= Q3P_PROG_GLOW_IN_NUMBERS;
     // ITS GLOW WHOLE: only where the added reflection map is all of the glow -
     // a .mat entry's glow stage and a stage<N>_emissive_factor keep their bias
     if (p->flags & (Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT))
@@ -1961,7 +2020,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
@@ -1970,6 +2029,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
                (p->flags & Q3P_PROG_ADDED_ENV) ? ", added reflection map (whole under pt_q3_env_added_whole)" : "",
                (p->flags & Q3P_PROG_BLEND_IN_NUMBERS) ? ", layers by alpha (in numbers under pt_q3_blend_in_numbers)" : "",
                (p->flags & Q3P_PROG_SEE_THROUGH) ? ", see-through sort (the game's fog pass over it under pt_fog_q3_see_through)" : "",
+               (p->flags & Q3P_PROG_GLOW_IN_NUMBERS) ? ", glow in numbers (under pt_q3_glow_in_numbers)" : "",
                p->offset ? "in this frame's table" : "NOT IN THIS FRAME'S TABLE (drawn still)");
 
     for (int s = 0; s < p->num_stages; s++) {

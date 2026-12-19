@@ -100,6 +100,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_ADDED_ENV      0x10000 // a reflection map added as the game adds it (map_et_env_added), the program's only glow: kept whole under pt_q3_env_added_whole
 #define Q3P_PROG_BLEND_IN_NUMBERS 0x20000 // opaque, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers under pt_q3_blend_in_numbers
 #define Q3P_PROG_SEE_THROUGH    0x40000 // see-through, its first stage writes depth: the game sorts it seeThrough and lays its fog pass over it (q3stages.c THE GAME'S FOG PASS, pt_fog_q3_see_through)
+#define Q3P_PROG_GLOW_IN_NUMBERS 0x80000 // see-through, no stage lit, a picture added over its layers: its glow put together in numbers under pt_q3_glow_in_numbers (q3stages.c)
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y

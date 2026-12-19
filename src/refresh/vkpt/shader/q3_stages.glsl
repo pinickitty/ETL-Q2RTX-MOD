@@ -523,6 +523,9 @@ bool q3_program_material(
 	// the stages' own glow, in CG in place of the entry's
 	bool stage_emit = (header & Q3P_PROG_STAGE_EMIT) != 0u;
 	bool glow = (header & (Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)) != 0u;
+	// pt_q3_glow_in_numbers (global_ubo.h; q3stages.c Q3P_PROG_GLOW_IN_NUMBERS): C00
+	// put together in the picture's numbers, made light after the loop
+	bool glow_in_numbers = global_ubo.pt_q3_glow_in_numbers > 0.0 && (header & Q3P_PROG_GLOW_IN_NUMBERS) != 0u;
 	float share = 0.0;      // how much of c10 a reflection map made
 
 	// RB_CalcEnvironmentTexCoords: the reflected view direction, in the
@@ -636,8 +639,18 @@ bool q3_program_material(
 			share = q3_shine_share(share, env_shine ? clamp(dot(color.rgb, vec3(1.0 / 3.0)), 0.0, 1.0) : 0.0,
 				s1, c10, src_f, dst_f);
 
+		/* pt_q3_glow_in_numbers: the stage as the game's framebuffer has it, its
+		   picture's numbers x its colour (rgbGen wave's value is a number the game
+		   multiplies the picture's numbers by; made a factor on the light, 0.1 shows
+		   as 0.35), blended in numbers and kept within them as the framebuffer
+		   keeps them. Such a program lights no stage, so s0 is all of the stage. */
+		if (glow_in_numbers)
+			s0.rgb = linear_to_srgb(max(tex.rgb, vec3(0))) * color.rgb;
+
 		vec4 c10_before = c10;
 		c00 =s0 * q3_blend_factor(src_f, s0, c00) + c00 * q3_blend_factor(dst_f, s0, c00);
+		if (glow_in_numbers)
+			c00 = clamp(c00, vec4(0), vec4(1));
 		c10 = s1 * q3_blend_factor(src_f, s1, c10) + c10 * q3_blend_factor(dst_f, s1, c10);
 		c11 = s1 * q3_blend_factor(src_f, s1, c11) + c11 * q3_blend_factor(dst_f, s1, c11);
 		// a picture laid over the ones before it by its alpha, blended in their numbers as
@@ -673,6 +686,9 @@ bool q3_program_material(
 		}
 	}
 
+	// pt_q3_glow_in_numbers: C00 made light
+	if (glow_in_numbers)
+		c00.rgb = srgb_to_linear(c00.rgb);
 	// Q3P_PROG_SELF_LIT: a q3map_surfacelight shader whose every stage the light
 	// multiplies (the medal and computer screens, lava) - C00 is black, and it
 	// glows with its colour as fully lit instead (q3stages.c program_emits)
@@ -699,7 +715,9 @@ bool q3_program_material(
 		if (stage_emit)
 			emission += max(c10.rgb - cg.rgb + vec3(EMISSIVE_TRANSFORM_BIAS), vec3(0)) * style;
 	}
-	albedo = max(c10.rgb - c00.rgb, vec3(0));
+	// (pt_q3_glow_in_numbers: nothing in such a program is lit - C10 is C00 put
+	// together as light - and it reflects none, as before)
+	albedo = glow_in_numbers ? vec3(0) : max(c10.rgb - c00.rgb, vec3(0));
 
 	if (translucent)
 	{
