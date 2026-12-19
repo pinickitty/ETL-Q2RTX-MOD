@@ -2316,6 +2316,36 @@ main()
 				lightfilter_bounce = q3_lightfilter_through(triangle.material_id, direction, geo_normal);
 		}
 	}
+	/* pt_fog_q3_glass_opaque (global_ubo.h): an OPAQUE texel of a see-through Quake III
+	   layer the game blends by its coverage - a window's bars and cross - in the map's
+	   fog over the whole map. Nothing splits it, so the combine pass would not know it
+	   is such a layer: its alpha, 1, is parked as a split's would be (the same tests,
+	   field 0 only), and the combine pass fades it over what the panes round it show
+	   behind them, as the game fades its alpha in that fog. To every other reader of
+	   the channel it is still a pixel with nothing recorded. */
+	else if (global_ubo.pt_fog_q3_glass_opaque != 0 && global_ubo.pt_fullres_fields != 0
+		&& !is_odd_checkerboard && triangle.alpha >= 1.0 && !alpha_is_refractive
+		&& q3_surface_alpha >= 0.0 && !is_blood(triangle.material_id)
+		&& (triangle.material_id & MATERIAL_KIND_MASK) == MATERIAL_KIND_TRANSPARENT
+		// (fog_q3.glsl q3_fog_through_on, written out: that file is not read here)
+		&& global_ubo.pt_fog_q3_through_glass > 0.0 && global_ubo.pt_fog_q3_exact > 0.0
+		&& global_ubo.pt_fog_q3_level > 0.0 && global_ubo.fog_enable != 0
+		&& global_ubo.pt_fog_extinction <= 0.0 && global_ubo.medium == MEDIUM_NONE)
+	{
+		float parked = 0.0;
+		if ((global_ubo.pt_q3_split_in_numbers != 0 && q3_split_by_coverage(triangle.material_id, primary_emissive))
+			|| (global_ubo.pt_q3_sheet_in_numbers != 0 && q3_sheet_by_coverage(triangle.material_id)))
+			parked = -(REFLECTED_ALBEDO_Q3_SPLIT_BIAS + 1.0);
+		else if (global_ubo.pt_q3_pane_in_numbers != 0
+			&& q3_corner_pane_light(dot(triangle.custom_w, bary)) >= 0.0
+			&& q3_pane_by_coverage(triangle.material_id))
+			parked = -(REFLECTED_ALBEDO_Q3_PANE_BIAS + 1.0);
+		if (parked < 0.0)
+		{
+			vec3 reflected_albedo = imageLoad(IMG_PT_REFLECTED_ALBEDO, ipos).rgb;
+			imageStore(IMG_PT_REFLECTED_ALBEDO, ipos, vec4(reflected_albedo, parked));
+		}
+	}
 
 	if(is_water(material_id) || is_slime(material_id))
 	{
