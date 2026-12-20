@@ -205,6 +205,10 @@ BEGIN_SHADER_STRUCT( LightBuffer )
 	// then these, the path tracer never sees them
 	uint fog_light_list_offsets[MAX_LIGHT_LISTS];
 	uint fog_light_list_lights[MAX_FOG_LIGHT_LIST_NODES];
+	// THE CHANGED COLOURS AS PATCHES (vertex_buffer.c, pt_light_color_patch): a light
+	// whose colour alone changed, as (index, the bits of light_polys' floats 3, 7, 11);
+	// light_color_patch.comp writes them in. Last, so no other member moves.
+	uvec4 light_color_patch[MAX_LIGHT_POLYS];
 }
 END_SHADER_STRUCT( LightBuffer )
 

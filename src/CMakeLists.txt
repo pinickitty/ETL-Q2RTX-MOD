@@ -557,6 +557,7 @@ set(SRC_SHADERS
 	refresh/vkpt/shader/asvgf_temporal.comp
 	refresh/vkpt/shader/instance_geometry.comp
 	refresh/vkpt/shader/blood_move.comp
+	refresh/vkpt/shader/light_color_patch.comp
 	refresh/vkpt/shader/normalize_normal_map.comp
 	refresh/vkpt/shader/tone_mapping_histogram.comp
 	refresh/vkpt/shader/tone_mapping_curve.comp

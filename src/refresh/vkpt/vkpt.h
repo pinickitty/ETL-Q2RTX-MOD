@@ -81,6 +81,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	SHADER_MODULE_DO(QVK_MOD_INSTANCE_GEOMETRY_COMP)                 \
 	SHADER_MODULE_DO(QVK_MOD_ANIMATE_MATERIALS_COMP)                 \
 	SHADER_MODULE_DO(QVK_MOD_BLOOD_MOVE_COMP)                        \
+	SHADER_MODULE_DO(QVK_MOD_LIGHT_COLOR_PATCH_COMP)                 \
 	SHADER_MODULE_DO(QVK_MOD_ASVGF_GRADIENT_IMG_COMP)                \
 	SHADER_MODULE_DO(QVK_MOD_ASVGF_GRADIENT_ATROUS_COMP)             \
 	SHADER_MODULE_DO(QVK_MOD_ASVGF_GRADIENT_REPROJECT_COMP)          \
@@ -1246,6 +1247,8 @@ bool vkpt_caustics_frame(uint32_t *num_photons);
 bool vkpt_caustics_material(const struct pbr_material_s *mat);
 VkResult vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf);
 bool vkpt_light_stats_clear_on_graphics(void);
+// THE CHANGED COLOURS AS PATCHES (pt_light_color_patch): this frame's records written into light_polys
+void vkpt_light_color_patch_record(VkCommandBuffer cmd_buf);
 void vkpt_light_stats_clear_graphics(VkCommandBuffer cmd_buf);
 VkResult vkpt_light_buffers_create(bsp_mesh_t *bsp_mesh);
 VkResult vkpt_light_buffers_destroy(void);

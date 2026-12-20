@@ -9139,6 +9139,10 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 		// ON THE GRAPHICS QUEUE)
 		vkpt_light_stats_clear_graphics(trace_cmd_buf);
 
+		// pt_light_color_patch 1: the lights whose colour alone changed, written in
+		// before any pass (vertex_buffer.c, THE CHANGED COLOURS AS PATCHES)
+		vkpt_light_color_patch_record(trace_cmd_buf);
+
 		const VkClearColorValue emptyColor = {
 		.float32[0] = 0.0f,
 		.float32[1] = 0.0f,

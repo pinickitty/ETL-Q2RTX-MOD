@@ -34,6 +34,9 @@ static VkPipeline       pipeline_sharc_resolve;
 static VkPipeline       pipeline_caustic_resolve;
 static VkPipeline       pipeline_blood_move;
 static VkPipelineLayout pipeline_layout_instance_geometry;
+// THE CHANGED COLOURS AS PATCHES (pt_light_color_patch)
+static VkPipeline       pipeline_light_color_patch;
+static VkPipelineLayout pipeline_layout_light_color_patch;
 
 model_vbo_t model_vertex_data[MAX_RMODELS];
 static BufferResource_t null_buffer;
@@ -738,6 +741,30 @@ static void lshadow_untrust(void);
 #define LSHADOW_GAP        8      // lights between two runs that are copied anyway
 #define LSHADOW_MAX_COPIES 512    // copy regions at most, else the regions whole
 static uint32_t lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBufferCopy *out, uint32_t max_out);
+static bool lshadow_diag_on;
+static void lshadow_diag_print(void);
+/* THE MATERIAL TABLE ONLY WHERE IT CHANGED - pt_light_material_changed, default 0
+   (2026-12-20, perf3). The material table (8192 rows x 64 bytes = 512 KB) went up
+   whole every frame, on every map: ~0.3 ms of the light upload over the x4 link,
+   for rows that hardly ever change. It is built every frame in ordinary memory
+   (mat_now) and copied whole into the frame's staging, as before; mat_dev is what
+   the device's table holds, i.e. what the uploads copied into it. 1: the table's
+   part of the upload is the runs of rows that differ from mat_dev (runs closer
+   than MAT_GAP rows go as one; more than MAT_MAX_COPIES runs = the table whole),
+   copied from this frame's staging; the device's table ends up byte for byte this
+   frame's. Whole when mat_dev is not known (new buffers or map: reset_upload_ranges)
+   or when this frame's staging was not written by this frame's table. */
+#define MAT_GAP        4
+#define MAT_MAX_COPIES 256
+static cvar_t *cvar_pt_light_material_changed = NULL;
+static uint32_t mat_now[MAX_PBR_MATERIALS * MATERIAL_UINTS];   // this frame's table
+static uint32_t mat_dev[MAX_PBR_MATERIALS * MATERIAL_UINTS];   // the device's
+static bool mat_dev_valid;
+static bool mat_staged;    // this frame's staging holds mat_now
+static uint32_t mat_regions(const VkBufferCopy *in, uint32_t n, VkBufferCopy *out, uint32_t max_out);
+// THE CHANGED COLOURS AS PATCHES (pt_light_color_patch)
+static void lpatch_upload(VkBufferCopy *regions, uint32_t *num_regions, uint32_t max_regions);
+static void lpatch_untrack(void);
 
 static void reset_upload_ranges(void)
 {
@@ -749,6 +776,8 @@ static void reset_upload_ranges(void)
 	lcache_invalidate();
 	// ... and so is the copy of the device's light_polys (ONLY THE LIGHTS THAT CHANGED GO UP)
 	lshadow_untrust();
+	// ... and of its material table (THE MATERIAL TABLE ONLY WHERE IT CHANGED)
+	mat_dev_valid = false;
 }
 
 static inline bool upload_ranges_enabled(void)
@@ -859,14 +888,64 @@ vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf)
 
 	uint64_t offsets[VKPT_LIGHT_UPLOAD_REGIONS], sizes[VKPT_LIGHT_UPLOAD_REGIONS];
 	uint32_t num_regions = vkpt_light_upload_regions(offsets, sizes);
-	static VkBufferCopy regions[LSHADOW_MAX_COPIES];
+	static VkBufferCopy lregions[LSHADOW_MAX_COPIES];
+	static VkBufferCopy regions[LSHADOW_MAX_COPIES + MAT_MAX_COPIES + 4];
+	// THE CHANGED COLOURS AS PATCHES: a patched light not written in this frame is marked here
+	lpatch_untrack();
 	// ONLY THE LIGHTS THAT CHANGED GO UP: light_polys as the marked lights' runs
-	const uint32_t changed = lshadow_regions(offsets, sizes, num_regions, regions, LSHADOW_MAX_COPIES);
+	const uint32_t changed = lshadow_regions(offsets, sizes, num_regions, lregions, LSHADOW_MAX_COPIES);
 	if (changed)
 		num_regions = changed;
 	else
 		for (uint32_t i = 0; i < num_regions; i++)
-			regions[i] = (VkBufferCopy){ offsets[i], offsets[i], sizes[i] };
+			lregions[i] = (VkBufferCopy){ offsets[i], offsets[i], sizes[i] };
+	// THE MATERIAL TABLE ONLY WHERE IT CHANGED: its rows' runs instead of the whole table
+	num_regions = mat_regions(lregions, num_regions, regions, LSHADOW_MAX_COPIES + MAT_MAX_COPIES + 2);
+	// THE CHANGED COLOURS AS PATCHES: this frame's records
+	lpatch_upload(regions, &num_regions, LSHADOW_MAX_COPIES + MAT_MAX_COPIES + 4);
+
+	// pt_light_upload_report N (perf3, diagnostic): every N frames, what the light upload copies, by part
+	{
+		static cvar_t *rep = NULL;
+		static uint32_t rep_frame = 0;
+		if (!rep)
+			rep = Cvar_Get("pt_light_upload_report", "0", 0);
+		if (rep->integer > 0 && (++rep_frame % (uint32_t)rep->integer) == 0)
+		{
+			static const struct { const char *name; size_t off; } parts[] = {
+				{ "material_table", offsetof(LightBuffer, material_table) },
+				{ "q3_stages", offsetof(LightBuffer, q3_stages) },
+				{ "light_polys", offsetof(LightBuffer, light_polys) },
+				{ "light_list_offsets", offsetof(LightBuffer, light_list_offsets) },
+				{ "light_list_lights", offsetof(LightBuffer, light_list_lights) },
+				{ "light_styles..fog_offsets", offsetof(LightBuffer, light_styles) },
+				{ "fog_light_list_lights", offsetof(LightBuffer, fog_light_list_lights) },
+				{ "light_color_patch", offsetof(LightBuffer, light_color_patch) },
+				{ "end", sizeof(LightBuffer) },
+			};
+			const int np = (int)(sizeof(parts) / sizeof(parts[0])) - 1;
+			uint64_t bytes[16] = { 0 };
+			for (uint32_t r = 0; r < num_regions; r++)
+				for (int p = 0; p < np; p++)
+				{
+					const uint64_t a = max(regions[r].srcOffset, (uint64_t)parts[p].off);
+					const uint64_t b = min(regions[r].srcOffset + regions[r].size, (uint64_t)parts[p + 1].off);
+					if (b > a)
+						bytes[p] += b - a;
+				}
+			char line[512];
+			int len = Q_snprintf(line, sizeof(line), "LUPREP %u regions:", num_regions);
+			uint64_t total = 0;
+			for (int p = 0; p < np; p++)
+			{
+				total += bytes[p];
+				len += Q_snprintf(line + len, sizeof(line) - len, " %s %llu", parts[p].name, (unsigned long long)bytes[p]);
+			}
+			Com_Printf("%s total %llu\n", line, (unsigned long long)total);
+			lshadow_diag_print();
+		}
+		lshadow_diag_on = rep->integer > 0;
+	}
 
 	if (num_regions)
 		vkCmdCopyBuffer(cmd_buf, staging->buffer, qvk.buf_light.buffer, num_regions, regions);
@@ -1884,6 +1963,81 @@ static void lshadow_untrust(void)
 	lshadow.trusted = false;
 }
 
+/* THE CHANGED COLOURS AS PATCHES - pt_light_color_patch, default 0 (2026-12-20,
+   perf3: etl_warbell at the stream's settings). With ONLY THE LIGHTS THAT CHANGED
+   GO UP, etl_warbell still sent 15 200 lights' whole 112-byte blocks every frame
+   (1.7 MB of its 2.56 MB light upload, ~1 ms over the x4 link): Quake III glows
+   under a moving texture - its sky beams (_sky_beam, 9880 lights) and waterfall
+   (4728), candles, water - whose colour is worked out again each frame. Measured:
+   of all those lights' changed floats, only floats 3, 7 and 11 ever differed (the
+   colour, in the w of the first three vec4s); the corners, style, kind, texel
+   coordinates never. 1 (needs pt_light_upload_changed and pt_light_copy_local): a
+   light that differs from the device's copy (lshadow) in those three floats ONLY
+   is not marked; it goes as a 16-byte record (index, the three floats' bits) into
+   LightBuffer.light_color_patch, the records go up with the rest of the upload,
+   and light_color_patch.comp writes the three words in place at the head of the
+   frame's first graphics command buffer, before any pass reads a light. Every
+   other bit of such a light is the device's already (that is what the comparison
+   with lshadow says), so light_polys ends up bit for bit what the whole block's
+   copy would have made. A frame whose upload copies light_polys whole anyway (new
+   buffers or map, too many runs) still applies the records: they write the same
+   bits again. Vulkan only (the pipeline); D3D12 never turns it on. */
+static cvar_t *cvar_pt_light_color_patch = NULL;
+static struct {
+	bool      tracking;    // this frame's copy makes records (set by the writer)
+	bool      pending;     // records written to this frame's staging, not yet uploaded
+	bool      recorded;    // ... and the dispatch that applies them is recorded
+	uint32_t  count;       // records (atomic while the workers copy)
+	uint32_t  upload_count;
+	uint32_t  index[MAX_LIGHT_POLYS];   // each record's light, to mark them if the dispatch went missing
+} lpatch;
+
+static inline bool
+lpatch_colour_only(const float *old, const float *now)
+{
+	// everything but floats 3, 7, 11 the same, bit for bit
+	return memcmp(old + 0, now + 0, 3 * sizeof(float)) == 0
+	    && memcmp(old + 4, now + 4, 3 * sizeof(float)) == 0
+	    && memcmp(old + 8, now + 8, 3 * sizeof(float)) == 0
+	    && memcmp(old + 12, now + 12, (LIGHT_POLY_VEC4S * 4 - 12) * sizeof(float)) == 0;
+}
+
+// perf3 diagnostic (pt_light_upload_report): which floats of the changed lights change, and whose
+static uint32_t lshadow_diag_float[LIGHT_POLY_VEC4S * 4];
+static uint32_t lshadow_diag_lights;
+#define LDIAG_MATS 16
+static const void *lshadow_diag_mat[LDIAG_MATS];
+static uint32_t lshadow_diag_mat_n[LDIAG_MATS];
+static void lshadow_diag(const light_poly_t *light, const float *old, const float *now)
+{
+	__atomic_fetch_add(&lshadow_diag_lights, 1, __ATOMIC_RELAXED);
+	for (int f = 0; f < LIGHT_POLY_VEC4S * 4; f++)
+		if (memcmp(old + f, now + f, sizeof(float)) != 0)
+			__atomic_fetch_add(&lshadow_diag_float[f], 1, __ATOMIC_RELAXED);
+	for (int m = 0; m < LDIAG_MATS; m++)
+	{
+		if (lshadow_diag_mat[m] == light->material) { __atomic_fetch_add(&lshadow_diag_mat_n[m], 1, __ATOMIC_RELAXED); break; }
+		if (lshadow_diag_mat[m] == NULL) { lshadow_diag_mat[m] = light->material; lshadow_diag_mat_n[m] = 1; break; }
+	}
+}
+static void lshadow_diag_print(void)
+{
+	char line[1024];
+	int len = Q_snprintf(line, sizeof(line), "LDIAG %u lights changed; floats:", lshadow_diag_lights);
+	for (int f = 0; f < LIGHT_POLY_VEC4S * 4; f++)
+		len += Q_snprintf(line + len, sizeof(line) - len, " %u", lshadow_diag_float[f]);
+	Com_Printf("%s\n", line);
+	for (int m = 0; m < LDIAG_MATS && lshadow_diag_mat[m]; m++)
+	{
+		const pbr_material_t *mat = lshadow_diag_mat[m];
+		Com_Printf("LDIAG  %6u %s\n", lshadow_diag_mat_n[m], mat ? mat->name : "(none)");
+	}
+	memset(lshadow_diag_float, 0, sizeof(lshadow_diag_float));
+	memset(lshadow_diag_mat, 0, sizeof(lshadow_diag_mat));
+	memset(lshadow_diag_mat_n, 0, sizeof(lshadow_diag_mat_n));
+	lshadow_diag_lights = 0;
+}
+
 static inline void
 copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky_radiance, bool local)
 {
@@ -1900,6 +2054,26 @@ copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky
 	{
 		if (lshadow.resync || memcmp(lshadow.polys[index], block, sizeof(block)) != 0)
 		{
+			if (lshadow_diag_on && !lshadow.resync)
+				lshadow_diag(light, lshadow.polys[index], block);
+			// THE CHANGED COLOURS AS PATCHES: only floats 3, 7, 11 differ -> a record
+			if (lpatch.tracking && !lshadow.resync && lpatch_colour_only(lshadow.polys[index], block))
+			{
+				const uint32_t slot = __atomic_fetch_add(&lpatch.count, 1, __ATOMIC_RELAXED);
+				if (slot < MAX_LIGHT_POLYS)
+				{
+					uint32_t rec[4];
+					rec[0] = (uint32_t)index;
+					memcpy(rec + 1, block + 3, sizeof(float));
+					memcpy(rec + 2, block + 7, sizeof(float));
+					memcpy(rec + 3, block + 11, sizeof(float));
+					memcpy(&lbo->light_color_patch[slot], rec, sizeof(rec));
+					lpatch.index[slot] = (uint32_t)index;
+					memcpy(lshadow.polys[index], block, sizeof(block));
+					return;
+				}
+				// no room (never: one record a light at most): the whole block, as before
+			}
 			memcpy(lshadow.polys[index], block, sizeof(block));
 			if (lshadow.shared)   // pt_light_copy_threads: 32 lights share a word
 				__atomic_fetch_or(&lshadow.dirty[index >> 5], 1u << (index & 31), __ATOMIC_RELAXED);
@@ -1986,6 +2160,159 @@ lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBu
 	return count == UINT32_MAX ? 0 : count;
 }
 
+// THE MATERIAL TABLE ONLY WHERE IT CHANGED: `in` with the table's part cut down to
+// the changed rows' runs; returns the regions in `out`
+static uint32_t
+mat_regions(const VkBufferCopy *in, uint32_t n, VkBufferCopy *out, uint32_t max_out)
+{
+	const bool on = cvar_pt_light_material_changed && cvar_pt_light_material_changed->integer != 0;
+	const uint64_t t0 = offsetof(LightBuffer, material_table);
+	const uint64_t row = MATERIAL_UINTS * sizeof(uint32_t);
+	const uint64_t t1 = t0 + (uint64_t)MAX_PBR_MATERIALS * row;
+	const bool staged = mat_staged;
+	mat_staged = false;
+	uint32_t count = 0;
+	bool covered = false;    // some region copies (part of) the table this frame
+	for (uint32_t r = 0; r < n; r++)
+	{
+		const uint64_t a = in[r].srcOffset, b = in[r].srcOffset + in[r].size;
+		if (!on || !staged || !mat_dev_valid || b <= t0 || a >= t1 || count + 3 > max_out)
+		{
+			if (count == max_out)
+				break;   // (never: max_out leaves room for every input region)
+			out[count++] = in[r];
+			if (b > t0 && a < t1)
+				covered = true;
+			continue;
+		}
+		if (a < t0)
+			out[count++] = (VkBufferCopy){ a, a, t0 - a };
+		// the rows inside [a, b) that differ from the device's
+		const uint32_t first = (uint32_t)((max(a, t0) - t0) / row);
+		const uint32_t last = (uint32_t)((min(b, t1) - t0 + row - 1) / row);
+		VkBufferCopy runs[MAT_MAX_COPIES];
+		uint32_t nruns = 0;
+		bool whole = false;
+		for (uint32_t i = first; i < last; )
+		{
+			if (memcmp(mat_now + i * MATERIAL_UINTS, mat_dev + i * MATERIAL_UINTS, row) == 0) { i++; continue; }
+			uint32_t j = i + 1, gap = 0;
+			while (j < last && gap < MAT_GAP)
+			{
+				if (memcmp(mat_now + j * MATERIAL_UINTS, mat_dev + j * MATERIAL_UINTS, row) == 0)
+					gap++;
+				else
+					gap = 0;
+				j++;
+			}
+			const uint32_t end = j - gap;
+			if (nruns == MAT_MAX_COPIES) { whole = true; break; }
+			const uint64_t ra = max(t0 + i * row, max(a, t0));
+			const uint64_t rb = min(t0 + end * row, min(b, t1));
+			runs[nruns++] = (VkBufferCopy){ ra, ra, rb - ra };
+			i = j;
+		}
+		if (whole || count + nruns + 1 > max_out)
+		{
+			const uint64_t ra = max(a, t0), rb = min(b, t1);
+			out[count++] = (VkBufferCopy){ ra, ra, rb - ra };
+		}
+		else
+		{
+			memcpy(out + count, runs, nruns * sizeof(VkBufferCopy));
+			count += nruns;
+		}
+		covered = true;
+		if (b > t1 && count < max_out)
+			out[count++] = (VkBufferCopy){ t1, t1, b - t1 };
+	}
+	// what the device's table is now: this frame's, where any region copied it
+	// (whole or the changed rows - the rest already equal); a table never copied
+	// this frame leaves the device as it was
+	// (switch off: no copy kept - nothing is done that today's build does not do)
+	if (!on)
+		mat_dev_valid = false;
+	else if (covered)
+	{
+		if (staged)
+		{
+			memcpy(mat_dev, mat_now, sizeof(mat_dev));
+			mat_dev_valid = true;
+		}
+		else
+			mat_dev_valid = false;   // copied from a staging this frame's table did not write
+	}
+	return count;
+}
+
+// THE CHANGED COLOURS AS PATCHES: when this frame's records will not be applied (the
+// dispatch was not recorded), their lights are marked to go whole instead
+static void
+lpatch_untrack(void)
+{
+	if (!lpatch.pending || lpatch.recorded)
+		return;
+	for (uint32_t i = 0; i < lpatch.count; i++)
+	{
+		const uint32_t index = lpatch.index[i];
+		lshadow.dirty[index >> 5] |= 1u << (index & 31);
+	}
+	lpatch.pending = false;
+}
+
+// ... and the records' region of the upload
+static void
+lpatch_upload(VkBufferCopy *regions, uint32_t *num_regions, uint32_t max_regions)
+{
+	if (lpatch.pending && lpatch.recorded && *num_regions < max_regions)
+	{
+		const uint64_t o = offsetof(LightBuffer, light_color_patch);
+		regions[(*num_regions)++] = (VkBufferCopy){ o, o, (uint64_t)lpatch.count * sizeof(uint32_t) * 4 };
+		lpatch.upload_count = lpatch.count;
+	}
+	else
+		lpatch.upload_count = 0;
+	lpatch.pending = false;
+}
+
+/* THE CHANGED COLOURS AS PATCHES: applied at the head of the frame's first graphics
+   command buffer - the one that waits for the transfer - before any pass reads a
+   light. Before: the passes of earlier frames that read the lights; after: every
+   later reader waits for the writes. */
+void
+vkpt_light_color_patch_record(VkCommandBuffer cmd_buf)
+{
+	if (!lpatch.pending || !pipeline_light_color_patch)
+		return;
+	lpatch.recorded = true;
+
+	BUFFER_BARRIER(cmd_buf,
+		.buffer = qvk.buf_light.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
+		.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+	VkDescriptorSet desc_sets[] = {
+		qvk.desc_set_ubo,
+		qvk.desc_set_vertex_buffer
+	};
+	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_light_color_patch);
+	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
+		pipeline_layout_light_color_patch, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+	const uint32_t pc[4] = {
+		(uint32_t)(offsetof(LightBuffer, light_polys) / sizeof(uint32_t)),
+		(uint32_t)(offsetof(LightBuffer, light_color_patch) / sizeof(uint32_t)),
+		lpatch.count,
+		LIGHT_POLY_VEC4S * 4,
+	};
+	vkCmdPushConstants(cmd_buf, pipeline_layout_light_color_patch, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+	vkCmdDispatch(cmd_buf, (lpatch.count + 63) / 64, 1, 1);
+
+	BUFFER_BARRIER(cmd_buf,
+		.buffer = qvk.buf_light.buffer, .offset = 0, .size = VK_WHOLE_SIZE,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+}
+
 /* THE LIGHT COPY ON THE RENDERER'S WORKERS - pt_light_copy_threads, default 0
    (2026-12-20, perf2: the CPU's frame at the stream's settings; needs
    pt_light_copy_local). Each light is worked out in its own local block and copied
@@ -1999,6 +2326,22 @@ lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBu
    same bytes for every light; only which thread writes them changes. */
 #define LCOPY_JOB_LIGHTS 256
 static cvar_t *cvar_pt_light_copy_threads = NULL;
+/* THE GLOWS WORKED OUT IN THE LIGHT COPY'S JOBS - pt_light_glow_fused, default 0
+   (2026-12-20, perf3; needs pt_light_copy_threads). The glow pass (glow_run) and the
+   light copy were two passes over the workers, one after the other, each waiting
+   for its slowest job: etl_warbell has 16 000 moving glows a frame, bunched in a
+   few materials' runs, so the first pass's last jobs held the second back. A light's
+   copy reads only its own glow, and its glow evaluation writes only that light, so
+   1: the gathered glows (set up on the main thread as before) are not run as their
+   own pass; each light's job works the light's glow out (the very glow_job code)
+   right before it copies that light. A gathered light outside the copy's runs
+   (none: the gather walks the same three runs) is evaluated on the main thread
+   first. The same numbers for every light. */
+static cvar_t *cvar_pt_light_glow_fused = NULL;
+static bool    glow_deferred;   // this frame's gathered glows are left for lcopy_run
+static void    glow_eval_one(light_poly_t* light);
+static light_poly_t** glow_list;
+static int glow_list_count, glow_list_allocated;
 static struct {
 	light_poly_t *lights[3];
 	int           count[3], base[3], first_job[4];
@@ -2006,6 +2349,7 @@ static struct {
 	LightBuffer  *lbo;
 	const float  *sky_radiance;
 	uint8_t       main_only[MAX_LIGHT_POLYS];   // left for the main thread, by slot
+	uint8_t       glow_pending[MAX_LIGHT_POLYS]; // pt_light_glow_fused: its glow to work out first, by slot
 } lcopy;
 
 // q3_glow_color's own tests, in its order: true where it would call vkpt_q3_light_glow
@@ -2035,6 +2379,8 @@ lcopy_job(void* ctx, int job)
 	{
 		light_poly_t* light = lcopy.lights[r] + i;
 		const int slot = lcopy.base[r] + i;
+		if (lcopy.glow_pending[slot])
+			glow_eval_one(light);   // THE GLOWS WORKED OUT IN THE LIGHT COPY'S JOBS
 		if (copy_light_glows_inline(light))
 		{
 			lcopy.main_only[slot] = 1;
@@ -2058,6 +2404,25 @@ lcopy_run(LightBuffer* lbo, const float* sky_radiance)
 		memset(lcopy.main_only + lcopy.base[r], 0, (size_t)max(0, lcopy.count[r]));
 	}
 	lcopy.first_job[lcopy.nranges] = jobs;
+	// THE GLOWS WORKED OUT IN THE LIGHT COPY'S JOBS: the gathered lights marked by slot
+	for (int r = 0; r < lcopy.nranges; r++)
+		memset(lcopy.glow_pending + lcopy.base[r], 0, (size_t)max(0, lcopy.count[r]));
+	if (glow_deferred)
+	{
+		for (int g = 0; g < glow_list_count; g++)
+		{
+			light_poly_t* light = glow_list[g];
+			int r = 0;
+			while (r < lcopy.nranges && !(light >= lcopy.lights[r] && light < lcopy.lights[r] + lcopy.count[r]))
+				r++;
+			if (r < lcopy.nranges)
+				lcopy.glow_pending[lcopy.base[r] + (int)(light - lcopy.lights[r])] = 1;
+			else
+				glow_eval_one(light);
+		}
+		glow_list_count = 0;
+		glow_deferred = false;
+	}
 	lshadow.shared = true;
 	if (jobs > 0)
 		vkpt_parallel_for(jobs, lcopy_job, NULL);
@@ -2079,9 +2444,6 @@ lcopy_run(LightBuffer* lbo, const float* sky_radiance)
    copy_light then only reads them. Same numbers as before; pt_cpu_threads 1 runs
    the pass on the main thread alone, for the A/B. */
 #define GLOW_JOB_LIGHTS 32
-
-static light_poly_t** glow_list;
-static int glow_list_count, glow_list_allocated;
 
 static void
 glow_gather(light_poly_t* lights, int count, const pbr_material_t** last_mat, bool* last_ready)
@@ -2121,33 +2483,39 @@ glow_gather(light_poly_t* lights, int count, const pbr_material_t** last_mat, bo
 }
 
 static void
+glow_eval_one(light_poly_t* light)
+{
+	vec3_t rgb, stages;
+	const int result = vkpt_q3_light_glow_prepared(light->material, light->q3_uv, light->q3_samples, light_time,
+	                                               rgb, stages);
+	/* 0: the set-up went stale after the gather (a light image was made
+	   again for another program) - left for copy_light, which works it out
+	   on the main thread as it always did */
+	if (result == 0)
+		return;
+	VectorCopy(rgb, light->q3_glow_rgb);
+	VectorCopy(stages, light->q3_glow_stages_rgb);
+	if (result == 2)
+		light->q3_glow_key = vkpt_q3_program_key(light->material);
+	light->q3_glow_frame = glow_frame;
+}
+
+static void
 glow_job(void* ctx, int index)
 {
 	(void)ctx;
 	const int end = min(glow_list_count, (index + 1) * GLOW_JOB_LIGHTS);
 	for (int i = index * GLOW_JOB_LIGHTS; i < end; i++)
-	{
-		light_poly_t* light = glow_list[i];
-		vec3_t rgb, stages;
-		const int result = vkpt_q3_light_glow_prepared(light->material, light->q3_uv, light->q3_samples, light_time,
-		                                               rgb, stages);
-		/* 0: the set-up went stale after the gather (a light image was made
-		   again for another program) - left for copy_light, which works it out
-		   on the main thread as it always did */
-		if (result == 0)
-			continue;
-		VectorCopy(rgb, light->q3_glow_rgb);
-		VectorCopy(stages, light->q3_glow_stages_rgb);
-		if (result == 2)
-			light->q3_glow_key = vkpt_q3_program_key(light->material);
-		light->q3_glow_frame = glow_frame;
-	}
+		glow_eval_one(glow_list[i]);
 }
 
 static void
 glow_run(void)
 {
 	CPUPROF_COUNT_SET(GLOW_EVALS, glow_list_count);
+	// THE GLOWS WORKED OUT IN THE LIGHT COPY'S JOBS: left for lcopy_run (glow_fused_now)
+	if (glow_deferred)
+		return;
 	if (glow_list_count > 0)
 		vkpt_parallel_for((glow_list_count + GLOW_JOB_LIGHTS - 1) / GLOW_JOB_LIGHTS, glow_job, NULL);
 	glow_list_count = 0;
@@ -2344,6 +2712,10 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 				glow_gather(bsp_mesh->fog_light_polys, bsp_mesh->num_fog_light_polys, &last_mat, &last_ready);
 			CPUPROF_DETAIL_END(GLOW_SETUP);
 			CPUPROF_DETAIL_BEGIN(GLOW_EVAL);
+			// THE GLOWS WORKED OUT IN THE LIGHT COPY'S JOBS: only where lcopy_run follows
+			glow_deferred = cvar_pt_light_glow_fused && cvar_pt_light_glow_fused->integer != 0
+				&& cvar_pt_light_copy_local && cvar_pt_light_copy_local->integer != 0
+				&& cvar_pt_light_copy_threads && cvar_pt_light_copy_threads->integer != 0;
 			glow_run();
 			CPUPROF_DETAIL_END(GLOW_EVAL);
 		}
@@ -2362,6 +2734,18 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// ONLY THE LIGHTS THAT CHANGED GO UP: compared only when worked out locally
 		lshadow.tracking = copy_local && cvar_pt_light_upload_changed && cvar_pt_light_upload_changed->integer != 0;
 		lshadow.resync = lshadow.tracking && !lshadow.trusted;
+		// THE CHANGED COLOURS AS PATCHES: records only against a trusted copy, with the pipeline there
+		// (records still pending here belong to a frame whose upload never came: lshadow
+		// already holds their colours, the device does not - their lights are marked)
+		if (lpatch.pending)
+		{
+			lpatch.recorded = false;
+			lpatch_untrack();
+		}
+		lpatch.count = 0;
+		lpatch.recorded = false;
+		lpatch.tracking = lshadow.tracking && !lshadow.resync && pipeline_light_color_patch
+			&& cvar_pt_light_color_patch && cvar_pt_light_color_patch->integer != 0;
 		if (!lshadow.tracking)
 			lshadow_untrust();
 		const bool copy_threads = copy_local && cvar_pt_light_copy_threads && cvar_pt_light_copy_threads->integer != 0;
@@ -2422,6 +2806,10 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		if (lshadow.tracking)
 			lshadow.trusted = true;
 		lshadow.tracking = false;
+		if (lpatch.count > MAX_LIGHT_POLYS)
+			lpatch.count = MAX_LIGHT_POLYS;
+		lpatch.pending = lpatch.tracking && lpatch.count > 0;
+		lpatch.tracking = false;
 		CPUPROF_DETAIL_END(LIGHT_COPY);
 
 		const int copied_bsp = min(bsp_mesh->num_light_polys, MAX_LIGHT_POLYS);
@@ -2499,7 +2887,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	// read of it, which stalls on each one; 8192 rows of that every frame. The
 	// values are the same expressions in the same order, only the destination
 	// moved, so the table that reaches the device is byte-identical.
-	static uint32_t material_table[MAX_PBR_MATERIALS * MATERIAL_UINTS];
+	uint32_t *material_table = mat_now;
 
 	// Quake III shader stages for this frame's time (q3stages.c), first: the
 	// table below records where each material's program landed. Straight into
@@ -2712,6 +3100,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	vkpt_d3_decals_in_use = d3_decals;
 
 	memcpy(lbo->material_table, material_table, sizeof(lbo->material_table));
+	mat_staged = true;   // THE MATERIAL TABLE ONLY WHERE IT CHANGED: this frame's staging holds mat_now
 
 	memcpy(lbo->cluster_debug_mask, cluster_debug_mask, MAX_LIGHT_LISTS / 8);
 	memcpy(lbo->sky_visibility, bsp_mesh->sky_visibility, MAX_LIGHT_LISTS / 8);
@@ -3455,8 +3844,12 @@ vkpt_vertex_buffer_init_cvars(void)
 	// THE LIGHTS WORKED OUT IN CACHED MEMORY
 	cvar_pt_light_copy_local = Cvar_Get("pt_light_copy_local", "0", 0);
 	cvar_pt_light_copy_threads = Cvar_Get("pt_light_copy_threads", "0", 0);
+	cvar_pt_light_glow_fused = Cvar_Get("pt_light_glow_fused", "0", 0);
 	// ONLY THE LIGHTS THAT CHANGED GO UP (needs pt_light_copy_local 1)
 	cvar_pt_light_upload_changed = Cvar_Get("pt_light_upload_changed", "0", 0);
+	// perf3: THE MATERIAL TABLE ONLY WHERE IT CHANGED, THE CHANGED COLOURS AS PATCHES
+	cvar_pt_light_material_changed = Cvar_Get("pt_light_material_changed", "0", 0);
+	cvar_pt_light_color_patch = Cvar_Get("pt_light_color_patch", "0", 0);
 
 	// see the block comment on these at the top of the file
 	// defaults must match mapfog.c's (CL_InitMapFog)
@@ -4062,6 +4455,27 @@ vkpt_vertex_buffer_create_pipelines()
 	pipeline_blood_move = pipelines[3];
 	pipeline_caustic_resolve = pipelines[4];
 
+	// THE CHANGED COLOURS AS PATCHES: its own layout, for the push constants
+	{
+		VkPushConstantRange pc_range = {
+			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+			.offset = 0,
+			.size = 4 * sizeof(uint32_t),
+		};
+		CREATE_PIPELINE_LAYOUT(qvk.device, &pipeline_layout_light_color_patch,
+			.setLayoutCount = LENGTH(desc_set_layouts),
+			.pSetLayouts = desc_set_layouts,
+			.pushConstantRangeCount = 1,
+			.pPushConstantRanges = &pc_range,
+			);
+		VkComputePipelineCreateInfo info = {
+			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+			.stage = SHADER_STAGE(QVK_MOD_LIGHT_COLOR_PATCH_COMP, VK_SHADER_STAGE_COMPUTE_BIT),
+			.layout = pipeline_layout_light_color_patch
+		};
+		_VK(vkCreateComputePipelines(qvk.device, 0, 1, &info, 0, &pipeline_light_color_patch));
+	}
+
 	return VK_SUCCESS;
 }
 
@@ -4078,6 +4492,15 @@ vkpt_vertex_buffer_destroy_pipelines()
 	vkDestroyPipeline(qvk.device, pipeline_blood_move, NULL);
 	vkDestroyPipeline(qvk.device, pipeline_caustic_resolve, NULL);
 	vkDestroyPipelineLayout(qvk.device, pipeline_layout_instance_geometry, NULL);
+	vkDestroyPipeline(qvk.device, pipeline_light_color_patch, NULL);
+	vkDestroyPipelineLayout(qvk.device, pipeline_layout_light_color_patch, NULL);
+	pipeline_light_color_patch = VK_NULL_HANDLE;
+	pipeline_layout_light_color_patch = VK_NULL_HANDLE;
+	// records pending that will now never be applied: lshadow already holds their
+	// colours, so it is no longer the device's - the next upload goes whole
+	if (lpatch.pending)
+		lshadow_untrust();
+	lpatch.pending = false;
 
 	pipeline_instance_geometry = VK_NULL_HANDLE;
 	pipeline_animate_materials = VK_NULL_HANDLE;

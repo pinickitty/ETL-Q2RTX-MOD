@@ -1,0 +1,61 @@
+/*
+Copyright (C) 2026
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program; if not, write to the Free Software Foundation, Inc.,
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+*/
+
+// ========================================================================== //
+// THE CHANGED COLOURS AS PATCHES (vertex_buffer.c, pt_light_color_patch).
+//
+// A light whose colour alone changed since the device last had it (a Quake III
+// glow under a moving texture: etl_warbell's sky beams and waterfall, 15 000 of
+// them a frame) comes as one record, the light's index and the bits of its three
+// colour floats (light_polys' floats 3, 7 and 11), instead of its whole 112-byte
+// block. One thread a record writes those three words in place, bit for bit: the
+// light buffer ends up exactly as the whole block's copy would have left it.
+//
+// The buffer is the light buffer's own binding, seen as words (the shaders'
+// readonly LightBuffer view cannot write); the offsets come as push constants.
+// ========================================================================== //
+
+#version 460
+
+#define VERTEX_BUFFER_DESC_SET_IDX 1
+#define LIGHT_BUFFER_BINDING_IDX 2
+
+layout(set = VERTEX_BUFFER_DESC_SET_IDX, binding = LIGHT_BUFFER_BINDING_IDX) buffer LIGHT_BUFFER_WORDS {
+	uint words[];
+} light_words;
+
+layout(push_constant) uniform PushConstants {
+	uint polys_word;    // offsetof(LightBuffer, light_polys) / 4
+	uint patch_word;    // offsetof(LightBuffer, light_color_patch) / 4
+	uint count;         // records
+	uint light_words;   // LIGHT_POLY_VEC4S * 4
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+	const uint i = gl_GlobalInvocationID.x;
+	if (i >= pc.count)
+		return;
+	const uint p = pc.patch_word + i * 4;
+	const uint base = pc.polys_word + light_words.words[p] * pc.light_words;
+	light_words.words[base + 3]  = light_words.words[p + 1];
+	light_words.words[base + 7]  = light_words.words[p + 2];
+	light_words.words[base + 11] = light_words.words[p + 3];
+}
