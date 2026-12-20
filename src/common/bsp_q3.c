@@ -906,9 +906,10 @@ static int *plan_patch_steps(const q3load_t *L, float tol)
 }
 
 // The grid of points a patch tessellates to, each span cut as planned
-// (plan_patch_steps). Caller frees.
+// (plan_patch_steps); with `own`, each point's own light from its control
+// points' colours (A CURVE LIT AT ITS CORNERS, build_patch). Caller frees.
 static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height,
-                                 const int *usteps, const int *vsteps, int *cols_p, int *rows_p)
+                                 const int *usteps, const int *vsteps, int *cols_p, int *rows_p, bool own)
 {
     int uspans = (width - 1) / 2, vspans = (height - 1) / 2;
     int cols = 1, rows = 1;
@@ -949,7 +950,7 @@ static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height
         bezier_weights(rowt[r], wv);
 
         for (int c = 0; c < cols; c++) {
-            float wu[3];
+            float wu[3], peak = 0.0f;
             bezier_weights(colt[c], wu);
 
             q3vtx_t *out = &grid[r * cols + c];
@@ -966,11 +967,16 @@ static q3vtx_t *tessellate_patch(const q3drawvert_t *ctrl, int width, int height
                     out->lm[1] += w * cp->lightmap[1];
                     VectorMA(out->normal, w, cp->normal, out->normal);
                     out->alpha += w * cp->color[3] * (1.0f / 255);
+                    // (each control point held to full light first, as the game holds a
+                    // corner's colour before it carries it across the curve)
+                    peak += w * min(max(cp->color[0], max(cp->color[1], cp->color[2])), 64);
                 }
             }
             VectorNormalize(out->normal);
             out->light = 1.0f;
-            out->own = 0.0f;    // (curves are not given their own light: A CUT-OUT'S OWN LIGHT)
+            // (curves are not given their own light: A CUT-OUT'S OWN LIGHT - unless `own`,
+            // 1 + the light, 64 of 255 full, as own_light_of has it)
+            out->own = own ? 1.0f + min(max(peak, 0.0f), 64.0f) * (1.0f / 64) : 0.0f;
         }
     }
 
@@ -1184,6 +1190,31 @@ static bool validate_patch(const q3dsurface_t *s, int numverts)
 
 #if USE_REF
 static bool dark_decal_left_out(const q3load_t *L, int shader);
+
+/* A CURVE LIT AT ITS CORNERS (map_et_own_light_curves, 2026-12-20, read as the
+   map loads with map_et_own_light_opaque; 0 by default = none, as before). A
+   patch the compiler lit at its control points (lightmap -3 or -2) is drawn by
+   the game as its picture x those points' colours, carried across the curve as
+   its points are (etlegacy tr_curve.c LerpDrawVert), and was lit here by the
+   trace, held to the lightmaps gathered by place and facing - where that volume
+   has an edge, with the traced sun's shadow. oasis view 0's arch: the curved
+   stucco above it (textures/egypt_walls_sd/stucco07a and its trims, implicitMap,
+   -3) showed a straight-edged wedge of traced shadow about 13% darker than the
+   lightmapped wall beside it, where the game shows the wall even. 1 = an opaque
+   curve that BSP_Q3_OwnLightOpaque would take as a flat face or a model keeps
+   its points' light, as a triangle model does. */
+static bool curve_own_light(const q3load_t *L, const q3dsurface_t *s, int shader)
+{
+    if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer ||
+        Cvar_Get("map_et_own_light_opaque", "1", 0)->integer <= 0 || Cvar_Get("map_et_own_light_curves", "0", 0)->integer <= 0)
+        return false;
+    if (shader < 0 || shader >= L->numshaders)
+        return false;
+    char name[sizeof(L->shaders[0].shader) + 1];
+    memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
+    name[sizeof(name) - 1] = 0;
+    return BSP_Q3_OwnLightOpaque(Q3Shader_Find(name), LittleLong(s->lightmapNum));
+}
 #endif
 
 static void build_patch(q3load_t *L, int surfnum)
@@ -1202,7 +1233,7 @@ static void build_patch(q3load_t *L, int surfnum)
 
     if (solid) {
         q3vtx_t *grid = tessellate_patch(ctrl, width, height, L->clipsteps + base,
-                                         L->clipsteps + base + uspans, &cols, &rows);
+                                         L->clipsteps + base + uspans, &cols, &rows, false);
 
         range->firstclip = L->clipbrushes.count;
         for (int r = 0; r < rows - 1; r++) {
@@ -1238,7 +1269,7 @@ static void build_patch(q3load_t *L, int surfnum)
         return;
 
     q3vtx_t *grid = tessellate_patch(ctrl, width, height, L->drawsteps + base,
-                                     L->drawsteps + base + uspans, &cols, &rows);
+                                     L->drawsteps + base + uspans, &cols, &rows, curve_own_light(L, s, shader));
 
     /* A curved decal is lifted off what it lies on as a flat one is
        (build_trisurf, A DECAL LYING ON ITS WALL): fueldump's tank tracks are
@@ -1954,6 +1985,19 @@ static bool portal_corner_lit(const q3shader_t *sh, int lightmapNum)
    opaque model on the 28 maps (etl_braundorf's ivy and bushes are under it
    too, but they are cut-outs, lit by their corners already; a model drawn on
    both sides would come out near 0 as well). */
+/* ... OR A LARGE ONE THE COMPILER LIT AS POINTS (map_et_own_light_opaque_pointlight,
+   2026-12-20, read as the map loads with map_et_own_light_opaque; 0 by default =
+   none, as before). "surfaceparm pointlight" tells the compiler to light a
+   model's corners by tracing the map's lights to each of them, its sun's shadows
+   with them, and the game shows the model by those corners alone. oasis's pool
+   and tunnel banks (models/mapobjects/siwa_tunnels_sd/siwa_tunnel, implicitMap,
+   pointlight, shadeangle 180, 200 to 1634 units) were left to the trace past
+   the size limit: view 4's steep bank faces in traced shadow at about half the
+   game's light and the hollow under the bank lit, where the game, by the
+   corners, shows sunlit sand over a dark hollow. 1 = a triangle model past
+   map_et_own_light_opaque_size whose shader the compiler saw with pointlight is
+   taken as well (on the 28 test maps: the oasis banks, 44 surfaces, and
+   battery's sea wall rocks, models/mapobjects/seawall_rocks/rocks, 49). */
 static float corner_normals_agree(const q3load_t *L, const q3dsurface_t *s)
 {
     const int fv = LittleLong(s->firstVert), nv = LittleLong(s->numVerts);
@@ -1988,6 +2032,33 @@ static float corner_normals_agree(const q3load_t *L, const q3dsurface_t *s)
     return area > 0.0 ? (float)(sum / area) : 1.0f;
 }
 
+/* ... AND A FACE WITH A LIGHTMAP THAT MOVES (map_et_own_light_moving_lightmapped,
+   2026-12-20, read as the map loads; 0 by default = left out, as before). A face
+   whose shader moves it (deformVertexes wave, bulge or move) is drawn as a model
+   (vkpt q3deform.c), and a model has no place on the lightmap pages
+   (bsp_mesh.c THE LIGHTMAPS THEMSELVES): such a face was lit by the trace, held
+   to the lightmaps gathered by place and facing, with the sun's traced edge
+   across it. oasis's awnings (textures/egypt_props_sd/siwa_canvas1, implicitMap,
+   cull disable, a lightmap of its own) showed a dark band of traced shadow on
+   view 0 where the game shows the cloth evenly lit by its lightmap. The compiler
+   lights such a face's corners as well (its tessSize keeps them close), so 1 =
+   an implicit shader's face that moves keeps its corners' light, as a cut-out
+   does. A script with stages of its own (water, cobwebs) is left as it is. */
+static bool moving_lightmapped(const q3shader_t *sh, int lightmapNum)
+{
+    if (!q3_liquid_map_is_et || lightmapNum < 0 || !sh || !sh->implicit || !sh->deform_wave || sh->num_deforms <= 0)
+        return false;
+    if (sh->implicit == Q3IMPLICIT_BLEND || sh->translucent || sh->additive || sh->no_draw || sh->sky || sh->portal ||
+        sh->chrome || sh->fake_effect || sh->diffuse_stage < 0)
+        return false;
+    if (sh->content_flags & (Q3_CONTENTS_WATER | Q3_CONTENTS_SLIME | Q3_CONTENTS_LAVA | Q3_CONTENTS_FOG))
+        return false;
+    for (int i = 0; i < sh->num_stages; i++)
+        if (sh->stages[i].alphagen == Q3ALPHAGEN_VERTEX || sh->stages[i].alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+            return false;
+    return true;
+}
+
 static void build_own_light(q3load_t *L)
 {
     int surfaces = 0, corners = 0, in_room = 0, room_corners = 0;
@@ -2000,7 +2071,9 @@ static void build_own_light(q3load_t *L)
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
     const float opaque_bent = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_bent", "0.42", 0)->value : 0.0f;
     const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "1", 0)->integer > 0;
-    int solid = 0, solid_corners = 0;
+    const bool by_point = opaque > 0 && Cvar_Get("map_et_own_light_opaque_pointlight", "0", 0)->integer > 0;
+    const bool moving = Cvar_Get("map_et_own_light_moving_lightmapped", "0", 0)->integer > 0;
+    int solid = 0, solid_corners = 0, moved = 0, moved_corners = 0;
     vec3_t room_mins, room_maxs;
     const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
 
@@ -2011,14 +2084,20 @@ static void build_own_light(q3load_t *L)
         char name[sizeof(L->shaders[0].shader) + 1];
 
         // (one with a lightmap only by map_et_own_light_lightmapped: BSP_Q3_OwnLight)
-        if ((type != Q3_MST_PLANAR && type != Q3_MST_TRIANGLE_SOUP) || (n >= 0 && !with_lightmap) || shader < 0 || shader >= L->numshaders)
+        if ((type != Q3_MST_PLANAR && type != Q3_MST_TRIANGLE_SOUP) || (n >= 0 && !with_lightmap && !moving) || shader < 0 || shader >= L->numshaders)
             continue;
         if (fv < 0 || nv < 3 || fv + nv > L->numverts)
             continue;
         memcpy(name, L->shaders[shader].shader, sizeof(L->shaders[shader].shader));
         name[sizeof(name) - 1] = 0;
         const q3shader_t *sh = Q3Shader_Find(name);
-        if (!BSP_Q3_OwnLight(sh, n)) {
+        if (n >= 0 && !with_lightmap && !(moving && moving_lightmapped(sh, n)))
+            continue;
+        if (moving && moving_lightmapped(sh, n) && !BSP_Q3_OwnLight(sh, n)) {
+            // (a face with a lightmap that moves: map_et_own_light_moving_lightmapped)
+            moved++;
+            moved_corners += nv;
+        } else if (!BSP_Q3_OwnLight(sh, n)) {
             // (or a face of the sky portal's room the game lights by its corners: above)
             bool in_portal = room && portal_corner_lit(sh, n);
             for (int k = 0; k < nv && in_portal; k++)
@@ -2044,8 +2123,10 @@ static void build_own_light(q3load_t *L)
                             hi[j] = max(hi[j], L->verts[fv + k].xyz[j]);
                         }
                     // (or a large one whose corners' normals are not its faces': corner_normals_agree)
+                    // (or a large one the compiler lit as points: map_et_own_light_opaque_pointlight)
                     if (max(hi[0] - lo[0], max(hi[1] - lo[1], hi[2] - lo[2])) > opaque_size &&
-                        !(opaque_bent > 0.0f && corner_normals_agree(L, s) < opaque_bent))
+                        !(opaque_bent > 0.0f && corner_normals_agree(L, s) < opaque_bent) &&
+                        !(by_point && (LittleLong(L->shaders[shader].surfaceFlags) & Q3_SURF_POINTLIGHT)))
                         continue;
                 }
                 solid++;
@@ -2070,8 +2151,12 @@ static void build_own_light(q3load_t *L)
             Com_Printf("  own light %s at %.0f %.0f %.0f: %.2f to %.2f over %d corners\n", name,
                        L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], lo, hi, nv);
     }
-    if (surfaces > solid + in_room)
-        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid - in_room, corners - solid_corners - room_corners);
+    if (surfaces > solid + in_room + moved)
+        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid - in_room - moved,
+                   corners - solid_corners - room_corners - moved_corners);
+    if (moved)
+        Com_Printf("Enemy Territory map: %d faces that move lit by the light at their corners, not their lightmap (%d corners, map_et_own_light_moving_lightmapped)\n",
+                   moved, moved_corners);
     if (solid)
         Com_Printf("Enemy Territory map: %d solid faces lit by the light at their corners (%d corners; map_et_own_light_opaque %d)\n", solid, solid_corners, opaque);
     if (in_room)

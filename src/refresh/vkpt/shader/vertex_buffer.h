@@ -721,7 +721,10 @@ load_and_transform_triangle(int instance_idx, uint buffer_idx, uint prim_id)
 		}
 		t.material_id = animate_material(t.material_id, mi.frame);
 		t.cluster = mi.cluster;
-		t.emissive_factor = 1.0;
+		// (an Enemy Territory model whose glow keeps its scale: constants.h
+		// Q3_MODEL_GLOW_WHOLE, pt_q3_model_glow_whole)
+		if ((mi.instance_pad0 & Q3_MODEL_GLOW_WHOLE) == 0u)
+			t.emissive_factor = 1.0;
 		// Multiply, don't replace: a brush model's TRANS33/66 faces carry their
 		// own alpha from bsp_mesh.c (e.g. the fire over the MGU drop pod
 		// windows, a func_wall), and overwriting it with the entity alpha

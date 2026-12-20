@@ -597,6 +597,11 @@ bool q3_program_material(
 	// pt_q3_glow_in_numbers (global_ubo.h; q3stages.c Q3P_PROG_GLOW_IN_NUMBERS): C00
 	// put together in the picture's numbers, made light after the loop
 	bool glow_in_numbers = global_ubo.pt_q3_glow_in_numbers > 0.0 && (header & Q3P_PROG_GLOW_IN_NUMBERS) != 0u;
+	// ... and a see-through program whose own stage covers all before it, the stages
+	// from there on lit by nothing (pt_q3_covered_glow_in_numbers, global_ubo.h;
+	// q3stages.c Q3P_PROG_COVERED_GLOW): the same, and at 1 its glow kept whole
+	bool covered_glow = global_ubo.pt_q3_covered_glow_in_numbers > 0.0 && (header & Q3P_PROG_COVERED_GLOW) != 0u;
+	glow_in_numbers = glow_in_numbers || covered_glow;
 	// pt_q3_through_tint (global_ubo.h): a plain colour multiplied over what is behind
 	bool through_tint = translucent && global_ubo.pt_q3_through_tint > 0.0;
 	bool tinted = false;
@@ -818,7 +823,9 @@ bool q3_program_material(
 		float factor = unpackHalf2x16(light_buffer.material_table[index * MATERIAL_UINTS + 3]).y * style;
 		// correct_emissive (path_tracer_rgen.h); none taken off a reflection map the
 		// game adds whole (pt_q3_env_added_whole, global_ubo.h; Q3P_PROG_ADDED_ENV)
-		float bias = (global_ubo.pt_q3_env_added_whole > 0.0 && (header & Q3P_PROG_ADDED_ENV) != 0u)
+		// nor off a glow over a stage that covers all (pt_q3_covered_glow_in_numbers 1)
+		float bias = ((global_ubo.pt_q3_env_added_whole > 0.0 && (header & Q3P_PROG_ADDED_ENV) != 0u)
+			|| (covered_glow && global_ubo.pt_q3_covered_glow_in_numbers < 1.5))
 			? 0.0 : EMISSIVE_TRANSFORM_BIAS;
 		emission = max(emission + vec3(bias), vec3(0)) * factor;
 		// stage<N>_emissive_factor: added, the material's factor left out

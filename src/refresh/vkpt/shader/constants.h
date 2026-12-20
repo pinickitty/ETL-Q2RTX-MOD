@@ -110,6 +110,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_SEE_THROUGH    0x40000 // see-through, its first stage writes depth: the game sorts it seeThrough and lays its fog pass over it (q3stages.c THE GAME'S FOG PASS, pt_fog_q3_see_through)
 #define Q3P_PROG_GLOW_IN_NUMBERS 0x80000 // see-through, no stage lit, a picture added over its layers: its glow put together in numbers under pt_q3_glow_in_numbers (q3stages.c)
 #define Q3P_PROG_COVER_IN_NUMBERS 0x100000 // see-through, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers where the layers before it hide what is behind, under pt_q3_cover_in_numbers
+#define Q3P_PROG_COVERED_GLOW   0x200000 // see-through by its shader, but a stage covers all before it and the stages from there on light nothing: its glow put together in numbers, whole, under pt_q3_covered_glow_in_numbers (q3stages.c)
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y
@@ -426,6 +427,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // ... and it is not the most this one shows: the game draws its shader without
 // any light (material.h q3_unlit: etl_beach's planes, "rgbGen identity")
 #define Q3_MODEL_LIGHT_NO_MOST       0x10000000u
+// ... and its triangles keep the glow scale they were staged with (vkpt
+// vertex_buffer.c A MODEL'S GLOW AS BRIGHT AS THE MAP'S OWN COPY OF IT,
+// pt_q3_model_glow_whole), where a static model's are otherwise drawn at 1
+#define Q3_MODEL_GLOW_WHOLE          0x08000000u
 
 // AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (common bsp_q3.c, vkpt bsp_mesh.c
 // create_poly, q3_compose.glsl q3_own_light_at): the spare half of a world

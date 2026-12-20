@@ -951,6 +951,49 @@ static bool glow_in_numbers_fits(const q3program_t *p)
     return adds && blends;
 }
 
+/* THE GLOW OVER A STAGE THAT COVERS ALL (pt_q3_covered_glow_in_numbers,
+   global_ubo.h; 2026-12-20). caen2's canal (textures/caen2/river) is
+   see-through by its shader - its first stage is a $lightmap filter - but its
+   second, river_1.tga with no blendFunc, covers that stage and all behind it,
+   and its third adds river_1.tga over itself again by GL_DST_COLOR GL_ONE: the
+   picture x (1 + the second read), lit by nothing, in the framebuffer's
+   numbers. The program put it together as light, where the dark green picture
+   adds a twelfth as much as in numbers, and the glow lost correct_emissive's
+   bias, a quarter of a dark picture's red: view 0's canal 19.5 31.9 19.4 where
+   the game shows 25.6 36.9 25.6. THE GLOW PUT TOGETHER IN THE PICTURE'S
+   NUMBERS (above) does not take it: a stage is the lightmap and one is a
+   filter. Such a program: see-through, on an Enemy Territory map, no glow of
+   another kind, a stage with no blendFunc and no alphaFunc that nothing
+   lights, and every stage after it lit by nothing either (no lightmap, no
+   rgbGen vertex or lightingDiffuse, no pane's corner light, no reflection
+   map). What the stages before that one did is gone, as in the game. */
+static bool covered_glow_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() || !(p->flags & Q3P_PROG_TRANSLUCENT) || p->has_props ||
+        (p->flags & (Q3P_PROG_IMPLICIT_LIT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+
+    const int unlit = Q3P_STAGE_LIGHTMAP | Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT |
+                      Q3P_STAGE_CORNER_LIGHT | Q3P_STAGE_GLOW | Q3P_STAGE_ENV | Q3P_STAGE_HIGHLIGHT;
+    int cover = -1;
+    for (int s = 0; s < p->num_stages; s++) {
+        const q3pstage_t *ps = &p->stages[s];
+        if (ps->flags & Q3P_STAGE_NO_IMAGE)
+            continue;
+        if (!(ps->flags & unlit) && ps->src_blend == Q3BF_ONE && ps->dst_blend == Q3BF_ZERO &&
+            ps->alpha_func == Q3ALPHA_NONE)
+            cover = s;
+    }
+    if (cover < 0)
+        return false;
+    for (int s = cover + 1; s < p->num_stages; s++) {
+        const q3pstage_t *ps = &p->stages[s];
+        if (!(ps->flags & Q3P_STAGE_NO_IMAGE) && (ps->flags & unlit))
+            return false;
+    }
+    return true;
+}
+
 // the same picture: files of one name, in any directory, of any format -
 // materialDev/textures/sfx/proto_zzztpink.jpg is textures/sfx/proto_zzztpink.tga
 static bool same_picture(const char *a, const char *b)
@@ -1366,6 +1409,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
         p->flags |= Q3P_PROG_COVER_IN_NUMBERS;
     if (glow_in_numbers_fits(p))
         p->flags |= Q3P_PROG_GLOW_IN_NUMBERS;
+    if (covered_glow_fits(p))
+        p->flags |= Q3P_PROG_COVERED_GLOW;
     // ITS GLOW WHOLE: only where the added reflection map is all of the glow -
     // a .mat entry's glow stage and a stage<N>_emissive_factor keep their bias
     if (p->flags & (Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT))
@@ -2169,7 +2214,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
@@ -2180,6 +2225,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
                (p->flags & Q3P_PROG_COVER_IN_NUMBERS) ? ", layers by alpha where they cover (in numbers under pt_q3_cover_in_numbers)" : "",
                (p->flags & Q3P_PROG_SEE_THROUGH) ? ", see-through sort (the game's fog pass over it under pt_fog_q3_see_through)" : "",
                (p->flags & Q3P_PROG_GLOW_IN_NUMBERS) ? ", glow in numbers (under pt_q3_glow_in_numbers)" : "",
+               (p->flags & Q3P_PROG_COVERED_GLOW) ? ", glow over a stage that covers all (in numbers under pt_q3_covered_glow_in_numbers)" : "",
                p->offset ? "in this frame's table" : "NOT IN THIS FRAME'S TABLE (drawn still)");
 
     for (int s = 0; s < p->num_stages; s++) {

@@ -2450,11 +2450,50 @@ static void destroy_model_vbo(model_vbo_t* vbo)
 	clear_model_vbo(vbo);
 }
 
+/* A MODEL'S GLOW AS BRIGHT AS THE MAP'S OWN COPY OF IT (pt_q3_model_glow_whole,
+   2026-12-20). A shader with q3map_surfacelight that a map's faces use as well
+   is loaded as a world material, and material.c SEEN AT ITS OWN COLOUR gives it
+   emissive_factor 1/R (R its default_radiance, the surface light x
+   pt_bsp_radiance_scale) for the face to show its glow at 1: bsp_mesh.c
+   compute_emissive puts R in each world triangle's emissive. A model's
+   triangles carried 1, so a model wearing the same shader showed its glow at
+   1/R. teuthonia_final's hanging lanterns (misc_gamemodel
+   models/mapobjects/light/bel_lamp_5k_gm.md3, shader
+   models/mapobjects/light/bel_lamp_gm: q3map_surfaceLight 5000, the glass lit
+   by rgbGen lightingDiffuse with bel_lamp.blend added at full) share it with 26
+   of the map's faces, so R = 5 and the added glass glow was drawn at a fifth:
+   a dull beige pane where the game shows a white hot spot (review_day visual11
+   finding 2; 'mat named models/mapobjects/light/bel_lamp_gm emissive_factor 1'
+   in the game brought it back). Above 0: such a model's triangles carry R as
+   the map's faces do, so the glow shows at 1 and what it gives off in the trace
+   is the map copy's. Only where the material's emissive_factor x
+   default_radiance is 1 and default_radiance is not. Read here when a model is
+   uploaded (so set before the map loads); a static model's instance is drawn
+   with 1 all the same unless main.c q3_model_light_instance marks it
+   (constants.h Q3_MODEL_GLOW_WHOLE, vertex_buffer.h
+   load_and_transform_triangle), which follows the switch live. 0 = 1 for
+   every model triangle, as before. */
+static float model_glow_scale(const maliasmesh_t* m)
+{
+	static cvar_t* cvar_whole;
+	if (!cvar_whole)
+		cvar_whole = Cvar_Get("pt_q3_model_glow_whole", "0", 0);
+	if (cvar_whole->integer <= 0 || !m->materials[0])
+		return 1.f;
+	const pbr_material_t* mat = m->materials[0];
+	const float r = mat->default_radiance;
+	if (r <= 0.f || fabsf(r - 1.f) < 1e-3f || fabsf(mat->emissive_factor * r - 1.f) > 1e-3f)
+		return 1.f;
+	return r;
+}
+
 static void
 stage_mesh_primitives(uint8_t* staging_data, int* p_write_ptr, float** p_vertex_write_ptr, const model_t* model, const maliasmesh_t* m)
 {
 	int write_ptr = *p_write_ptr;
 	float* vertex_write_ptr = *p_vertex_write_ptr;
+	// (A MODEL'S GLOW AS BRIGHT AS THE MAP'S OWN COPY OF IT, above)
+	const uint32_t emissive_and_alpha = floatToHalf(model_glow_scale(m)) | (floatToHalf(1.f) << 16);
 
 	for (int frame = 0; frame < model->numframes; frame++)
 	{
@@ -2516,7 +2555,7 @@ stage_mesh_primitives(uint8_t* staging_data, int* p_write_ptr, float** p_vertex_
 				dst->custom2[1] = (uint32_t)m->corner_w[m->indices[tri * 3 + 2]] << 16;
 			}
 
-			dst->emissive_and_alpha = 0x3c003c00; // (1.0f, 1.0f)
+			dst->emissive_and_alpha = emissive_and_alpha; // (1.0f, 1.0f) but for model_glow_scale
 			dst->cluster = -1;
 			dst->texture_flags = 0; // staging memory is not cleared; models never scroll
 

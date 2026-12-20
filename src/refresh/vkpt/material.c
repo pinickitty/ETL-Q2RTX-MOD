@@ -190,6 +190,9 @@ void MAT_Init()
 	// ... and for light lists that do not fit (bsp_mesh.c LISTS THAT DO NOT FIT),
 	// read when the map's lists are built
 	Cvar_Get("pt_light_list_fit", "0", 0);
+	// ... and for a model's glow as bright as the map's own copy of it
+	// (vertex_buffer.c, pt_q3_model_glow_whole), read when a model is uploaded
+	Cvar_Get("pt_q3_model_glow_whole", "0", 0);
 
 	load_global_materials();
 

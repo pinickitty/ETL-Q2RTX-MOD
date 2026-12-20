@@ -4205,6 +4205,12 @@ static void q3_model_light_instance(ModelInstance* instance, const entity_t* ent
 		| (q3_snorm10(entity->q3_light_way[2]) << 20);
 	const uint32_t dir_gb = q3_unorm16(entity->q3_directed[1]) | (q3_unorm16(entity->q3_directed[2]) << 16);
 	instance->instance_pad0 = Q3_MODEL_LIGHT_FLAG | (mat && mat->q3_unlit ? Q3_MODEL_LIGHT_NO_MOST : 0u);
+	// (vertex_buffer.c A MODEL'S GLOW AS BRIGHT AS THE MAP'S OWN COPY OF IT)
+	static cvar_t* cvar_glow_whole;
+	if (!cvar_glow_whole)
+		cvar_glow_whole = Cvar_Get("pt_q3_model_glow_whole", "0", 0);
+	if (cvar_glow_whole->integer > 0)
+		instance->instance_pad0 |= Q3_MODEL_GLOW_WHOLE;
 	instance->instance_pad1 = q3_unorm16(entity->q3_ambient[0]) | (q3_unorm16(entity->q3_ambient[1]) << 16);
 	instance->instance_pad2 = q3_unorm16(entity->q3_ambient[2]) | (q3_unorm16(entity->q3_directed[0]) << 16);
 	memcpy(&instance->melt_z0, &dir_gb, sizeof(dir_gb));
