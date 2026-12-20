@@ -109,6 +109,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_BLEND_IN_NUMBERS 0x20000 // opaque, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers under pt_q3_blend_in_numbers
 #define Q3P_PROG_SEE_THROUGH    0x40000 // see-through, its first stage writes depth: the game sorts it seeThrough and lays its fog pass over it (q3stages.c THE GAME'S FOG PASS, pt_fog_q3_see_through)
 #define Q3P_PROG_GLOW_IN_NUMBERS 0x80000 // see-through, no stage lit, a picture added over its layers: its glow put together in numbers under pt_q3_glow_in_numbers (q3stages.c)
+#define Q3P_PROG_COVER_IN_NUMBERS 0x100000 // see-through, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers where the layers before it hide what is behind, under pt_q3_cover_in_numbers
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y
@@ -155,6 +156,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_STAGE_VERTEX_ALPHA  0x0800  // alphaGen vertex: alpha x the map's vertex alpha at the hit (q3_vertex_alpha)
 #define Q3P_STAGE_ONE_MINUS_VERTEX_ALPHA 0x1000 // alphaGen oneMinusVertex
 #define Q3P_STAGE_CORNER_LIGHT  0x2000  // LIT, but where the hit carries a pane's own light (q3_corner_light): its image x that, unlit
+#define Q3P_STAGE_PACK_TWICE    0x4000  // its picture is the 2x pack's copy, twice the game's own (q3stages.c stage_image_twice): pt_q3_stretched_pack_mip
 
 // stage word 1: source factor, destination factor (Q3BF_* in q3shader.h), alpha
 // test; top 16 bits stage<N>_emissive_factor as a half float (0 = none)

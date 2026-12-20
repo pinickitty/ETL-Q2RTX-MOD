@@ -264,6 +264,25 @@ float q3_stage_lod(uint image, mat2 lin, float mip_level, vec2 base_size,
 	return 0.5 * log2(max(max(dot(tx, tx), dot(ty, ty)), 1e-12));
 }
 
+/* A stage's image as q3_stage_sample reads it - or, under pt_q3_stretched_pack_mip
+   (global_ubo.h), no finer than that mip where the stage's tcMod shrinks its
+   picture to 1/1024 of its area or less and the picture is the 2x pack's copy
+   (Q3P_STAGE_PACK_TWICE): siwa_water's ripple stretched a hundred times, where the
+   game shows the smooth blend of a few of its own texels and the copy what its
+   upscaler made up inside them. Mip 1 of the copy is the game's texel grid. */
+vec4 q3_stage_read(uint image, vec2 st, mat2 lin, bool env, uint flags, float mip_level, vec2 base_size,
+	vec2 tex_coord_x, vec2 tex_coord_y)
+{
+	if (global_ubo.pt_q3_stretched_pack_mip > 0.0 && !env && (flags & Q3P_STAGE_PACK_TWICE) != 0u
+		&& abs(determinant(lin)) <= 1.0 / 1024.0)
+	{
+		float least = global_ubo.pt_q3_stretched_pack_mip;
+		if (q3_stage_lod(image, lin, mip_level, base_size, tex_coord_x, tex_coord_y) < least)
+			return global_textureLod(image, st, least);
+	}
+	return q3_stage_sample(image, st, lin, env, mip_level, base_size, tex_coord_x, tex_coord_y);
+}
+
 /* Where the stage whose vec4s start at `o` reads its images, from `st0` (the
    surface's texture coordinates, or tcGen environment's): tcMods before the
    turb, the turb, the tcMods after it - and `lin`, the linear part of both
@@ -656,7 +675,7 @@ bool q3_program_material(
 			}
 			else
 			{
-				tex = q3_stage_sample(image, st, lin, env, mip_level, base_size, tex_coord_x, tex_coord_y);
+				tex = q3_stage_read(image, st, lin, env, flags, mip_level, base_size, tex_coord_x, tex_coord_y);
 			}
 		}
 
@@ -719,6 +738,7 @@ bool q3_program_material(
 		}
 
 		vec4 c10_before = c10;
+		vec4 c11_before = c11;
 		c00 =s0 * q3_blend_factor(src_f, s0, c00) + c00 * q3_blend_factor(dst_f, s0, c00);
 		if (glow_in_numbers)
 			c00 = clamp(c00, vec4(0), vec4(1));
@@ -733,6 +753,25 @@ bool q3_program_material(
 			&& src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA)
 			c10.rgb = srgb_to_linear(linear_to_srgb(max(s1.rgb, vec3(0))) * s1.a
 				+ linear_to_srgb(max(c10_before.rgb, vec3(0))) * (1.0 - s1.a));
+		// ... and in a see-through program, where the stages before it hide all that is
+		// behind them (C11 = C10 there): nothing shows through, so what is under it is
+		// the program's own numbers, as in the game's framebuffer (pt_q3_cover_in_numbers,
+		// global_ubo.h; q3stages.c Q3P_PROG_COVER_IN_NUMBERS: stiglitz_b1's waterfall).
+		// At 1 the layer's own numbers are its picture's x its colour, as the game
+		// multiplies them (rgbGen wave's 0.5 is half the numbers, not half the light);
+		// at 2 its colour stays a factor on the light, as above. (Not a stage the light
+		// takes away, rgbGen oneMinusVertex: fully lit it is black, and stays so.)
+		if (global_ubo.pt_q3_cover_in_numbers > 0.0 && (header & Q3P_PROG_COVER_IN_NUMBERS) != 0u
+			&& src_f == Q3P_BF_SRC_ALPHA && dst_f == Q3P_BF_ONE_MINUS_SRC_ALPHA
+			&& all(lessThanEqual(abs(c11_before.rgb - c10_before.rgb), vec3(1.0 / 255.0))))
+		{
+			vec3 layer = (global_ubo.pt_q3_cover_in_numbers < 1.5 && (flags & (Q3P_STAGE_CORNER_LIGHT | Q3P_STAGE_ONE_MINUS_LIT)) == 0u)
+				? linear_to_srgb(max(tex.rgb, vec3(0))) * color.rgb
+				: linear_to_srgb(max(s1.rgb, vec3(0)));
+			c10.rgb = srgb_to_linear(max(layer, vec3(0)) * s1.a
+				+ linear_to_srgb(max(c10_before.rgb, vec3(0))) * (1.0 - s1.a));
+			c11.rgb = c10.rgb;
+		}
 		// a stage that doubles what is under it, as the game showed it (pt_q3_blend_2x, global_ubo.h)
 		if (global_ubo.pt_q3_blend_2x > 0.0 && src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_SRC_COLOR)
 		{

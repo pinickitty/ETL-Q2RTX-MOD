@@ -187,6 +187,9 @@ void MAT_Init()
 	// ... and for autosprite2 quads that turn to face the eye (q3deform.c THE
 	// QUADS THAT TURN), read when the map's faces are collected
 	Cvar_Get("pt_q3_autosprite2", "0", 0);
+	// ... and for light lists that do not fit (bsp_mesh.c LISTS THAT DO NOT FIT),
+	// read when the map's lists are built
+	Cvar_Get("pt_light_list_fit", "0", 0);
 
 	load_global_materials();
 

@@ -32,6 +32,13 @@ extern "C" {
 // version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
 #define ETE_API_VERSION     6
 
+// THE RAIN'S "atmosphere" value (2026-12-20): what the engine adds to a map
+// with no weather of its own (src/etl/sys/etl_capture.c RAIN), unless the
+// host's etl_rain_atmosphere gives another (src/client/etl.c). Read by the
+// client game's CG_EffectParse into 128 letters: ETE_RAIN_ATMOSPHERE_MAX.
+#define ETE_RAIN_ATMOSPHERE     "T=RAIN,B=5 10,C=0.5,G=0.5 2,BV=50 50,GV=200 200,W=1 2,H=512,D=2000"
+#define ETE_RAIN_ATMOSPHERE_MAX 127
+
 typedef struct ete_import_s {
     int         api_version;        // ETE_API_VERSION
     // the folder holding etmain/ (and legacy/, legacy_eg/): fs_basepath

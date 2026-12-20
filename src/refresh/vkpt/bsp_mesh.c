@@ -4344,9 +4344,110 @@ light_affects_cluster(light_poly_t* light, const aabb_t* aabb)
 	return true;
 }
 
+typedef struct { int cluster, light; } cluster_light_pair_t;
+
+/* LISTS THAT DO NOT FIT (pt_light_list_fit, 2026-12-20). Past max_total the
+   lists are laid out cluster by cluster and the later clusters get none: on
+   stiglitz_b1, 20311455 (cluster, light) pairs for 8388608 places, so 1400 of
+   its 4274 clusters had no light at all in their lists - no lamp, window or
+   water glow - and, the lists being full, every model light was left out as
+   well (vertex_buffer.c light_list_fit). 89% of those pairs were one effect's:
+   the six light shafts of textures/sfx/beam_dusty2, a card that only adds its
+   glow over what is behind it (material q3_additive), cut at the leaves into
+   16048 triangles, each a light, each seen from ~1100 clusters of a map that
+   sees half of itself from anywhere. The game casts no light from them: they
+   have no q3map_surfacelight (q3_cast), and its lightmaps hold none.
+   So, with pt_light_list_fit 1, a map whose pairs do not fit loses such
+   effects' lights first, the costliest material first, until they fit. The
+   effects still show as before, to the eye and in reflections; they light
+   nothing round them, as in the game (their faces keep MATERIAL_FLAG_LIGHT, so
+   a diffuse bounce that meets one leaves its glow to the lists, which no
+   longer name it). A map whose pairs fit is not touched. Only then, if they
+   still do not fit, are the later clusters cut as before. */
+static bool
+light_left_out_first(const light_poly_t *light)
+{
+	const pbr_material_t *m = light->material;
+	return m && m->q3_additive && !m->q3_cast;
+}
+
+static size_t
+fit_cluster_light_pairs(const light_poly_t *lights, int num_lights, int index_base, int max_total,
+                        cluster_light_pair_t *pairs, size_t num_pairs, int *cluster_light_counts)
+{
+	// the materials whose lights may go, with their lights and pairs
+	typedef struct { const pbr_material_t *material; int lights; size_t pairs; bool out; } fit_material_t;
+	fit_material_t *mats = NULL;
+	int num_mats = 0, alloc_mats = 0;
+	int *light_mat = Z_Malloc(max(num_lights, 1) * sizeof(int));   // index in mats, -1 = stays
+	for (int n = 0; n < num_lights; n++)
+	{
+		light_mat[n] = -1;
+		if (!light_left_out_first(lights + n))
+			continue;
+		int m = 0;
+		while (m < num_mats && mats[m].material != lights[n].material)
+			m++;
+		if (m == num_mats)
+		{
+			if (num_mats == alloc_mats)
+			{
+				alloc_mats = max(alloc_mats * 2, 16);
+				mats = Z_Realloc(mats, alloc_mats * sizeof(*mats));
+			}
+			mats[num_mats++] = (fit_material_t){ lights[n].material, 0, 0, false };
+		}
+		mats[m].lights++;
+		light_mat[n] = m;
+	}
+	for (size_t i = 0; i < num_pairs; i++)
+	{
+		const int m = light_mat[pairs[i].light - index_base];
+		if (m >= 0)
+			mats[m].pairs++;
+	}
+
+	// the costliest first, until the rest fit
+	size_t left = num_pairs;
+	bool any_out = false;
+	while (left > (size_t)max_total)
+	{
+		int worst = -1;
+		for (int m = 0; m < num_mats; m++)
+			if (!mats[m].out && mats[m].pairs > 0 && (worst < 0 || mats[m].pairs > mats[worst].pairs))
+				worst = m;
+		if (worst < 0)
+			break;
+		mats[worst].out = true;
+		any_out = true;
+		Com_Printf("Light lists: %zu cluster <-> light pairs for %d places; the %d lights of %s (%zu pairs: "
+		           "a glow the map casts no light from) are left out of them (pt_light_list_fit).\n",
+		           left, max_total, mats[worst].lights, mats[worst].material->name, mats[worst].pairs);
+		left -= mats[worst].pairs;
+	}
+
+	size_t kept = num_pairs;
+	if (any_out)
+	{
+		kept = 0;
+		for (size_t i = 0; i < num_pairs; i++)
+		{
+			const int m = light_mat[pairs[i].light - index_base];
+			if (m >= 0 && mats[m].out)
+				cluster_light_counts[pairs[i].cluster]--;
+			else
+				pairs[kept++] = pairs[i];
+		}
+	}
+
+	Z_Free(light_mat);
+	Z_Free(mats);
+	return kept;
+}
+
 static void
 build_cluster_light_lists(bsp_mesh_t *wm, bsp_t *bsp, light_poly_t *lights, int num_lights, int index_base,
-                          int max_total, int *out_num, int **out_offsets, int **out_lights)
+                          int max_total, bool fit, int *out_num, int **out_offsets, int **out_lights)
 {
 	/* NO CAP PER CLUSTER. A cluster gets every light in its PVS that faces it.
 	   It was a table of 3064 a cluster, past which a cluster's later lights were
@@ -4355,7 +4456,6 @@ build_cluster_light_lists(bsp_mesh_t *wm, bsp_t *bsp, light_poly_t *lights, int 
 	   (cluster, light) pair is kept as found and counted per cluster; the lists
 	   are laid out from the counts and filled in the order found, so a cluster's
 	   lights stay in light order, as before. */
-	typedef struct { int cluster, light; } cluster_light_pair_t;
 	cluster_light_pair_t *pairs = NULL;
 	size_t num_pairs = 0, alloc_pairs = 0;
 	int* cluster_light_counts = Z_Mallocz(wm->num_clusters * sizeof(int));
@@ -4385,6 +4485,10 @@ build_cluster_light_lists(bsp_mesh_t *wm, bsp_t *bsp, light_poly_t *lights, int 
 			}
 		FOREACH_BIT_END
 	}
+
+	if (fit && max_total > 0 && num_pairs > (size_t)max_total)
+		num_pairs = fit_cluster_light_pairs(lights, num_lights, index_base, max_total, pairs, num_pairs,
+		                                    cluster_light_counts);
 
 	// the total number of cluster <-> light relations, to allocate the list
 
@@ -4436,6 +4540,7 @@ collect_cluster_lights(bsp_mesh_t *wm, bsp_t *bsp)
 {
 	// no more than the light buffer holds: copy_bsp_lights copies them whole
 	build_cluster_light_lists(wm, bsp, wm->light_polys, wm->num_light_polys, 0, MAX_LIGHT_LIST_NODES,
+	                          Cvar_Get("pt_light_list_fit", "0", 0)->integer != 0,
 	                          &wm->num_cluster_lights, &wm->cluster_light_offsets, &wm->cluster_lights);
 }
 
@@ -4540,7 +4645,7 @@ collect_fog_lava_lights(bsp_mesh_t *wm, bsp_t *bsp)
 		return;
 
 	build_cluster_light_lists(wm, bsp, wm->fog_light_polys, wm->num_fog_light_polys,
-	                          MAX_LIGHT_POLYS - wm->num_fog_light_polys, MAX_FOG_LIGHT_LIST_NODES,
+	                          MAX_LIGHT_POLYS - wm->num_fog_light_polys, MAX_FOG_LIGHT_LIST_NODES, false,
 	                          &wm->num_fog_cluster_lights, &wm->fog_cluster_light_offsets, &wm->fog_cluster_lights);
 }
 

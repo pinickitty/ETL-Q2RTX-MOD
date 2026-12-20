@@ -778,6 +778,23 @@ static image_t *load_stage_image(const char *path, imagetype_t type, imageflags_
     return image == R_NOTEXTURE ? NULL : image;
 }
 
+/* Whether a stage's picture was read from one of our own .pkz packs on Enemy
+   Territory's path (common/files.c add_et_dir: above the game's pk3s). Those hold
+   the game's pictures only as the 2x pack's copies, twice the game's own size
+   (tools/et: q2rtx_et_2x.pkz; q2rtx_et_media.pkz has the pbr/ maps alone), so the
+   copy's mip 1 is the game's own texel grid. Q3P_STAGE_PACK_TWICE,
+   pt_q3_stretched_pack_mip (global_ubo.h). */
+static bool stage_image_twice(const image_t *image)
+{
+    char pack[MAX_OSPATH];
+
+    if (!image || !image->filepath[0] || !FS_ETMode())
+        return false;
+    if (FS_RealPath(image->filepath, 0, pack, sizeof(pack)) != FS_REALPATH_PACK)
+        return false;
+    return COM_CompareExtension(pack, ".pkz") == 0;
+}
+
 /* Whether anything of the program is left with no light at the surface - C00 in
    q3_stages.glsl's terms - judged from the blends alone. A stage the light
    multiplies (the lightmap, or a lit colour) shows nothing then, and wipes out
@@ -822,12 +839,10 @@ static bool program_emits(const q3program_t *p)
    map is drawn as its average and its share of the colour is worked out from
    the blend as light, and what the change does there was not worked out.
    Enemy Territory maps only. */
-static bool blend_in_numbers_fits(const q3program_t *p)
+/* (the stages such a program blends: a picture laid over the ones before it by
+   its alpha, and every such stage before a $lightmap filter) */
+static bool layers_before_filter(const q3program_t *p)
 {
-    if (!BSP_Q3_IsEnemyTerritory() ||
-        (p->flags & (Q3P_PROG_TRANSLUCENT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
-        return false;
-
     int last_filter = -1, first_layer = -1, last_layer = -1;
     for (int s = 0; s < p->num_stages; s++) {
         const q3pstage_t *ps = &p->stages[s];
@@ -848,6 +863,35 @@ static bool blend_in_numbers_fits(const q3program_t *p)
         }
     }
     return first_layer >= 0 && last_filter > last_layer;
+}
+
+static bool blend_in_numbers_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() ||
+        (p->flags & (Q3P_PROG_TRANSLUCENT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+    return layers_before_filter(p);
+}
+
+/* ... AND IN A SEE-THROUGH PROGRAM WHERE ITS LAYERS HIDE ALL BEHIND THEM
+   (pt_q3_cover_in_numbers, global_ubo.h; 2026-12-20). stiglitz_b1's waterfall
+   (textures/stiglitz/waterfall) is see-through by its shader - its first stage
+   blends - but that stage's picture (liquids_sd/seawall_foam.tga) has no alpha,
+   so it covers all behind it; water_dark.tga is laid over it by the corners'
+   alpha (q3map_alphaMod dotproduct2: 1 down the middle of the fall, 0.04 to 0.14
+   at its sides) and the lightmap filtered over. The game mixes the two in its
+   framebuffer's numbers; the program mixed them as light, so the light grey
+   foam weighed more than the dark blue water: view 0's fall 64 of 255 where
+   the game shows 56 (r g b 58.9 66.1 67.2 against 50.7 57.9 60.0), whatever
+   the other switches said. The same layers as above (layers_before_filter) in
+   a see-through program with no glow; q3_stages.glsl blends a stage in numbers
+   only where nothing of what is behind shows through the stages before it. */
+static bool cover_in_numbers_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() || !(p->flags & Q3P_PROG_TRANSLUCENT) ||
+        (p->flags & (Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+    return layers_before_filter(p);
 }
 
 /* THE GLOW PUT TOGETHER IN THE PICTURE'S NUMBERS (pt_q3_glow_in_numbers,
@@ -1186,6 +1230,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
             if (!ps->num_images || !ps->images[0])
                 ps->flags |= Q3P_STAGE_NO_IMAGE;
+            else if (stage_image_twice(ps->images[0]))
+                ps->flags |= Q3P_STAGE_PACK_TWICE;
             ps->fake_clouds = stage_fakes_cloud_shadows(st);
         }
 
@@ -1316,6 +1362,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
     if (blend_in_numbers_fits(p))
         p->flags |= Q3P_PROG_BLEND_IN_NUMBERS;
+    if (cover_in_numbers_fits(p))
+        p->flags |= Q3P_PROG_COVER_IN_NUMBERS;
     if (glow_in_numbers_fits(p))
         p->flags |= Q3P_PROG_GLOW_IN_NUMBERS;
     // ITS GLOW WHOLE: only where the added reflection map is all of the glow -
@@ -2121,7 +2169,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
@@ -2129,6 +2177,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
                (p->flags & Q3P_PROG_STAGE_EMIT) ? ", stage glow" : "",
                (p->flags & Q3P_PROG_ADDED_ENV) ? ", added reflection map (whole under pt_q3_env_added_whole)" : "",
                (p->flags & Q3P_PROG_BLEND_IN_NUMBERS) ? ", layers by alpha (in numbers under pt_q3_blend_in_numbers)" : "",
+               (p->flags & Q3P_PROG_COVER_IN_NUMBERS) ? ", layers by alpha where they cover (in numbers under pt_q3_cover_in_numbers)" : "",
                (p->flags & Q3P_PROG_SEE_THROUGH) ? ", see-through sort (the game's fog pass over it under pt_fog_q3_see_through)" : "",
                (p->flags & Q3P_PROG_GLOW_IN_NUMBERS) ? ", glow in numbers (under pt_q3_glow_in_numbers)" : "",
                p->offset ? "in this frame's table" : "NOT IN THIS FRAME'S TABLE (drawn still)");

@@ -765,10 +765,21 @@ static void ETE_RenderScene(const refdef_t *fd)
  * above: under a roof it does not (BG_GetSkyHeightAtPoint); with no
  * tracemap there is none.
  * cg_atmosphericEffects 0 (realshot.sh, the test pictures) turns it off as it
- * turns radar's off. */
-#define ETE_RAIN_ATMOSPHERE "T=RAIN,B=5 10,C=0.5,G=0.5 2,BV=50 50,GV=200 200,W=1 2,H=512,D=2000"
+ * turns radar's off.
+ * The value is ETE_RAIN_ATMOSPHERE (etl/etlengine.h) unless etl_rain_atmosphere
+ * (the host's, 2026-12-20) gives another at the map's load: the same keys,
+ * read by the client game (cg_atmospheric.c CG_EffectParse):
+ *   T  RAIN (or SNOW)
+ *   D  drops, at rest and in a gust (most 4000)
+ *   W  a drop's half-width at its base, units, at rest and in a gust
+ *   BV GV  the wind at rest and in a gust, x and y, units a second (the fall
+ *      itself is fixed: 880 units a second, a drop 50 to 250 long)
+ *   B C G  seconds at rest, changing, in a gust (least and most)
+ *   H  the most a drop starts above the eye
+ * One that does not start with "T=" (empty, a space) is the default. */
 
 static refimport_t ete_ri;          /* the client's services to its renderer (its cvars, its print) */
+static char        ete_rain_value[ETE_RAIN_ATMOSPHERE_MAX + 1];    /* this map's "atmosphere" */
 
 enum
 {
@@ -820,8 +831,9 @@ static void ETE_RainWorld(const char *world)
 	const char *base = world ? world : "";
 	const char *s;
 	char       *dot;
-	cvar_t     *rain, *skip;
+	cvar_t     *rain, *skip, *value;
 
+	Q_strncpyz(ete_rain_value, ETE_RAIN_ATMOSPHERE, sizeof(ete_rain_value));
 	ete_rain_state  = ETE_RAIN_START;
 	ete_rain_tokens = 0;
 	ete_rain_add    = qfalse;
@@ -849,6 +861,11 @@ static void ETE_RainWorld(const char *world)
 	rain = ete_ri.Cvar_Get("etl_rain", "0", 0);
 	skip = ete_ri.Cvar_Get("etl_rain_skip", "", 0);
 	ete_rain_add = (qboolean)(map[0] && rain && rain->integer && !(skip && ETE_RainSkipped(map, skip->string)));
+	value = ete_ri.Cvar_Get("etl_rain_atmosphere", "", 0);
+	if (value && !Q_stricmpn(value->string, "T=", 2))
+	{
+		Q_strncpyz(ete_rain_value, value->string, sizeof(ete_rain_value));
+	}
 }
 
 /* the entity string's tokens to the client game, with the rain's key added
@@ -860,7 +877,7 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 	switch (ete_rain_state)
 	{
 	case ETE_RAIN_VALUE:
-		Q_strncpyz(buffer, ETE_RAIN_ATMOSPHERE, size);
+		Q_strncpyz(buffer, ete_rain_value, size);
 		ete_rain_state = ETE_RAIN_CLOSE;
 		return qtrue;
 	case ETE_RAIN_CLOSE:
@@ -898,6 +915,10 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 					if (ete_ri.Printf)
 					{
 						ete_ri.Printf(PRINT_ALL, "etl_rain: rain on %s (etl_rain 0 or etl_rain_skip for none)\n", ete_world);
+						if (strcmp(ete_rain_value, ETE_RAIN_ATMOSPHERE))
+						{
+							ete_ri.Printf(PRINT_ALL, "etl_rain: atmosphere \"%s\" (etl_rain_atmosphere)\n", ete_rain_value);
+						}
 					}
 				}
 				else

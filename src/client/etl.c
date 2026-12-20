@@ -79,6 +79,8 @@ static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, 
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
 static cvar_t *etl_rain_skip;       // ... but never on these maps (the snow and desert ones), names with spaces between
+static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a map's "atmosphere" key - see RAIN
+static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
@@ -354,15 +356,39 @@ static void etl_rain_skip_value(char *out, size_t size)
         Q_strlcpy(out, " ", size);
 }
 
+/* etl_rain_atmosphere (2026-12-20): the rain's "atmosphere" value, its keys
+   as etlengine reads them (src/etl/sys/etl_capture.c RAIN: D drops, W a
+   drop's half-width, BV GV the wind, B C G the gusts' seconds, H). Given to
+   ET as etl_rain_skip is, under the same rules (no quotes, ';' or '+'), and
+   no longer than the client game reads (ETE_RAIN_ATMOSPHERE_MAX). Taken at
+   the next map load. Its default is today's rain, ETE_RAIN_ATMOSPHERE; a
+   value that does not start with "T=" is that default too. */
+static void etl_rain_atmosphere_value(char *out, size_t size)
+{
+    size_t i;
+
+    if (Q_strlcpy(out, etl_rain_atmosphere->string, min(size, (size_t)ETE_RAIN_ATMOSPHERE_MAX + 1)) >
+        ETE_RAIN_ATMOSPHERE_MAX)
+        Com_WPrintf("etl_rain_atmosphere is longer than %d letters, only this much of it is used: %s\n",
+                    ETE_RAIN_ATMOSPHERE_MAX, out);
+    for (i = 0; out[i]; i++)
+        if (out[i] == '"' || out[i] == ';' || out[i] == '+' || out[i] == '\n' || out[i] == '\r')
+            out[i] = ' ';
+    if (Q_strncasecmp(out, "T=", 2))
+        Q_strlcpy(out, ETE_RAIN_ATMOSPHERE, size);
+}
+
 static void etl_rain_push(cvar_t *self)
 {
-    char skip[MAX_STRING_CHARS], cmd[MAX_STRING_CHARS + 64];
+    char skip[MAX_STRING_CHARS], atm[ETE_RAIN_ATMOSPHERE_MAX + 1], cmd[MAX_STRING_CHARS * 2];
 
     (void)self;
     if (etl.state != ETL_RUNNING)
         return;     // etl_start gives them
     etl_rain_skip_value(skip, sizeof(skip));
-    Q_snprintf(cmd, sizeof(cmd), "set etl_rain %d; set etl_rain_skip \"%s\"", etl_rain->integer ? 1 : 0, skip);
+    etl_rain_atmosphere_value(atm, sizeof(atm));
+    Q_snprintf(cmd, sizeof(cmd), "set etl_rain %d; set etl_rain_skip \"%s\"; set etl_rain_atmosphere \"%s\"",
+               etl_rain->integer ? 1 : 0, skip, atm);
     etl.api->command(cmd);
 }
 
@@ -421,9 +447,10 @@ static bool etl_start(const char *map)
     // room for the bots: ET's 20 players held 13 of 24 (Step 7, 2026-12-11)
     char maxclients[16];
     Q_snprintf(maxclients, sizeof(maxclients), "%d", max(20, min(etl_bots->integer + 4, 64)));
-    char rain_skip[MAX_STRING_CHARS];
+    char rain_skip[MAX_STRING_CHARS], rain_atm[ETE_RAIN_ATMOSPHERE_MAX + 1];
     etl_rain_skip_value(rain_skip, sizeof(rain_skip));
-    const char *argv[48];
+    etl_rain_atmosphere_value(rain_atm, sizeof(rain_atm));
+    const char *argv[52];
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
     ARG3("+set", "fs_game", etl_fs_game->string);
@@ -447,6 +474,8 @@ static bool etl_start(const char *map)
     ARG3("+set", "com_maxfps", "500");
     ARG3("+set", "etl_rain", etl_rain->integer ? "1" : "0");     // RAIN
     ARG3("+set", "etl_rain_skip", rain_skip);
+    if (strcmp(rain_atm, ETE_RAIN_ATMOSPHERE))
+        ARG3("+set", "etl_rain_atmosphere", rain_atm);     // the default is the engine's own
 #undef ARG3
     if (online) {
         argv[argc++] = "+connect";
@@ -1407,9 +1436,20 @@ static void etl_quad_corner(r_quad_t *q, int k, const ete_poly_vert_t *v)
    still lights a faint line of pixels; the path tracer's sprites are hit by
    rays, which miss it. Its base is kept at least about a pixel wide at its
    distance, so the rain shows as streaks (never more than a stock client's
-   nearest drops). */
-static void etl_widen_drop(r_quad_t *q)
+   nearest drops).
+   Its opacity (etl_rain_alpha, 2026-12-20): the quad takes its first
+   corner's alpha, the tip's (100 of 255 at most), for the whole drop, where
+   the game's blends from the tip's to its base's (200 of 255), and the
+   picture's own alpha (gfx/misc/raindrop.tga, at most 105 of 255) is all at
+   the base end. Above 0: the base's alpha times etl_rain_alpha, for the
+   whole drop: 1 the game's at its base (twice today's), more for heavier
+   rain. Held to 2, which keeps the picture's alpha times it under 1. 0 = the
+   tip's, as before. */
+static void etl_widen_drop(r_quad_t *q, byte base_alpha)
 {
+    if (etl_rain_alpha->value > 0)
+        q->alpha = min(etl_rain_alpha->value * base_alpha / 255.0f, 2.0f);
+
     vec3_t mid, half;
     VectorAdd(q->corner[1], q->corner[2], mid);
     VectorScale(mid, 0.5f, mid);
@@ -1525,7 +1565,7 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
             etl_quad_corner(q, 2, &v[ix[t + 2]]);
             etl_quad_corner(q, 3, &v[ix[t + 2]]);
             if (etl.fx[fx].rain)
-                etl_widen_drop(q);
+                etl_widen_drop(q, v[ix[t + 1]].rgba[3]);
         }
         return;
     }
@@ -2393,6 +2433,9 @@ void CL_ETL_Init(void)
     etl_rain->changed = etl_rain_push;
     etl_rain_skip = Cvar_Get("etl_rain_skip", ETL_RAIN_SKIP_DEFAULT, 0);
     etl_rain_skip->changed = etl_rain_push;
+    etl_rain_atmosphere = Cvar_Get("etl_rain_atmosphere", ETE_RAIN_ATMOSPHERE, 0);
+    etl_rain_atmosphere->changed = etl_rain_push;
+    etl_rain_alpha = Cvar_Get("etl_rain_alpha", "0", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
