@@ -1846,6 +1846,47 @@ static bool corners_at_full_light(const q3load_t *L, int fv, int nv)
     return nv > 0;
 }
 
+/* ... AND A BLENDED DECAL WITH NO LIGHTMAP (map_et_own_light_decal, read as the
+   map loads; 1 by default, 0 = as before, 2026-12-20). A decal drawn by its stages
+   (BSP_Q3_DecalByStages: one image blended over a wall or floor by its alpha)
+   whose face the compiler lit at its corners ("surfaceparm nolightmap", lightmap
+   -3 or -2) and whose image takes those corners' colour (rgbGen vertex): the
+   game draws it as its picture x its corners' colours, four times over, as it
+   draws a cut-out (etlegacy tr_bsp.c R_ColorShiftLightingBytes, tr_shade.c
+   CGEN_VERTEX). It is neither a cut-out (BSP_Q3_OwnLight: alpha-tested only) nor
+   opaque (BSP_Q3_OwnLightOpaque), and with no lightmap A DECAL'S OWN LIGHT
+   (build_decal_light) passes it by too, so it was lit by the trace alone, which
+   no lightmap holds: etl_warbell's papers on the table in the house by the
+   church (textures/etl_decals/maps, lightmap -3, corners 14 to 47 of 255, the
+   same as the table's lightmap under them) came out 0.61 (the orange note) and
+   0.82 (the white sheet) of the game's light, where the table, held to its
+   lightmap, is 1.01 - and they did not change with pt_q3_lightmap 0, which takes
+   the table to 0.56 (review_day/fixes/q_left). 1 = such a decal keeps its
+   corners' light as a cut-out does. Not one that reads its corners' alpha, nor
+   one with a $lightmap stage, nor one that fades by its corners' alpha (that
+   alpha travels in the same place: bsp_mesh.c corner_fade). */
+static bool decal_own_light(const q3load_t *L, const q3shader_t *sh, int lightmapNum, int fv, int nv)
+{
+    static cvar_t *on;
+
+    if (!on)
+        on = Cvar_Get("map_et_own_light_decal", "1", 0);
+    if (!on->integer || (lightmapNum != -3 && lightmapNum != -2) || !BSP_Q3_DecalByStages(sh))
+        return false;
+    const q3stage_t *colour = &sh->stages[sh->diffuse_stage];
+    if (colour->rgbgen != Q3RGB_LIGHTING || colour->rgbgen_diffuse)
+        return false;
+    for (int i = 0; i < sh->num_stages; i++) {
+        const q3stage_t *st = &sh->stages[i];
+        if (st->lightmap || st->alphagen == Q3ALPHAGEN_VERTEX || st->alphagen == Q3ALPHAGEN_ONE_MINUS_VERTEX)
+            return false;
+    }
+    for (int k = 0; k < nv; k++)
+        if (L->verts[fv + k].color[3] != 255)
+            return false;
+    return true;
+}
+
 /* ... AND THE SKY PORTAL'S ROOM, LIT AT ITS CORNERS (map_et_own_light_portal,
    2026-12-19, read as the map loads; 1 by default, 0 = as before). An Enemy Territory sky
    portal (props_skyportal; vkpt cameras.c) is a closed room of the map the game
@@ -2073,7 +2114,7 @@ static void build_own_light(q3load_t *L)
     const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "1", 0)->integer > 0;
     const bool by_point = opaque > 0 && Cvar_Get("map_et_own_light_opaque_pointlight", "1", 0)->integer > 0;
     const bool moving = Cvar_Get("map_et_own_light_moving_lightmapped", "1", 0)->integer > 0;
-    int solid = 0, solid_corners = 0, moved = 0, moved_corners = 0;
+    int solid = 0, solid_corners = 0, moved = 0, moved_corners = 0, decals = 0, decal_corners = 0;
     vec3_t room_mins, room_maxs;
     const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
 
@@ -2097,6 +2138,9 @@ static void build_own_light(q3load_t *L)
             // (a face with a lightmap that moves: map_et_own_light_moving_lightmapped)
             moved++;
             moved_corners += nv;
+        } else if (decal_own_light(L, sh, n, fv, nv)) {
+            decals++;
+            decal_corners += nv;
         } else if (!BSP_Q3_OwnLight(sh, n)) {
             // (or a face of the sky portal's room the game lights by its corners: above)
             bool in_portal = room && portal_corner_lit(sh, n);
@@ -2151,9 +2195,12 @@ static void build_own_light(q3load_t *L)
             Com_Printf("  own light %s at %.0f %.0f %.0f: %.2f to %.2f over %d corners\n", name,
                        L->verts[fv].xyz[0], L->verts[fv].xyz[1], L->verts[fv].xyz[2], lo, hi, nv);
     }
-    if (surfaces > solid + in_room + moved)
-        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid - in_room - moved,
-                   corners - solid_corners - room_corners - moved_corners);
+    if (surfaces > solid + in_room + moved + decals)
+        Com_Printf("Enemy Territory map: %d cut-outs lit by the light at their corners (%d corners)\n", surfaces - solid - in_room - moved - decals,
+                   corners - solid_corners - room_corners - moved_corners - decal_corners);
+    if (decals)
+        Com_Printf("Enemy Territory map: %d blended decals with no lightmap lit by the light at their corners (%d corners, map_et_own_light_decal)\n",
+                   decals, decal_corners);
     if (moved)
         Com_Printf("Enemy Territory map: %d faces that move lit by the light at their corners, not their lightmap (%d corners, map_et_own_light_moving_lightmapped)\n",
                    moved, moved_corners);
