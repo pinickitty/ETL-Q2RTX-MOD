@@ -2428,14 +2428,14 @@ void CL_ETL_Init(void)
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
-    etl_rain_width = Cvar_Get("etl_rain_width", "1.2", 0);
+    etl_rain_width = Cvar_Get("etl_rain_width", "2", 0);
     etl_rain = Cvar_Get("etl_rain", "1", CVAR_ARCHIVE);
     etl_rain->changed = etl_rain_push;
     etl_rain_skip = Cvar_Get("etl_rain_skip", ETL_RAIN_SKIP_DEFAULT, 0);
     etl_rain_skip->changed = etl_rain_push;
     etl_rain_atmosphere = Cvar_Get("etl_rain_atmosphere", ETE_RAIN_ATMOSPHERE, 0);
     etl_rain_atmosphere->changed = etl_rain_push;
-    etl_rain_alpha = Cvar_Get("etl_rain_alpha", "0", 0);
+    etl_rain_alpha = Cvar_Get("etl_rain_alpha", "1.5", 0);
     Cmd_AddCommand("etl", CL_ETL_f);
     Cmd_AddCommand("etl_key", CL_ETL_Key_f);
     Cmd_AddCommand("etl_mouse", CL_ETL_Mouse_f);
