@@ -113,6 +113,7 @@ bool vkpt_get_window_gdi_device(char *out, size_t out_size)
 #include <assert.h>
 
 cvar_t *cvar_profiler = NULL;
+static cvar_t *cvar_pt_iqm_upload_none = NULL;
 cvar_t *cvar_profiler_samples = NULL;
 cvar_t *cvar_profiler_scale = NULL;
 cvar_t *cvar_hdr = NULL;
@@ -5793,6 +5794,18 @@ prepare_entities(EntityUploadInfo* upload_info)
 
 		vkpt_prep_backend->unmap_staging(VKPT_STAGING_IQM_MATRICES);
 	}
+	/* NO SKELETAL MODEL, NO IQM UPLOAD - pt_iqm_upload_none, default 0 (2026-12-20,
+	   the frame time of stiglitz_b1 and etl_warbell). With no IQM matrix this frame
+	   nothing above tells vertex_buffer.c how far the staging was written, and
+	   until something does (WHAT THE LIGHT AND IQM UPLOADS COPY) the whole
+	   IqmMatrixBuffer goes up every frame: 32768 matrices, 1.5 MB, over a bus that
+	   here is four lanes wide (PCIe 3.0 x4, ~3 GB/s) - about half a millisecond of
+	   the transfer the frame's tracing waits for, on ET maps, which have no IQM
+	   model at all. 1: "none written" is said, so the upload is what was ever
+	   written since the map began (nothing, on those maps); no shader reads a
+	   matrix that no instance this frame or the last points at. */
+	else if (cvar_pt_iqm_upload_none && cvar_pt_iqm_upload_none->integer)
+		vkpt_iqm_matrix_buffer_staged(0);
 
 	// Save the current model instances for the next frame
 	memcpy(model_instances_prev, instance_buffer->model_instances, sizeof(ModelInstance) * model_entity_id_count[entity_frame_num]);
@@ -9121,6 +9134,11 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 		VkCommandBuffer transfer_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_transfer);
 		VkCommandBuffer trace_cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
+		// pt_light_stats_clear_gfx 1: this frame's light counts zeroed here, ahead of
+		// every pass, instead of in the transfer (vertex_buffer.c, THE COUNTS ZEROED
+		// ON THE GRAPHICS QUEUE)
+		vkpt_light_stats_clear_graphics(trace_cmd_buf);
+
 		const VkClearColorValue emptyColor = {
 		.float32[0] = 0.0f,
 		.float32[1] = 0.0f,
@@ -11743,6 +11761,8 @@ vkpt_init_frontend(void)
 	Cvar_Get("pt_model_smooth_angle", "60", CVAR_ARCHIVE | CVAR_FILES);
 	cvar_profiler = Cvar_Get("profiler", "0", 0);
 	cvar_profiler_samples = Cvar_Get("profiler_samples", "60", CVAR_ARCHIVE);
+	// NO SKELETAL MODEL, NO IQM UPLOAD
+	cvar_pt_iqm_upload_none = Cvar_Get("pt_iqm_upload_none", "0", 0);
 	cvar_profiler_scale = Cvar_Get("profiler_scale", "0", CVAR_ARCHIVE);   // 0 = auto, as scr_scale
 	cvar_vsync = Cvar_Get("vid_vsync", "0", CVAR_ARCHIVE);
 	cvar_vsync->changed = NULL; // in case the GL renderer has set it

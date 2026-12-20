@@ -733,6 +733,11 @@ static struct {
 
 static void lcache_invalidate(void);
 static uint32_t lcache_staged_build(void);
+static void lshadow_untrust(void);
+// ONLY THE LIGHTS THAT CHANGED GO UP
+#define LSHADOW_GAP        8      // lights between two runs that are copied anyway
+#define LSHADOW_MAX_COPIES 512    // copy regions at most, else the regions whole
+static uint32_t lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBufferCopy *out, uint32_t max_out);
 
 static void reset_upload_ranges(void)
 {
@@ -742,6 +747,8 @@ static void reset_upload_ranges(void)
 	upload_ranges.iqm_full_pending = true;
 	// new staging buffers or a new map: the kept light lists are void (THE LIGHT LISTS ARE KEPT)
 	lcache_invalidate();
+	// ... and so is the copy of the device's light_polys (ONLY THE LIGHTS THAT CHANGED GO UP)
+	lshadow_untrust();
 }
 
 static inline bool upload_ranges_enabled(void)
@@ -839,6 +846,8 @@ vkpt_iqm_matrix_buffer_staged(uint32_t num_matrices)
 	upload_ranges.iqm_tracked = true;
 }
 
+static void light_stats_clear(VkCommandBuffer cmd_buf, bool graphics);
+
 VkResult
 vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf)
 {
@@ -849,23 +858,78 @@ vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf)
 	barrier_before_shared_upload(cmd_buf, qvk.buf_light.buffer, sizeof(LightBuffer));
 
 	uint64_t offsets[VKPT_LIGHT_UPLOAD_REGIONS], sizes[VKPT_LIGHT_UPLOAD_REGIONS];
-	const uint32_t num_regions = vkpt_light_upload_regions(offsets, sizes);
-	VkBufferCopy regions[VKPT_LIGHT_UPLOAD_REGIONS];
-	for (uint32_t i = 0; i < num_regions; i++)
-		regions[i] = (VkBufferCopy){ offsets[i], offsets[i], sizes[i] };
+	uint32_t num_regions = vkpt_light_upload_regions(offsets, sizes);
+	static VkBufferCopy regions[LSHADOW_MAX_COPIES];
+	// ONLY THE LIGHTS THAT CHANGED GO UP: light_polys as the marked lights' runs
+	const uint32_t changed = lshadow_regions(offsets, sizes, num_regions, regions, LSHADOW_MAX_COPIES);
+	if (changed)
+		num_regions = changed;
+	else
+		for (uint32_t i = 0; i < num_regions; i++)
+			regions[i] = (VkBufferCopy){ offsets[i], offsets[i], sizes[i] };
 
-	vkCmdCopyBuffer(cmd_buf, staging->buffer, qvk.buf_light.buffer, num_regions, regions);
+	if (num_regions)
+		vkCmdCopyBuffer(cmd_buf, staging->buffer, qvk.buf_light.buffer, num_regions, regions);
 
 	// this frame's counts start from zero; the header (THE LIGHT STATISTICS' LAYOUT) stays
-	int buffer_idx = qvk.frame_counter % 3;
-	const VkDeviceSize stats_header_bytes = (VkDeviceSize)light_stats_header_words * sizeof(uint32_t);
-	if (qvk.buf_light_stats[buffer_idx].buffer && qvk.buf_light_stats[buffer_idx].size > stats_header_bytes)
-	{
-		vkCmdFillBuffer(cmd_buf, qvk.buf_light_stats[buffer_idx].buffer, stats_header_bytes,
-		                qvk.buf_light_stats[buffer_idx].size - stats_header_bytes, 0);
-	}
+	if (!vkpt_light_stats_clear_on_graphics())
+		light_stats_clear(cmd_buf, false);
 
 	return VK_SUCCESS;
+}
+
+/* THE COUNTS ZEROED ON THE GRAPHICS QUEUE - pt_light_stats_clear_gfx, default 0
+   (2026-12-20, the frame time of stiglitz_b1 and etl_warbell). The counts are one
+   slot of 12 words per entry of the static cluster light lists: 2.2 million entries
+   on stiglitz_b1 (105 MB), 3.5 million on etl_warbell (170 MB), zeroed every frame.
+   On the transfer queue (the copy engine, ~25-35 GB/s for a fill) that took 4.8
+   and 5.6 ms (the profiler's UPLOAD_LIGHTS), and it is not hidden: the transfer
+   waits for the previous frame's tracing and this frame's tracing waits for the
+   transfer, so the whole fill sits between two frames' work. On the graphics queue
+   the same fill runs at the GPU's memory speed. Same buffer, same bytes, same zero:
+   the counts the shaders see are the same, so the picture is the same.
+   1: the fill is left out of the transfer and vkpt_light_stats_clear_graphics puts
+   it at the head of the frame's first graphics command buffer, ahead of every pass;
+   a barrier orders it after the passes of three frames ago that last used this
+   buffer, and one makes this frame's passes wait for it. */
+static cvar_t *cvar_pt_light_stats_clear_gfx = NULL;
+
+bool
+vkpt_light_stats_clear_on_graphics(void)
+{
+	return cvar_pt_light_stats_clear_gfx && cvar_pt_light_stats_clear_gfx->integer != 0;
+}
+
+static void
+light_stats_clear(VkCommandBuffer cmd_buf, bool graphics)
+{
+	int buffer_idx = qvk.frame_counter % 3;
+	const VkDeviceSize stats_header_bytes = (VkDeviceSize)light_stats_header_words * sizeof(uint32_t);
+	const BufferResource_t *b = qvk.buf_light_stats + buffer_idx;
+	if (!b->buffer || b->size <= stats_header_bytes)
+		return;
+	if (graphics)
+	{
+		BUFFER_BARRIER(cmd_buf,
+			.buffer = b->buffer, .offset = 0, .size = VK_WHOLE_SIZE,
+			.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT);
+	}
+	vkCmdFillBuffer(cmd_buf, b->buffer, stats_header_bytes, b->size - stats_header_bytes, 0);
+	if (graphics)
+	{
+		BUFFER_BARRIER(cmd_buf,
+			.buffer = b->buffer, .offset = 0, .size = VK_WHOLE_SIZE,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+}
+
+void
+vkpt_light_stats_clear_graphics(VkCommandBuffer cmd_buf)
+{
+	if (vkpt_light_stats_clear_on_graphics())
+		light_stats_clear(cmd_buf, true);
 }
 
 // Up to the high-water mark - see WHAT THE LIGHT AND IQM UPLOADS COPY. Zero
@@ -1784,6 +1848,140 @@ copy_light(light_poly_t* light, float* vblight, const float* sky_radiance)
 	}
 }
 
+// pt_light_copy_local (THE LIGHTS WORKED OUT IN CACHED MEMORY): the light into a
+// local block, then that block to the staging buffer at once
+static cvar_t *cvar_pt_light_copy_local = NULL;
+
+/* ONLY THE LIGHTS THAT CHANGED GO UP - pt_light_upload_changed, default 0
+   (2026-12-20). light_polys went up whole to the mark every frame: 22970 lights
+   x 112 bytes = 2.6 MB on stiglitz_b1, over a bus four lanes wide here (PCIe 3.0
+   x4), in the transfer the frame's tracing waits for. Most of them - the world's
+   lamps, stiglitz_b1's 16048 light shafts - are the same bytes frame after frame.
+   With pt_light_copy_local 1 each light is worked out in cached memory anyway, so
+   it is compared there with what the device was last given (lshadow, a copy of
+   the device's light_polys kept on the CPU) and marked when it differs; the
+   upload (vkpt_light_buffer_upload_staging) then copies the marked lights' runs
+   of light_polys instead of the whole of it, and everything else as before.
+   The device's light_polys still end up byte for byte what this frame wrote.
+   Why that holds: the device buffer is one, and every light written this frame
+   is either marked - copied from this frame's staging - or equal to the copy the
+   device already has. lshadow is only trusted while every write of light_polys
+   goes through here: the light buffers made again, a new map (reset_upload_ranges),
+   the switch off for a frame or the model-only path (no world) make it untrusted,
+   and the next tracked frame marks every light it writes. */
+static cvar_t *cvar_pt_light_upload_changed = NULL;
+static struct {
+	float    polys[MAX_LIGHT_POLYS][LIGHT_POLY_VEC4S * 4];   // what the device holds
+	uint32_t dirty[MAX_LIGHT_POLYS / 32];
+	bool     trusted;       // polys is the device's, for every light written since
+	bool     tracking;      // this frame's lights are compared (set by the writer)
+	bool     resync;        // this frame marks every light it writes
+} lshadow;
+
+static void lshadow_untrust(void)
+{
+	lshadow.trusted = false;
+}
+
+static inline void
+copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky_radiance, bool local)
+{
+	float* vblight = *(lbo->light_polys + index * LIGHT_POLY_VEC4S);
+	if (!local)
+	{
+		copy_light(light, vblight, sky_radiance);
+		return;
+	}
+	float block[LIGHT_POLY_VEC4S * 4];
+	copy_light(light, block, sky_radiance);
+	memcpy(vblight, block, sizeof(block));
+	if (lshadow.tracking && index >= 0 && index < MAX_LIGHT_POLYS)
+	{
+		if (lshadow.resync || memcmp(lshadow.polys[index], block, sizeof(block)) != 0)
+		{
+			memcpy(lshadow.polys[index], block, sizeof(block));
+			lshadow.dirty[index >> 5] |= 1u << (index & 31);
+		}
+	}
+}
+
+/* The upload's regions with light_polys cut down to the marked lights' runs
+   (ONLY THE LIGHTS THAT CHANGED GO UP); 0 = copy the regions as they are. Two
+   runs closer than LSHADOW_GAP lights go as one. The marks are used up. */
+static uint32_t
+lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBufferCopy *out, uint32_t max_out)
+{
+	const bool on = cvar_pt_light_upload_changed && cvar_pt_light_upload_changed->integer != 0;
+	const bool usable = on && lshadow.trusted
+		// a whole upload (new buffers or map, pt_upload_ranges 0) is left whole
+		&& !(n == 1 && offsets[0] == 0 && sizes[0] == sizeof(LightBuffer));
+	uint32_t count = 0;
+	if (usable)
+	{
+		const uint64_t p0 = offsetof(LightBuffer, light_polys);
+		const uint64_t stride = sizeof(float) * LIGHT_POLY_VEC4S * 4;
+		const uint64_t p1 = p0 + (uint64_t)MAX_LIGHT_POLYS * stride;
+		for (uint32_t r = 0; r < n && count != UINT32_MAX; r++)
+		{
+			const uint64_t a = offsets[r], b = offsets[r] + sizes[r];
+			// before light_polys
+			if (a < p0)
+			{
+				if (count == max_out) { count = UINT32_MAX; break; }
+				out[count++] = (VkBufferCopy){ a, a, min(b, p0) - a };
+			}
+			// the marked lights inside [a, b)
+			if (b > p0 && a < p1)
+			{
+				const uint32_t first = (uint32_t)((max(a, p0) - p0) / stride);
+				const uint32_t last = (uint32_t)((min(b, p1) - p0 + stride - 1) / stride);   // exclusive
+				uint32_t i = first;
+				while (i < last)
+				{
+					if (!(lshadow.dirty[i >> 5] & (1u << (i & 31))))
+					{
+						// skip a clear word at once
+						if ((i & 31) == 0 && lshadow.dirty[i >> 5] == 0) { i += 32; continue; }
+						i++;
+						continue;
+					}
+					uint32_t j = i + 1, gap = 0;
+					while (j < last && gap < LSHADOW_GAP)
+					{
+						if (lshadow.dirty[j >> 5] & (1u << (j & 31)))
+							gap = 0;
+						else
+							gap++;
+						j++;
+					}
+					const uint32_t end = j - gap;   // past the run's last marked light
+					uint64_t ra = max(p0 + (uint64_t)i * stride, a);
+					uint64_t rb = min(p0 + (uint64_t)end * stride, min(b, p1));
+					if (rb > ra)
+					{
+						if (count == max_out) { count = UINT32_MAX; break; }
+						out[count++] = (VkBufferCopy){ ra, ra, rb - ra };
+					}
+					i = j;
+				}
+			}
+			// after light_polys
+			if (count != UINT32_MAX && b > p1)
+			{
+				const uint64_t ra = max(a, p1);
+				if (count == max_out) { count = UINT32_MAX; break; }
+				out[count++] = (VkBufferCopy){ ra, ra, b - ra };
+			}
+		}
+		if (count == UINT32_MAX)
+			count = 0;   // too many runs: the regions as they are
+		else if (count == 0)
+			count = UINT32_MAX;   // nothing at all to copy (never with the always-copied tail)
+	}
+	memset(lshadow.dirty, 0, sizeof(lshadow.dirty));
+	return count == UINT32_MAX ? 0 : count;
+}
+
 /* THE GLOW PASS (issue #31, 2026-11-24). copy_light worked every moving Quake III
    glow out on the main thread, light by light: on q3dm0, some 3,300 triangles of
    moving glow at up to 16 samples each through every stage, every frame, where
@@ -2065,18 +2263,31 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		}
 
 		CPUPROF_DETAIL_BEGIN(LIGHT_COPY);
+		/* THE LIGHTS WORKED OUT IN CACHED MEMORY - pt_light_copy_local, default 0
+		   (2026-12-20, stiglitz_b1's frame time). copy_light reads back what it has
+		   just written (the per-texel light's colour, stained glass's scatter), and
+		   lbo is the staging buffer: memory the CPU writes through a write-combining
+		   mapping, where every read waits on the bus. 16048 light-shaft lights each
+		   read three floats back on stiglitz_b1 - "light copy" 5.3 ms of the CPU's
+		   frame, against 0.5 ms on etl_warbell's 22537 lights. 1: each light is
+		   worked out in a local block of LIGHT_POLY_VEC4S vec4s (copy_light writes
+		   all of them) and that block is copied to the staging whole: the same bytes. */
+		const bool copy_local = cvar_pt_light_copy_local && cvar_pt_light_copy_local->integer != 0;
+		// ONLY THE LIGHTS THAT CHANGED GO UP: compared only when worked out locally
+		lshadow.tracking = copy_local && cvar_pt_light_upload_changed && cvar_pt_light_upload_changed->integer != 0;
+		lshadow.resync = lshadow.tracking && !lshadow.trusted;
+		if (!lshadow.tracking)
+			lshadow_untrust();
 		for (int nlight = 0; nlight < bsp_mesh->num_light_polys && nlight < MAX_LIGHT_POLYS; nlight++)
 		{
 			light_poly_t* light = bsp_mesh->light_polys + nlight;
-			float* vblight = *(lbo->light_polys + nlight * LIGHT_POLY_VEC4S);
-			copy_light(light, vblight, sky_radiance);
+			copy_light_to(light, lbo, nlight, sky_radiance, copy_local);
 		}
 
 		for (int nlight = 0; nlight < num_model_lights && nlight + model_light_offset < MAX_LIGHT_POLYS; nlight++)
 		{
 			light_poly_t* light = transformed_model_lights + nlight;
-			float* vblight = *(lbo->light_polys + (nlight + model_light_offset) * LIGHT_POLY_VEC4S);
-			copy_light(light, vblight, sky_radiance);
+			copy_light_to(light, lbo, nlight + model_light_offset, sky_radiance, copy_local);
 		}
 
 		// The fog-only lights live at the top of light_polys, and their lists
@@ -2087,8 +2298,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		{
 			for (int nlight = 0; nlight < bsp_mesh->num_fog_light_polys; nlight++)
 			{
-				float* vblight = *(lbo->light_polys + (fog_base + nlight) * LIGHT_POLY_VEC4S);
-				copy_light(bsp_mesh->fog_light_polys + nlight, vblight, sky_radiance);
+				copy_light_to(bsp_mesh->fog_light_polys + nlight, lbo, fog_base + nlight, sky_radiance, copy_local);
 			}
 			memcpy(lbo->fog_light_list_offsets, bsp_mesh->fog_cluster_light_offsets, sizeof(uint32_t) * (bsp_mesh->num_clusters + 1));
 			memcpy(lbo->fog_light_list_lights, bsp_mesh->fog_cluster_lights, sizeof(uint32_t) * bsp_mesh->num_fog_cluster_lights);
@@ -2098,6 +2308,9 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		{
 			memset(lbo->fog_light_list_offsets, 0, sizeof(uint32_t) * (bsp_mesh->num_clusters + 1));
 		}
+		if (lshadow.tracking)
+			lshadow.trusted = true;
+		lshadow.tracking = false;
 		CPUPROF_DETAIL_END(LIGHT_COPY);
 
 		const int copied_bsp = min(bsp_mesh->num_light_polys, MAX_LIGHT_POLYS);
@@ -2127,6 +2340,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 			float* vblight = *(lbo->light_polys + nlight * LIGHT_POLY_VEC4S);
 			copy_light(transformed_model_lights + nlight, vblight, sky_radiance);
 			lbo->light_list_lights[nlight] = nlight;
+			lshadow_untrust();   // ONLY THE LIGHTS THAT CHANGED GO UP: written untracked
 		}
 		lists_written = (uint32_t)max(n, 0);
 		polys_written = (uint32_t)max(n, 0);
@@ -3124,6 +3338,13 @@ vkpt_vertex_buffer_init_cvars(void)
 	// A/B for the ranged light/IQM uploads (and the instance buffer's, which
 	// uniform_buffer.c fetches under the same name).
 	cvar_pt_upload_ranges = Cvar_Get("pt_upload_ranges", "1", 0);
+
+	// THE COUNTS ZEROED ON THE GRAPHICS QUEUE
+	cvar_pt_light_stats_clear_gfx = Cvar_Get("pt_light_stats_clear_gfx", "0", 0);
+	// THE LIGHTS WORKED OUT IN CACHED MEMORY
+	cvar_pt_light_copy_local = Cvar_Get("pt_light_copy_local", "0", 0);
+	// ONLY THE LIGHTS THAT CHANGED GO UP (needs pt_light_copy_local 1)
+	cvar_pt_light_upload_changed = Cvar_Get("pt_light_upload_changed", "0", 0);
 
 	// see the block comment on these at the top of the file
 	// defaults must match mapfog.c's (CL_InitMapFog)

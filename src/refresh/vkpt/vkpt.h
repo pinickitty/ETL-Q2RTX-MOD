@@ -1244,6 +1244,8 @@ void vkpt_caustics_build(LightBuffer *lbo, bool render_world, const bsp_mesh_t *
 bool vkpt_caustics_frame(uint32_t *num_photons);
 bool vkpt_caustics_material(const struct pbr_material_s *mat);
 VkResult vkpt_light_buffer_upload_staging(VkCommandBuffer cmd_buf);
+bool vkpt_light_stats_clear_on_graphics(void);
+void vkpt_light_stats_clear_graphics(VkCommandBuffer cmd_buf);
 VkResult vkpt_light_buffers_create(bsp_mesh_t *bsp_mesh);
 VkResult vkpt_light_buffers_destroy(void);
 // the light statistics buffers' layout (shader/constants.h; both renderers): their
