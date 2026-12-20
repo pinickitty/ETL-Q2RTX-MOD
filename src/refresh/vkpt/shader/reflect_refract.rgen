@@ -120,6 +120,8 @@ main()
 	if (pt_tile_launch_none())   // the whole group: the condition is its group ID's
 		return;
 #endif
+	if (PT_LAUNCH_PAST_FIELD())   // global_ubo.h pt_launch_field_guard
+		return;
 
 	ivec2 ipos = ivec2(rt_LaunchID.xy);
 

@@ -162,6 +162,12 @@ bool pt_tile_launch_none() { return pt_tile_launch_id.x == PT_TILE_NO_LAUNCH; }
 #define GLOBAL_UBO_DESC_SET_IDX 1
 #include "global_ubo.h"
 
+// A LAUNCH PAST ITS FIELD WRITES NOTHING (global_ubo.h pt_launch_field_guard): a thread of
+// the last column of 8 x 8 groups past field 0's width would write into field 1's first
+// columns (it lies beside field 0, at x = pt_field_offset). Read after the launch ID is set.
+#define PT_LAUNCH_PAST_FIELD() (global_ubo.pt_launch_field_guard != 0 \
+	&& (rt_LaunchID.x >= uint(global_ubo.pt_field_offset) || rt_LaunchID.y >= uint(global_ubo.height)))
+
 
 layout (push_constant) uniform push_constant_block {
    int gpu_index;

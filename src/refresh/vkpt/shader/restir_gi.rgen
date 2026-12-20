@@ -975,6 +975,8 @@ main()
 	if (pt_tile_launch_none())
 		return;
 #endif
+	if (PT_LAUNCH_PAST_FIELD())   // global_ubo.h pt_launch_field_guard
+		return;
 
 	if(!restir_gi_enabled())
 		return;
