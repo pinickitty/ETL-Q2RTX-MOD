@@ -1192,7 +1192,7 @@ static bool validate_patch(const q3dsurface_t *s, int numverts)
 static bool dark_decal_left_out(const q3load_t *L, int shader);
 
 /* A CURVE LIT AT ITS CORNERS (map_et_own_light_curves, 2026-12-20, read as the
-   map loads with map_et_own_light_opaque; 0 by default = none, as before). A
+   map loads with map_et_own_light_opaque; 1 by default, 0 = none, as before). A
    patch the compiler lit at its control points (lightmap -3 or -2) is drawn by
    the game as its picture x those points' colours, carried across the curve as
    its points are (etlegacy tr_curve.c LerpDrawVert), and was lit here by the
@@ -1206,7 +1206,7 @@ static bool dark_decal_left_out(const q3load_t *L, int shader);
 static bool curve_own_light(const q3load_t *L, const q3dsurface_t *s, int shader)
 {
     if (LittleLong(L->header->version) != ET_BSPVERSION || !Cvar_Get("map_et_own_light", "1", 0)->integer ||
-        Cvar_Get("map_et_own_light_opaque", "1", 0)->integer <= 0 || Cvar_Get("map_et_own_light_curves", "0", 0)->integer <= 0)
+        Cvar_Get("map_et_own_light_opaque", "1", 0)->integer <= 0 || Cvar_Get("map_et_own_light_curves", "1", 0)->integer <= 0)
         return false;
     if (shader < 0 || shader >= L->numshaders)
         return false;
@@ -1986,7 +1986,7 @@ static bool portal_corner_lit(const q3shader_t *sh, int lightmapNum)
    too, but they are cut-outs, lit by their corners already; a model drawn on
    both sides would come out near 0 as well). */
 /* ... OR A LARGE ONE THE COMPILER LIT AS POINTS (map_et_own_light_opaque_pointlight,
-   2026-12-20, read as the map loads with map_et_own_light_opaque; 0 by default =
+   2026-12-20, read as the map loads with map_et_own_light_opaque; 1 by default, 0 =
    none, as before). "surfaceparm pointlight" tells the compiler to light a
    model's corners by tracing the map's lights to each of them, its sun's shadows
    with them, and the game shows the model by those corners alone. oasis's pool
@@ -2033,7 +2033,7 @@ static float corner_normals_agree(const q3load_t *L, const q3dsurface_t *s)
 }
 
 /* ... AND A FACE WITH A LIGHTMAP THAT MOVES (map_et_own_light_moving_lightmapped,
-   2026-12-20, read as the map loads; 0 by default = left out, as before). A face
+   2026-12-20, read as the map loads; 1 by default, 0 = left out, as before). A face
    whose shader moves it (deformVertexes wave, bulge or move) is drawn as a model
    (vkpt q3deform.c), and a model has no place on the lightmap pages
    (bsp_mesh.c THE LIGHTMAPS THEMSELVES): such a face was lit by the trace, held
@@ -2071,8 +2071,8 @@ static void build_own_light(q3load_t *L)
     const float opaque_size = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_size", "192", 0)->value : 0.0f;
     const float opaque_bent = opaque > 0 ? Cvar_Get("map_et_own_light_opaque_bent", "0.42", 0)->value : 0.0f;
     const bool flat_full = opaque > 0 && Cvar_Get("map_et_own_light_flat_full", "1", 0)->integer > 0;
-    const bool by_point = opaque > 0 && Cvar_Get("map_et_own_light_opaque_pointlight", "0", 0)->integer > 0;
-    const bool moving = Cvar_Get("map_et_own_light_moving_lightmapped", "0", 0)->integer > 0;
+    const bool by_point = opaque > 0 && Cvar_Get("map_et_own_light_opaque_pointlight", "1", 0)->integer > 0;
+    const bool moving = Cvar_Get("map_et_own_light_moving_lightmapped", "1", 0)->integer > 0;
     int solid = 0, solid_corners = 0, moved = 0, moved_corners = 0;
     vec3_t room_mins, room_maxs;
     const bool room = Cvar_Get("map_et_own_light_portal", "1", 0)->integer > 0 && portal_room_bounds(L, room_mins, room_maxs);
