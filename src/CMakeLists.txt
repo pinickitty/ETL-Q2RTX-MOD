@@ -531,6 +531,7 @@ set(SRC_SHADERS
 	refresh/vkpt/shader/froxel_spatial.comp
 	refresh/vkpt/shader/froxel_scatter.comp
 	refresh/vkpt/shader/froxel_integrate.comp
+	refresh/vkpt/shader/froxel_integrate_wide.comp
 	refresh/vkpt/shader/sky_exposure_bake.comp
 	refresh/vkpt/shader/sound_trace.comp
 	refresh/vkpt/shader/sound_diffract.comp

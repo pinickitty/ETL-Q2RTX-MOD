@@ -31,6 +31,12 @@ int vkpt_froxel_grid[3] = { FROXEL_GRID_DEFAULT_X, FROXEL_GRID_DEFAULT_Y, FROXEL
 static cvar_t *cvar_pt_fog_froxel_grid;
 static cvar_t *cvar_pt_fog_froxel_slices;
 
+/* pt_fog_integrate_wide (default 0 = as before): the froxel integrate pass with its
+   per-cell 27-tap blur spread over 8 threads per column instead of 1
+   (froxel_integrate_wide.comp; the end of froxel_integrate.glsl). The same values in
+   the same order - only the latency of 3456 imageLoads per thread is hidden. */
+static cvar_t *cvar_pt_fog_integrate_wide;
+
 static const uint32_t THREAD_GROUP_SIZE = 16;
 static const uint32_t FILTER_THREAD_GROUP_SIZE = 16;
 
@@ -65,7 +71,7 @@ typedef struct {
 
 struct
 {
-	VkPipeline pipelines[7];
+	VkPipeline pipelines[8];
 	VkPipelineLayout pipeline_layout;
 	VkDescriptorSetLayout descriptor_set_layout;
 
@@ -181,6 +187,7 @@ enum {
 	GOD_RAYS_PIPELINE_FROXEL_RESERVOIR,
 	GOD_RAYS_PIPELINE_FROXEL_SPATIAL,
 	GOD_RAYS_PIPELINE_SKY_EXPOSURE_BAKE,
+	GOD_RAYS_PIPELINE_FROXEL_INTEGRATE_WIDE,   // pt_fog_integrate_wide
 };
 
 // Smallest voxel edge, so a small map does not get a needlessly fine grid.
@@ -228,6 +235,7 @@ void vkpt_god_rays_init_cvars(void)
 	   but not less noise). Cost and VRAM scale with the cell count. */
 	cvar_pt_fog_froxel_grid = Cvar_Get("pt_fog_froxel_grid", "1", CVAR_ARCHIVE);
 	cvar_pt_fog_froxel_slices = Cvar_Get("pt_fog_froxel_slices", va("%d", FROXEL_GRID_DEFAULT_Z), CVAR_ARCHIVE);
+	cvar_pt_fog_integrate_wide = Cvar_Get("pt_fog_integrate_wide", "0", 0);
 }
 
 // The size pt_fog_froxel_grid (x and y, scaling the defaults) and
@@ -951,8 +959,12 @@ void vkpt_record_froxel_shading(VkCommandBuffer command_buffer)
 	// --- integrate: the prefix sum along z ---
 	BEGIN_PERF_MARKER(command_buffer, PROFILER_FOG_FROXEL_INTEGRATE);
 
+	// pt_fog_integrate_wide: the same grid of 8x8-column groups, each 8 threads deep
+	const bool integrate_wide = cvar_pt_fog_integrate_wide && cvar_pt_fog_integrate_wide->integer
+		&& god_rays.pipelines[GOD_RAYS_PIPELINE_FROXEL_INTEGRATE_WIDE];
 	vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-		god_rays.pipelines[GOD_RAYS_PIPELINE_FROXEL_INTEGRATE]);
+		god_rays.pipelines[integrate_wide ? GOD_RAYS_PIPELINE_FROXEL_INTEGRATE_WIDE
+		                                  : GOD_RAYS_PIPELINE_FROXEL_INTEGRATE]);
 
 	group_num_x = (FROXEL_GRID_X + FROXEL_INT_GROUP_X - 1) / FROXEL_INT_GROUP_X;
 	group_num_y = (FROXEL_GRID_Y + FROXEL_INT_GROUP_Y - 1) / FROXEL_INT_GROUP_Y;
@@ -1280,7 +1292,14 @@ static void create_pipelines(void)
 		.pName = "main"
 	};
 
-	const VkComputePipelineCreateInfo pipeline_create_infos[7] = {
+	const VkPipelineShaderStageCreateInfo froxel_integrate_wide_shader = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+		.stage = VK_SHADER_STAGE_COMPUTE_BIT,
+		.module = qvk.shader_modules[QVK_MOD_FROXEL_INTEGRATE_WIDE_COMP],
+		.pName = "main"
+	};
+
+	const VkComputePipelineCreateInfo pipeline_create_infos[8] = {
 		{
 			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 			.stage = shader,
@@ -1317,6 +1336,11 @@ static void create_pipelines(void)
 		{
 			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 			.stage = sky_exposure_bake_shader,
+			.layout = god_rays.pipeline_layout
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+			.stage = froxel_integrate_wide_shader,
 			.layout = god_rays.pipeline_layout
 		},
 	};

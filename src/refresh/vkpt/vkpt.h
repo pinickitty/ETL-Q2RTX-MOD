@@ -109,6 +109,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	SHADER_MODULE_DO(QVK_MOD_FROXEL_SPATIAL_COMP)                    \
 	SHADER_MODULE_DO(QVK_MOD_FROXEL_SCATTER_COMP)                    \
 	SHADER_MODULE_DO(QVK_MOD_FROXEL_INTEGRATE_COMP)                  \
+	SHADER_MODULE_DO(QVK_MOD_FROXEL_INTEGRATE_WIDE_COMP)             \
 	SHADER_MODULE_DO(QVK_MOD_SKY_EXPOSURE_BAKE_COMP)                 \
 	SHADER_MODULE_DO(QVK_MOD_SHADOW_MAP_VERT)                        \
 	SHADER_MODULE_DO(QVK_MOD_COMPOSITING_COMP)                       \

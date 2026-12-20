@@ -338,6 +338,34 @@ void main()
 	// a leg in water, slime or lava marches no Quake III fog brush (fog_q3.glsl)
 	q3_fog_leg_in_liquid = q3_fog_medium_is_liquid(medium);
 
+	/* pt_god_rays_sun_skip (global_ubo.h): a march in air with only the sun to scatter,
+	   while the sun's share is scaled to nothing (fog_sun_scale() 0: Enemy Territory's
+	   maps/et.cfg sets pt_fog_scale_sun 0, so everything the lit loop below gathers is
+	   multiplied by 0 at its end), takes the unlit branch below - the same steps and
+	   what dims the picture behind the fog, nothing scattered; with nothing along the
+	   ray that could dim it, not even the steps: the result such a march ends with, at
+	   once. With any other scale (a map that sets pt_fog_scale_sun, or the classic god
+	   rays while the eye is under water: gr_intensity) the march is as before. */
+	if (global_ubo.pt_god_rays_sun_skip != 0.0 && !fog_lights && medium == MEDIUM_NONE
+	    && fog_sun_scale() == 0.0)
+	{
+		if (!fog_medium && !q3_fog_present())
+		{
+			// 0 scattered, transmittance 1: a later pass keeps the first pass's column
+			// at its share and its transmittance, as the end of main does
+			vec4 result = vec4(0, 0, 0, 1);
+			if (push.pass_index != 0)
+			{
+				result = imageLoad(IMG_GODRAYS_INTERMEDIATE, ivec2(gl_GlobalInvocationID.xy));
+				result.rgb *= shared_column_weight;
+			}
+			imageStore(IMG_GODRAYS_INTERMEDIATE, ivec2(gl_GlobalInvocationID.xy), result);
+			return;
+		}
+		sparse_lit = false;
+		sparse_weight = 0.0;
+	}
+
 	vec3 direction = texelFetch(TEX_PT_VIEW_DIRECTION, sourcePixelPos.xy, 0).xyz;
 
 	// The light set for this ray. Written by the primary ray pass, which runs

@@ -1876,6 +1876,7 @@ static struct {
 	bool     trusted;       // polys is the device's, for every light written since
 	bool     tracking;      // this frame's lights are compared (set by the writer)
 	bool     resync;        // this frame marks every light it writes
+	bool     shared;        // several threads mark at once (pt_light_copy_threads)
 } lshadow;
 
 static void lshadow_untrust(void)
@@ -1900,7 +1901,10 @@ copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky
 		if (lshadow.resync || memcmp(lshadow.polys[index], block, sizeof(block)) != 0)
 		{
 			memcpy(lshadow.polys[index], block, sizeof(block));
-			lshadow.dirty[index >> 5] |= 1u << (index & 31);
+			if (lshadow.shared)   // pt_light_copy_threads: 32 lights share a word
+				__atomic_fetch_or(&lshadow.dirty[index >> 5], 1u << (index & 31), __ATOMIC_RELAXED);
+			else
+				lshadow.dirty[index >> 5] |= 1u << (index & 31);
 		}
 	}
 }
@@ -1980,6 +1984,88 @@ lshadow_regions(const uint64_t *offsets, const uint64_t *sizes, uint32_t n, VkBu
 	}
 	memset(lshadow.dirty, 0, sizeof(lshadow.dirty));
 	return count == UINT32_MAX ? 0 : count;
+}
+
+/* THE LIGHT COPY ON THE RENDERER'S WORKERS - pt_light_copy_threads, default 0
+   (2026-12-20, perf2: the CPU's frame at the stream's settings; needs
+   pt_light_copy_local). Each light is worked out in its own local block and copied
+   to its own slot of the staging buffer and of lshadow: nothing one light does
+   touches another's, so the lights go in runs of LCOPY_JOB_LIGHTS across jobs.c's
+   workers (the glow pass's pool). The one exception stays on the main thread: a
+   Quake III glow the glow pass did not work out this frame, which q3_glow_color
+   evaluates inline through the program's shared set-up (vkpt_q3_light_glow) - the
+   workers skip such a light and it is copied after them, in index order, as
+   before. lshadow's marks (32 lights to a word) are set atomically meanwhile. The
+   same bytes for every light; only which thread writes them changes. */
+#define LCOPY_JOB_LIGHTS 256
+static cvar_t *cvar_pt_light_copy_threads = NULL;
+static struct {
+	light_poly_t *lights[3];
+	int           count[3], base[3], first_job[4];
+	int           nranges;
+	LightBuffer  *lbo;
+	const float  *sky_radiance;
+	uint8_t       main_only[MAX_LIGHT_POLYS];   // left for the main thread, by slot
+} lcopy;
+
+// q3_glow_color's own tests, in its order: true where it would call vkpt_q3_light_glow
+static bool
+copy_light_glows_inline(const light_poly_t* light)
+{
+	if (light->color[0] < 0.f)
+		return false;   // the sky: copy_light never asks for a glow
+	if (!light->material || !light->material->q3_program || !light->q3_glow || light->type != DYNLIGHT_POLYGON)
+		return false;
+	if (light->q3_glow_frame == glow_frame)
+		return false;
+	const uint32_t key = vkpt_q3_program_key(light->material);
+	return !(key && light->q3_glow_key == key);
+}
+
+static void
+lcopy_job(void* ctx, int job)
+{
+	(void)ctx;
+	int r = 0;
+	while (r + 1 < lcopy.nranges && job >= lcopy.first_job[r + 1])
+		r++;
+	const int begin = (job - lcopy.first_job[r]) * LCOPY_JOB_LIGHTS;
+	const int end = min(lcopy.count[r], begin + LCOPY_JOB_LIGHTS);
+	for (int i = begin; i < end; i++)
+	{
+		light_poly_t* light = lcopy.lights[r] + i;
+		const int slot = lcopy.base[r] + i;
+		if (copy_light_glows_inline(light))
+		{
+			lcopy.main_only[slot] = 1;
+			continue;
+		}
+		copy_light_to(light, lcopy.lbo, slot, lcopy.sky_radiance, true);
+	}
+}
+
+// the runs in lcopy (light_polys from base[r]), on the workers, then the main thread's share
+static void
+lcopy_run(LightBuffer* lbo, const float* sky_radiance)
+{
+	lcopy.lbo = lbo;
+	lcopy.sky_radiance = sky_radiance;
+	int jobs = 0;
+	for (int r = 0; r < lcopy.nranges; r++)
+	{
+		lcopy.first_job[r] = jobs;
+		jobs += (lcopy.count[r] + LCOPY_JOB_LIGHTS - 1) / LCOPY_JOB_LIGHTS;
+		memset(lcopy.main_only + lcopy.base[r], 0, (size_t)max(0, lcopy.count[r]));
+	}
+	lcopy.first_job[lcopy.nranges] = jobs;
+	lshadow.shared = true;
+	if (jobs > 0)
+		vkpt_parallel_for(jobs, lcopy_job, NULL);
+	lshadow.shared = false;
+	for (int r = 0; r < lcopy.nranges; r++)
+		for (int i = 0; i < lcopy.count[r]; i++)
+			if (lcopy.main_only[lcopy.base[r] + i])
+				copy_light_to(lcopy.lights[r] + i, lbo, lcopy.base[r] + i, sky_radiance, true);
 }
 
 /* THE GLOW PASS (issue #31, 2026-11-24). copy_light worked every moving Quake III
@@ -2278,6 +2364,29 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		lshadow.resync = lshadow.tracking && !lshadow.trusted;
 		if (!lshadow.tracking)
 			lshadow_untrust();
+		const bool copy_threads = copy_local && cvar_pt_light_copy_threads && cvar_pt_light_copy_threads->integer != 0;
+		lcopy.nranges = 0;
+		if (copy_threads)
+		{
+			// the same three runs as the loops below (pt_light_copy_threads)
+			lcopy.lights[0] = bsp_mesh->light_polys;
+			lcopy.count[0] = min(bsp_mesh->num_light_polys, MAX_LIGHT_POLYS);
+			lcopy.base[0] = 0;
+			lcopy.lights[1] = transformed_model_lights;
+			lcopy.count[1] = max(0, min(num_model_lights, MAX_LIGHT_POLYS - model_light_offset));
+			lcopy.base[1] = model_light_offset;
+			lcopy.nranges = 2;
+			if (fog_lights)
+			{
+				lcopy.lights[2] = bsp_mesh->fog_light_polys;
+				lcopy.count[2] = bsp_mesh->num_fog_light_polys;
+				lcopy.base[2] = fog_base;
+				lcopy.nranges = 3;
+			}
+			lcopy_run(lbo, sky_radiance);
+		}
+		else
+		{
 		for (int nlight = 0; nlight < bsp_mesh->num_light_polys && nlight < MAX_LIGHT_POLYS; nlight++)
 		{
 			light_poly_t* light = bsp_mesh->light_polys + nlight;
@@ -2289,6 +2398,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 			light_poly_t* light = transformed_model_lights + nlight;
 			copy_light_to(light, lbo, nlight + model_light_offset, sky_radiance, copy_local);
 		}
+		}
 
 		// The fog-only lights live at the top of light_polys, and their lists
 		// already hold those indices. If the regular lights have grown into
@@ -2296,6 +2406,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// overwriting anything.
 		if (fog_lights)
 		{
+			if (!copy_threads)   // else copied with the rest above
 			for (int nlight = 0; nlight < bsp_mesh->num_fog_light_polys; nlight++)
 			{
 				copy_light_to(bsp_mesh->fog_light_polys + nlight, lbo, fog_base + nlight, sky_radiance, copy_local);
@@ -3343,6 +3454,7 @@ vkpt_vertex_buffer_init_cvars(void)
 	cvar_pt_light_stats_clear_gfx = Cvar_Get("pt_light_stats_clear_gfx", "0", 0);
 	// THE LIGHTS WORKED OUT IN CACHED MEMORY
 	cvar_pt_light_copy_local = Cvar_Get("pt_light_copy_local", "0", 0);
+	cvar_pt_light_copy_threads = Cvar_Get("pt_light_copy_threads", "0", 0);
 	// ONLY THE LIGHTS THAT CHANGED GO UP (needs pt_light_copy_local 1)
 	cvar_pt_light_upload_changed = Cvar_Get("pt_light_upload_changed", "0", 0);
 
