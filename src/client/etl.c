@@ -1354,6 +1354,9 @@ static int etl_stage_blend(const q3stage_t *stage, bool *black, bool *filter)
     return DECAL_BLEND;
 }
 
+// etl_fx_preload_new's console line: where its time went (microseconds)
+static uint64_t etl_fx_time_find, etl_fx_time_resolve, etl_fx_time_register;
+
 // a shader's picture and blend, looked up once a world
 static int etl_fx_shader(const char *name)
 {
@@ -1375,7 +1378,9 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
+    uint64_t tq = Sys_Microseconds();
     const q3shader_t *sh = Q3Shader_Find(name);
+    etl_fx_time_find += Sys_Microseconds() - tq;
     if (sh) {
         if (sh->no_draw || sh->fake_effect)
             return -1;
@@ -1406,15 +1411,20 @@ static int etl_fx_shader(const char *name)
     }
 
     char found[MAX_QPATH];
-    if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
-        !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found))) {
+    tq = Sys_Microseconds();
+    const bool resolved = Q3Shader_ResolveImage(map, found, sizeof(found)) ||
+                          Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found));
+    etl_fx_time_resolve += Sys_Microseconds() - tq;
+    if (!resolved) {
         if (etl_show->integer > 1)
             Com_Printf("ET: effect shader %s: no picture %s\n", name, map);
         return -1;
     }
     // the leading slash keeps R_RegisterImage from putting "pics/" in front
     Q_concat(path, sizeof(path), "/", found);
+    tq = Sys_Microseconds();
     etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
+    etl_fx_time_register += Sys_Microseconds() - tq;
     if (etl_show->integer > 1)
         Com_Printf("ET: effect shader %s -> %s, blend %d, image %d (fx %d)\n", name, found, etl.fx[index].blend,
                    etl.fx[index].image, index);
@@ -1434,9 +1444,17 @@ static int etl_fx_shader(const char *name)
    pictures are loaded here as soon as ET has them, before any frame draws
    with them, as GL1 loads them in trap_R_RegisterShader. Not the world's
    and models' (they are materials, loaded with the map) nor 2D's.
-   OFF by default (2026-12-21): the ~300 pictures made the first frame after a
-   map load 1 -> 6.5 s (all 28 test maps: load 18.1 -> 23.1 s); to be made
-   cheaper before it goes on. */
+   COST (2026-12-21, fixes/preload/INDEX.txt): 110-160 ms on the CPU for the
+   ~306 pictures (almost all of it R_RegisterImage: reading and decoding the
+   small sprite TGAs; the shader and picture lookups 5-7 ms), then one batched
+   upload at the next frame's start (13 ms for 180 of them). It runs at ET's
+   cgame start, after the "Map load:" line's window. The 1 -> 6.5 s "first
+   world frame" once blamed on it was three runs (et_village, etl_adlernest,
+   etl_base, the first map of each of three parallel test slots) building the
+   driver's pipelines again from a stale shader cache, minutes per slot (six
+   more runs killed there) - before ET's game, and so this preload, even
+   started; the other 25 maps' load was unchanged (1005 -> 976 ms). The cost
+   is on the console line with etl_show 1. */
 static bool etl_fx_preload_name(const char *name)
 {
     static const char *const skip[] = {
@@ -1463,6 +1481,8 @@ static void etl_fx_preload_new(void)
     // room is kept for the shaders effects are first drawn with later (a full
     // table would leave those undrawn for the rest of the map)
     int loaded = 0, looked = 0;
+    const uint64_t t0 = Sys_Microseconds();
+    etl_fx_time_find = etl_fx_time_resolve = etl_fx_time_register = 0;
     for (int h = etl.fx_preloaded; h < count && etl.numfx < ETL_FX_SHADERS - ETL_FX_PRELOAD_SPARE; h++) {
         const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
         if (!etl_fx_preload_name(name))
@@ -1472,8 +1492,10 @@ static void etl_fx_preload_new(void)
             loaded++;
     }
     if (etl_show->integer > 1 || (etl_show->integer && looked))
-        Com_Printf("ET: effect pictures ahead of time: shaders %d..%d, %d looked at, %d with a picture\n",
-                   etl.fx_preloaded, count - 1, looked, loaded);
+        Com_Printf("ET: effect pictures ahead of time: shaders %d..%d, %d looked at, %d with a picture, "
+                   "%.1f ms (shader find %.1f, picture search %.1f, image register %.1f)\n",
+                   etl.fx_preloaded, count - 1, looked, loaded, (Sys_Microseconds() - t0) / 1000.0,
+                   etl_fx_time_find / 1000.0, etl_fx_time_resolve / 1000.0, etl_fx_time_register / 1000.0);
     etl.fx_preloaded = count;
 }
 
@@ -2552,7 +2574,7 @@ void CL_ETL_Init(void)
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
-    etl_fx_preload = Cvar_Get("etl_fx_preload", "0", 0);
+    etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
