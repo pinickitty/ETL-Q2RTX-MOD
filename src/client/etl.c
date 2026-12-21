@@ -510,12 +510,52 @@ static void etl_map_started(void)
     etl.have_clock = false;
 }
 
+static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_out);
+static cvar_t *etl_restart_keep;    // 1: a renderer restart on the map ET plays keeps its view and asks for its 2D pictures at once - see below
+
+/* THE SAME MAP LOADED AGAIN WHILE ET PLAYS IT (vid_restart; 2026-12-21).
+   CL_RestartRefresh takes the renderer down and up and loads our world again
+   (CL_PrepRefresh), which ends here; ET's engine is not told - its game, its
+   clock and its menus carry on. Every handle here was the old renderer's and
+   is dropped (etl_clear_models). But this also did what a map's START does:
+   the view forgotten (have_view), and the first frame - CL_PrepRefresh's own
+   SCR_UpdateScreen, right after this - was drawn from OUR camera with no ET
+   model in it (no gun); and ET's 2D pictures were asked for again in that
+   frame's 2D, after the frame's start had made the textures, so every one of
+   them was the invalid texture: magenta squares where ET's menu, its logo and
+   crosshair were, the last picture on screen until the next frame was shown
+   (play check 2026-12-21, sess_on c_01-c_04: four shots, taken one a frame
+   after the restart, all that frame). And its etl_script started over.
+
+   etl_restart_keep 1 (default): the view, the clock of etl_script and the
+   limbo timers are kept, and the 2D pictures ET drew last are asked for here,
+   before that frame starts, so the frame makes their textures as it begins.
+   0: as before. */
+static void etl_reload_same_map(void)
+{
+    const ete_scene_t *scene = etl.api->scene();
+
+    for (int i = 0; scene && i < scene->num_draw2d; i++) {
+        int flags, index;
+        etl_pic(scene->draw2d[i].shader, scene->draw2d[i].shader_name, &flags, &index);
+    }
+    etl.active = true;
+}
+
 void CL_ETL_MapLoaded(void)
 {
     const char *name;
+    const bool was_active = etl.active && etl.state == ETL_RUNNING;
 
     etl_clear_models();
     etl.active = false;
+
+    // our world loaded again under the map ET plays (vid_restart): not a new start
+    if (was_active && etl_restart_keep->integer && !etl.following[0] && etl_game->integer &&
+        cl.bsp && cl.bsp->et && !Q_strncasecmp(cl.mapname, "et/", 3) && !Q_stricmp(cl.mapname + 3, etl.map)) {
+        etl_reload_same_map();
+        return;
+    }
 
     if (!cl.bsp || !cl.bsp->et || Q_strncasecmp(cl.mapname, "et/", 3)) {
         if (etl.state == ETL_RUNNING)
@@ -2424,6 +2464,7 @@ void CL_ETL_Init(void)
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
+    etl_restart_keep = Cvar_Get("etl_restart_keep", "1", 0);
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);

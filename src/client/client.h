@@ -1206,6 +1206,7 @@ void CL_FreeMapFog(void);
 bool CL_GetMapFog(mapfog_params_t *out);
 void CL_LoadDynamicLights(void);
 void CL_FreeDynamicLights(void);
+void CL_ETRestoreAfterRendererRestart(void);   // vid_restart: the fill light again (dynamiclights.c)
 void CL_AddDynamicLightsToScene(void);
 float CL_LightStyleValue(int style);
 

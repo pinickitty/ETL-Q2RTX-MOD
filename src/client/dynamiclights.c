@@ -820,6 +820,100 @@ static bool et_grid_sees_sky(const vec3_t p, const vec3_t way, const float *sun_
     return false;
 }
 
+/* The fill light's pictures as they were made, kept for a renderer restart
+   (AFTER A RENDERER RESTART, below): the renderer frees its own copy with
+   itself, and baking them again costs seconds (etl_warbell 7.6 s). A copy of
+   each - etl_warbell's nine, 104 MB - is kept with the map, freed with its
+   lights (CL_FreeDynamicLights) and when the map's are made again. */
+#define ET_FILL_KEEP    9
+static struct {
+    char    name[32];
+    int     w, h;
+    byte    *px;
+} et_fill_keep[ET_FILL_KEEP];
+static int et_num_fill_keep;
+typedef struct {
+    bool    set;
+    int     first, nb[3], layers_x;
+    float   org[3], spacing[3];
+} et_fill_set_t;
+static et_fill_set_t et_fill_grid_keep, et_fill_bake_keep;
+static cvar_t *cl_et_fill_restart;
+
+static void et_fill_keep_free(void)
+{
+    for (int i = 0; i < et_num_fill_keep; i++)
+        Z_Free(et_fill_keep[i].px);
+    memset(et_fill_keep, 0, sizeof(et_fill_keep));
+    et_num_fill_keep = 0;
+    memset(&et_fill_grid_keep, 0, sizeof(et_fill_grid_keep));
+    memset(&et_fill_bake_keep, 0, sizeof(et_fill_bake_keep));
+}
+
+// R_RegisterRawImage for a fill picture (it keeps px), with a copy kept here when cl_et_fill_restart is 1
+static qhandle_t et_fill_image(const char *name, int w, int h, byte *px)
+{
+    if (!cl_et_fill_restart)
+        cl_et_fill_restart = Cvar_Get("cl_et_fill_restart", "1", 0);
+    if (cl_et_fill_restart->integer == 1 && et_num_fill_keep < ET_FILL_KEEP && strlen(name) < sizeof(et_fill_keep[0].name)) {
+        const size_t size = (size_t)w * h * 4;
+        Q_strlcpy(et_fill_keep[et_num_fill_keep].name, name, sizeof(et_fill_keep[0].name));
+        et_fill_keep[et_num_fill_keep].w = w;
+        et_fill_keep[et_num_fill_keep].h = h;
+        et_fill_keep[et_num_fill_keep].px = Z_Malloc(size);
+        memcpy(et_fill_keep[et_num_fill_keep].px, px, size);
+        et_num_fill_keep++;
+    }
+    return R_RegisterRawImage(name, w, h, px, IT_SPRITE, IF_NO_MIPMAPS);
+}
+
+// what R_SetLightGridFill / R_SetLightBakeFill were given, its pictures the n kept last
+static void et_fill_keep_set(bool bake, int n, const float *org, const float *spacing, const int *nb, int layers_x)
+{
+    et_fill_set_t *k = bake ? &et_fill_bake_keep : &et_fill_grid_keep;
+
+    memset(k, 0, sizeof(*k));
+    if (et_num_fill_keep < n)
+        return;
+    k->set = true;
+    k->first = et_num_fill_keep - n;
+    VectorCopy(org, k->org);
+    VectorCopy(spacing, k->spacing);
+    VectorCopy(nb, k->nb);
+    k->layers_x = layers_x;
+}
+
+// the kept pictures given to the new renderer; false: none kept (cl_et_fill_restart was 0 at the map's load)
+static bool et_fill_keep_restore(void)
+{
+    if (!et_fill_grid_keep.set)
+        return false;
+    for (int b = 0; b < 2; b++) {
+        const et_fill_set_t *k = b ? &et_fill_bake_keep : &et_fill_grid_keep;
+        const int n = b ? 6 : 3;
+        qhandle_t images[6] = { 0 };
+
+        if (!k->set)
+            continue;
+        for (int i = 0; i < n; i++) {
+            const int at = k->first + i;
+            const size_t size = (size_t)et_fill_keep[at].w * et_fill_keep[at].h * 4;
+            byte *px = Z_Malloc(size);
+
+            memcpy(px, et_fill_keep[at].px, size);
+            images[i] = R_RegisterRawImage(et_fill_keep[at].name, et_fill_keep[at].w, et_fill_keep[at].h, px,
+                                           IT_SPRITE, IF_NO_MIPMAPS);
+            if (!images[i])
+                Z_Free(px);
+        }
+        if (b)
+            R_SetLightBakeFill(images, k->org, k->spacing, k->nb, k->layers_x);
+        else
+            R_SetLightGridFill(images, k->org, k->spacing, k->nb, k->layers_x);
+    }
+    return true;
+}
+
 static void CL_ETGridFill(const bsp_t *bsp)
 {
     static int serial;
@@ -1038,10 +1132,11 @@ static void CL_ETGridFill(const bsp_t *bsp)
             }
         }
         Z_Free(fill[k]);
-        images[k] = R_RegisterRawImage(va("**etfill%s%d**", what[k], serial), W, H, px, IT_SPRITE, IF_NO_MIPMAPS);
+        images[k] = et_fill_image(va("**etfill%s%d**", what[k], serial), W, H, px);
     }
     Z_Free(open);
     R_SetLightGridFill(images, org, size, nb, layers_x);
+    et_fill_keep_set(false, 3, org, size, nb, layers_x);
     Com_Printf("Enemy Territory map: its light grid as fill light, %d x %d x %d points in three %d x %d pictures, "
                "%d lit points indoors, %d out; light added to every surface %.0f %.0f %.0f of 64%s\n",
                nb[0], nb[1], nb[2], W, H, indoors, outdoors, bsp->q3_addlight[0], bsp->q3_addlight[1], bsp->q3_addlight[2],
@@ -1747,7 +1842,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
                 }
             }
         }
-        images[d] = R_RegisterRawImage(va("**etbake%d_%d**", d, serial), W, H, px, IT_SPRITE, IF_NO_MIPMAPS);
+        images[d] = et_fill_image(va("**etbake%d_%d**", d, serial), W, H, px);
     }
     }
     Z_Free(b.acc);
@@ -1761,6 +1856,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     for (int k = 0; k < 3; k++)
         spacing[k] = 1.f / b.inv[k];
     R_SetLightBakeFill(images, b.org, spacing, b.nb, layers_x);
+    et_fill_keep_set(true, 6, b.org, spacing, b.nb, layers_x);
     Com_Printf("Enemy Territory map: its lightmaps as fill light, %d surfaces of %d lightmaps and %d lit at their corners "
                "(%d curves where they are drawn), %u places sampled, into %d x %d x %d points %.0f apart, six %d x %d pictures, "
                "%u point-ways known\n",
@@ -1784,6 +1880,7 @@ static void CL_ETGridLamps(void)
     Cvar_Set("pt_q3_outdoor_flood", "0");
     R_SetLightGridFill(NULL, NULL, NULL, NULL, 0);
     R_SetLightBakeFill(NULL, NULL, NULL, NULL, 0);
+    et_fill_keep_free();
     if (!bsp || !bsp->et || !bsp->q3_lightgrid)
         return;
     CL_ETGridFill(bsp);
@@ -2499,8 +2596,54 @@ void CL_LoadDynamicLights(void)
                 cl.mapname, cl_num_dynamiclights, num_switchable, skipped_off, unresolved);
 }
 
+/* AFTER A RENDERER RESTART (vid_restart; 2026-12-21, cl_et_fill_restart).
+   The fill light above is pictures the renderer holds ("**etfill..**",
+   "**etbake..**"), made once a map at its load (CL_Begin -> here). A
+   vid_restart takes the renderer down and up and loads the map's world again
+   (CL_RestartRefresh -> CL_PrepRefresh), but CL_Begin's "lights and fog" step
+   is not run again: the pictures were gone with the old renderer, and its
+   q3_fill / q3_bake kept their numbers, which no picture of that name answers
+   any more (q3stages.c q3_grid_fill_upload checks the name), so the grid and
+   lightmap fill were off from then on - etl_warbell's view 0 went from mean 29
+   to 21, as dark as "pt_q3_grid_fill 0" makes it. A map change made them again,
+   so only vid_restart showed it.
+
+   1 (default): the pictures kept at the map's load (et_fill_keep) are given to
+   the new renderer - the same pictures, at once; made again as 2 if none were
+   kept. 2: made again from the map file, as at the load (etl_warbell 7.6 s).
+   0: as before (no fill until the next map; nothing kept at the next load).
+   The lamps (cl_dynamiclights), the light editor's lights and the fog are the
+   client's own and outlive the restart; the corona sprite's picture
+   (et_corona_image) was the old renderer's and is asked for again. */
+void CL_ETRestoreAfterRendererRestart(void)
+{
+    if (!cl_et_fill_restart)
+        cl_et_fill_restart = Cvar_Get("cl_et_fill_restart", "1", 0);
+
+    et_corona_image = 0;
+    if (cl_et_fill_restart->integer <= 0 || !cl.bsp || !cl.bsp->et)
+        return;
+
+    const unsigned start = Sys_Milliseconds();
+    R_SetLightGridFill(NULL, NULL, NULL, NULL, 0);
+    R_SetLightBakeFill(NULL, NULL, NULL, NULL, 0);
+    if (cl_et_fill_restart->integer == 1 && et_fill_keep_restore()) {
+        Com_Printf("Enemy Territory map: its fill light given again to the restarted renderer, %d pictures kept, in %u ms "
+                   "(cl_et_fill_restart 1)\n", et_num_fill_keep, Sys_Milliseconds() - start);
+        return;
+    }
+    if (!cl.bsp->q3_lightgrid)
+        return;
+    et_fill_keep_free();
+    CL_ETGridFill(cl.bsp);
+    CL_ETBakeFill(cl.bsp);
+    Com_Printf("Enemy Territory map: its fill light made again for the restarted renderer in %u ms (cl_et_fill_restart %d)\n",
+               Sys_Milliseconds() - start, cl_et_fill_restart->integer);
+}
+
 void CL_FreeDynamicLights(void)
 {
+    et_fill_keep_free();
     Z_Free(cl_dynamiclights);
     cl_dynamiclights = NULL;
     cl_num_dynamiclights = 0;

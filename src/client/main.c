@@ -2909,6 +2909,10 @@ void CL_RestartRefresh(bool total)
     } else if (cls_state >= ca_loading && cls_state <= ca_active) {
         CL_LoadState(LOAD_MAP);
         CL_PrepRefresh();
+        // what CL_Begin's "lights and fog" step gave the renderer (an ET map's
+        // fill light), once that step has run for this map
+        if (cls_state >= ca_precached)
+            CL_ETRestoreAfterRendererRestart();
         CL_LoadState(LOAD_NONE);
     } else if (cls_state == ca_cinematic) {
         cl.image_precache[0] = R_RegisterPic2(cl.mapname);
