@@ -352,6 +352,10 @@ typedef struct {
     vec3_t  angles;
     float   scale;      // 0 means 1, as everywhere else
     int     frame;
+    // the entity's own axes (refresh.h entity_t.has_axis): used as they are, in
+    // place of angles and scale - squashed or mirrored, as the model is drawn
+    bool    has_axis;
+    vec3_t  axis[3];
 } mod_pose_t;
 
 // What a hit was. tested is set either way: false means the segment missed the

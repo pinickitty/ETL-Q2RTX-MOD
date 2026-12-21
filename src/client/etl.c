@@ -197,6 +197,7 @@ static r_quad_t etl_quads[ETL_MAX_QUADS];
 static short etl_quad_fx[ETL_MAX_QUADS];     // etl_fxlog: each quad's etl.fx
 static qhandle_t etl_flare_pic;       // gfx/misc/flare5.tga, the coronas' picture (CORONAS); -1 not found
 static void etl_coronas_reset(void);
+static int etl_num_axes_seen;          // etl_show: models met with their own axes (etl_axes_note)
 
 // its marks (projected decals), kept as long as ET keeps them
 typedef struct {
@@ -237,6 +238,7 @@ static void etl_clear_models(void)
 {
     memset(etl.models, 0, sizeof(etl.models));
     etl.numskinned = 0;
+    etl_num_axes_seen = 0;
     etl.numfx = 0;
     etl.fx_preloaded = 0;
     etl.numpics = 0;
@@ -966,6 +968,40 @@ static bool etl_axes_squashed(const float axis[3][3])
     return false;
 }
 
+/* etl_show: each model met with such axes, once a map (and once more for each
+   other shape of them): its rows' lengths, the largest dot of two rows, the
+   determinant (< 0: mirrored), ET's nonNormalizedAxes flag - which models
+   etl_model_axes 1 draws otherwise than 0. */
+#define ETL_AXES_SEEN   128
+static struct { char name[MAX_QPATH]; int key; } etl_axes_seen[ETL_AXES_SEEN];
+
+static void etl_axes_note(const ete_entity_t *e)
+{
+    const float (*a)[3] = (const float (*)[3])e->axis;
+    vec3_t c;
+    float len[3], skew = 0.f;
+    const char *name = e->model_name ? e->model_name : "?";
+
+    for (int i = 0; i < 3; i++) {
+        len[i] = sqrtf(DotProduct(a[i], a[i]));
+        skew = max(skew, fabsf(DotProduct(a[i], a[(i + 1) % 3])));
+    }
+    CrossProduct(a[1], a[2], c);
+    const float det = DotProduct(a[0], c);
+    const int key = (int)(len[0] * 50.f + 0.5f) * 10000 + (int)(len[1] * 50.f + 0.5f) * 100
+        + (int)(len[2] * 50.f + 0.5f) + (det < 0.f ? 5000000 : 0) + (e->scaled ? 10000000 : 0);
+    for (int i = 0; i < etl_num_axes_seen; i++)
+        if (etl_axes_seen[i].key == key && !strcmp(etl_axes_seen[i].name, name))
+            return;
+    if (etl_num_axes_seen >= ETL_AXES_SEEN)
+        return;
+    Q_strlcpy(etl_axes_seen[etl_num_axes_seen].name, name, MAX_QPATH);
+    etl_axes_seen[etl_num_axes_seen++].key = key;
+    Com_Printf("ET: own axes: %s, rows %.3f %.3f %.3f, skew %.3f, det %.3f, %s, renderfx 0x%x, %s\n",
+               name, len[0], len[1], len[2], skew, det, e->scaled ? "scaled" : "not scaled", e->renderfx,
+               etl_model_axes->integer ? "drawn through them" : "drawn as angles + one scale");
+}
+
 // (etl.models: what is kept for a model that did not load)
 #define ETL_NO_MODEL    INT_MIN
 
@@ -1262,7 +1298,10 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
     VectorCopy(e->origin, ent.oldorigin);
     etl_axis_to_angles(e->axis, ent.angles);
     ent.scale = e->scaled ? VectorLength(e->axis[0]) : 1.0f;
-    if (etl_model_axes->integer && etl_axes_squashed(e->axis)) {
+    const bool own_axes = etl_axes_squashed(e->axis);
+    if (own_axes && etl_show->integer)
+        etl_axes_note(e);
+    if (etl_model_axes->integer && own_axes) {
         ent.has_axis = true;
         for (int i = 0; i < 3; i++)
             VectorCopy(e->axis[i], ent.axis[i]);

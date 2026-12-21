@@ -2717,7 +2717,7 @@ bool MOD_TraceMesh_RTX(const model_t *model, const mod_pose_t *pose,
                        mod_trace_result_t *out)
 {
     mod_trace_pose_cache_t *c;
-    vec3_t axis[3], local_start, local_end, dir, seg_mins, seg_maxs, normal;
+    vec3_t axis[3], inv_rows[3], local_start, local_end, dir, seg_mins, seg_maxs, normal;
     float scale, rcp_scale, best = 1.f;
     int best_tri = -1;
     float best_u = 0.f, best_v = 0.f;
@@ -2739,23 +2739,49 @@ bool MOD_TraceMesh_RTX(const model_t *model, const mod_pose_t *pose,
     // its columns from AnglesToAxis and scales all three the same, so the
     // inverse rotation is RotatePoint against the same axis and the inverse
     // scale is one reciprocal.
-    scale = (pose->scale != 0.f) ? pose->scale : 1.f;
-    if (scale <= 0.f)
-        return false;
-    rcp_scale = 1.f / scale;
-
+    // With the game's own axes (pose->has_axis: squashed, scaled or mirrored,
+    // as create_entity_matrix draws them) the columns are those axes, and the
+    // inverse is the general one: inv_rows[i] = (axis[i+1] x axis[i+2]) / det,
+    // whose transpose also takes a model-space normal back to the world.
     VectorSubtract(start, pose->origin, local_start);
     VectorSubtract(end, pose->origin, local_end);
 
-    rotated = !VectorEmpty(pose->angles);
-    if (rotated) {
-        AnglesToAxis(pose->angles, axis);
-        RotatePoint(local_start, axis);
-        RotatePoint(local_end, axis);
-    }
+    if (pose->has_axis) {
+        vec3_t ls, le;
+        float det;
 
-    VectorScale(local_start, rcp_scale, local_start);
-    VectorScale(local_end, rcp_scale, local_end);
+        CrossProduct(pose->axis[1], pose->axis[2], inv_rows[0]);
+        CrossProduct(pose->axis[2], pose->axis[0], inv_rows[1]);
+        CrossProduct(pose->axis[0], pose->axis[1], inv_rows[2]);
+        det = DotProduct(pose->axis[0], inv_rows[0]);
+        if (fabsf(det) < 1e-9f)
+            return false;
+        for (int i = 0; i < 3; i++)
+            VectorScale(inv_rows[i], 1.f / det, inv_rows[i]);
+        for (int i = 0; i < 3; i++) {
+            ls[i] = DotProduct(inv_rows[i], local_start);
+            le[i] = DotProduct(inv_rows[i], local_end);
+        }
+        VectorCopy(ls, local_start);
+        VectorCopy(le, local_end);
+        scale = 1.f;
+        rotated = false;
+    } else {
+        scale = (pose->scale != 0.f) ? pose->scale : 1.f;
+        if (scale <= 0.f)
+            return false;
+        rcp_scale = 1.f / scale;
+
+        rotated = !VectorEmpty(pose->angles);
+        if (rotated) {
+            AnglesToAxis(pose->angles, axis);
+            RotatePoint(local_start, axis);
+            RotatePoint(local_end, axis);
+        }
+
+        VectorScale(local_start, rcp_scale, local_start);
+        VectorScale(local_end, rcp_scale, local_end);
+    }
     VectorSubtract(local_end, local_start, dir);
 
     for (int i = 0; i < 3; i++) {
@@ -2852,6 +2878,16 @@ bool MOD_TraceMesh_RTX(const model_t *model, const mod_pose_t *pose,
 
         VectorSubtract(c->positions[tri[1]], c->positions[tri[0]], e1);
         VectorSubtract(c->positions[tri[2]], c->positions[tri[0]], e2);
+        if (pose->has_axis) {
+            // the triangle's sides in the world, through the axes as drawn
+            vec3_t w1 = { 0 }, w2 = { 0 };
+            for (int i = 0; i < 3; i++) {
+                VectorMA(w1, e1[i], pose->axis[i], w1);
+                VectorMA(w2, e2[i], pose->axis[i], w2);
+            }
+            VectorCopy(w1, e1);
+            VectorCopy(w2, e2);
+        }
         CrossProduct(e1, e2, cross);
         const float world_area = VectorLength(cross) * scale * scale;
         const float s1 = c->st[tri[1]][0] - c->st[tri[0]][0], t1 = c->st[tri[1]][1] - c->st[tri[0]][1];
@@ -2865,6 +2901,16 @@ bool MOD_TraceMesh_RTX(const model_t *model, const mod_pose_t *pose,
     if (rotated) {
         TransposeAxis(axis);
         RotatePoint(normal, axis);
+    }
+    // the game's own axes: the inverse's transpose (right for a squash or a
+    // mirror too; the front-face test above is the same in either space)
+    if (pose->has_axis) {
+        vec3_t n = { 0 };
+        for (int i = 0; i < 3; i++)
+            VectorMA(n, normal[i], inv_rows[i], n);
+        if (VectorNormalize(n) == 0.f)
+            return false;
+        VectorCopy(n, normal);
     }
 
     VectorCopy(normal, out->normal);

@@ -3748,6 +3748,9 @@ void CL_BloodNoteBody(centity_t *cent, entity_t *ent, unsigned effects, unsigned
     VectorCopy(ent->angles, cent->blood_angles);
     cent->blood_frame = ent->frame;
     cent->blood_scale = ent->scale;
+    cent->blood_has_axis = ent->has_axis;
+    if (ent->has_axis)
+        memcpy(cent->blood_axis, ent->axis, sizeof(cent->blood_axis));
     cl.bloodBodies[cl.numBloodBodies++] = cent;
 }
 
@@ -3803,6 +3806,8 @@ static bool CL_BloodTraceModels(const vec3_t start, const vec3_t end,
         VectorCopy(cent->blood_angles, pose.angles);
         pose.scale = cent->blood_scale;
         pose.frame = cent->blood_frame;
+        pose.has_axis = cent->blood_has_axis;
+        memcpy(pose.axis, cent->blood_axis, sizeof(pose.axis));
 
         // timed for the GPU profiler's CPU breakdown (cpuprof.h)
         const uint64_t mesh_t0 = Sys_Microseconds();
@@ -3913,6 +3918,8 @@ static void CL_BloodTrace_f(void)
         VectorCopy(cent->blood_angles, pose.angles);
         pose.scale = cent->blood_scale;
         pose.frame = cent->blood_frame;
+        pose.has_axis = cent->blood_has_axis;
+        memcpy(pose.axis, cent->blood_axis, sizeof(pose.axis));
 
         if (MOD_TraceMesh(model, &pose, start, end, &res)) {
             LerpVector(start, end, res.frac, point);

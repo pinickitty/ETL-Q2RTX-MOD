@@ -137,6 +137,8 @@ typedef struct centity_s {
     vec3_t          blood_origin, blood_angles;
     int             blood_frame;
     float           blood_scale;
+    bool            blood_has_axis;     // entity_t.has_axis/axis, as drawn
+    vec3_t          blood_axis[3];
 } centity_t;
 
 extern centity_t    cl_entities[MAX_EDICTS];

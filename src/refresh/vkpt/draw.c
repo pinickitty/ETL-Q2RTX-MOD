@@ -1855,12 +1855,20 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 	const int oldframe = model2d_clip(ent->oldframe, 0, model->numframes - 1);
 	const float back = (frame == oldframe) ? 0.f : model2d_clipf(ent->backlerp, 0.f, 1.f);
 	const float front = 1.f - back;
-	const float scale = ent->scale ? ent->scale : 1.f;
+	// the game's own axes, scale and squash in them, as create_entity_matrix
+	// (refresh.h entity_t.has_axis); else angles and one scale
+	const float scale = ent->has_axis ? 1.f : ent->scale ? ent->scale : 1.f;
 	const float tan_x = tanf(DEG2RAD(model2d_clipf(fov_x, 1.f, 170.f)) * 0.5f);
 	const float tan_y = tanf(DEG2RAD(model2d_clipf(fov_y, 1.f, 170.f)) * 0.5f);
 	const float cx = x + w * 0.5f, cy = y + h * 0.5f;
 	vec3_t axis[3];
-	AnglesToAxis(ent->angles, axis);
+	if (ent->has_axis) {
+		VectorCopy(ent->axis[0], axis[0]);
+		VectorCopy(ent->axis[1], axis[1]);
+		VectorCopy(ent->axis[2], axis[2]);
+	} else {
+		AnglesToAxis(ent->angles, axis);
+	}
 
 	/* Quake III's light for a scene with no world (tr_light.c R_SetupEntityLighting):
 	   ambient 150 + the minimum 32, directed 150, both at identityLight 0.5, from the

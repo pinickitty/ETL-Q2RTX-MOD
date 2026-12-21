@@ -321,6 +321,24 @@ main()
 		// Apply frame-based material animation
 		t.material_id = animate_material(t.material_id, mi.frame);
 
+		/* A MIRRORED MODEL (Enemy Territory's own axes, refresh.h entity_t.has_axis,
+		   with a determinant < 0): the transform turns the faces inside out, so
+		   corners 1 and 2 are swapped - the winding agrees with the normals again,
+		   for the BLAS's front faces, the culled rays and primary_rays' flat normal.
+		   A left-handed gun's mirror (RF_LEFTHAND, matrix.c) is not swapped: its
+		   TLAS flag and flat_normal_sign see to it, as before. */
+		const bool left_hand_gun = global_ubo.weapon_left_handed != 0 && (t.material_id & MATERIAL_FLAG_WEAPON) != 0;
+		if ((determinant(mat3(mi.transform)) < 0.0) != left_hand_gun)
+		{
+			vec3 p;
+			p = t.positions[1];      t.positions[1] = t.positions[2];           t.positions[2] = p;
+			p = t.positions_prev[1]; t.positions_prev[1] = t.positions_prev[2]; t.positions_prev[2] = p;
+			p = t.normals[1];        t.normals[1] = t.normals[2];               t.normals[2] = p;
+			p = t.tangents[1];       t.tangents[1] = t.tangents[2];             t.tangents[2] = p;
+			vec2 uv = t.tex_coords[1]; t.tex_coords[1] = t.tex_coords[2];       t.tex_coords[2] = uv;
+			t.custom_w.yz = t.custom_w.zy;
+		}
+
 		store_triangle(t, mi.render_buffer_idx, idx + mi.render_prim_offset);
 	}
 }

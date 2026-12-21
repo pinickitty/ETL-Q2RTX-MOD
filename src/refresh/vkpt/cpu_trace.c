@@ -1661,6 +1661,17 @@ static void ct_pose_vertex(const model_t *model, const maliasmesh_t *mesh, int i
 	ct_normalize(tan);
 }
 
+// the matrix turns its faces inside out (determinant < 0), other than by a
+// left-handed gun's mirror (RF_LEFTHAND, matrix.c), which keeps its own handling
+static bool ct_entity_mirrored(const float m[16], const entity_t *e, bool weapon)
+{
+	const float det = m[0] * (m[5] * m[10] - m[6] * m[9])
+	                - m[4] * (m[1] * m[10] - m[2] * m[9])
+	                + m[8] * (m[1] * m[6] - m[2] * m[5]);
+	const bool left_hand = weapon && (e->flags & RF_LEFTHAND);
+	return (det < 0.f) != left_hand;
+}
+
 static void ct_gather_alias_entity(bsp_t *bsp, const entity_t *e)
 {
 	if (e->flags & (RF_VIEWERMODEL | RF_BEAM | RF_FIRST_PERSON_FX | RF_REFLECTION_FX))
@@ -1679,6 +1690,11 @@ static void ct_gather_alias_entity(bsp_t *bsp, const entity_t *e)
 	float m[16];
 	create_entity_matrix(m, (entity_t *)e, weapon);
 	const int cluster = ct_point_cluster(bsp, e->origin);
+
+	// a model mirrored by its own axes (refresh.h entity_t.has_axis): corners
+	// 1 and 2 swapped, so its faces keep their side - instance_geometry.comp
+	// (a left-handed gun's mirror stays as it was: its own flags see to it)
+	const bool mirrored = ct_entity_mirrored(m, e, weapon);
 
 	float *bones = NULL;
 	if (model->iqmData && model->iqmData->num_poses) {
@@ -1714,7 +1730,7 @@ static void ct_gather_alias_entity(bsp_t *bsp, const entity_t *e)
 			float *uvs[3] = { p->uv0, p->uv1, p->uv2 };
 
 			for (int k = 0; k < 3; k++) {
-				const int idx = mesh->indices[tri * 3 + k];
+				const int idx = mesh->indices[tri * 3 + (mirrored && k ? 3 - k : k)];
 				float pos[3], nrm[3], tan[3], tmp[3];
 				ct_pose_vertex(model, mesh, idx, frame, oldframe, e->backlerp, bones, pos, nrm, tan);
 
