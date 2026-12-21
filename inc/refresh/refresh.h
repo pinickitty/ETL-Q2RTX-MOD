@@ -240,6 +240,14 @@ typedef struct entity_s {
 	// fill_model_instance, asvgf_atrous.comp). false: none.
 	bool q3_model_light;
 	vec3_t q3_ambient, q3_directed, q3_light_way;
+
+	// Enemy Territory (client/etl.c A MODEL'S OWN AXES, etl_model_axes): the
+	// model's axes as the game gave them, rows forward/left/up, NOT unit length
+	// or not square to each other (the Allied bazooka's view model, squashed
+	// 0.8 along its forward, and the parts on its tags). create_entity_matrix
+	// uses them as they are, in place of angles and scale, as GL1 does. false: none.
+	bool has_axis;
+	vec3_t axis[3];
 } entity_t;
 
 typedef enum dlight_type_e

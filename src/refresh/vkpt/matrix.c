@@ -34,6 +34,15 @@ create_entity_matrix(mat4_t matrix, entity_t *e, bool enable_left_hand)
 
 	float scale = (e->scale != 0.f) ? e->scale : 1.f;
 
+	// the game's own axes, scale and squash in them (refresh.h entity_t.has_axis)
+	if (e->has_axis)
+	{
+		VectorCopy(e->axis[0], axis[0]);
+		VectorCopy(e->axis[1], axis[1]);
+		VectorCopy(e->axis[2], axis[2]);
+		scale = 1.f;
+	}
+
 	vec3_t scales = { scale, scale, scale };
 	if ((e->flags & RF_LEFTHAND) && enable_left_hand)
 	{
