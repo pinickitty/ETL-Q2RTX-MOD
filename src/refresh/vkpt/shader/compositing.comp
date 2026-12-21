@@ -89,6 +89,45 @@ void mean_light(ivec2 ipos, vec3 normal, float most_lf, float most_hf, inout vec
 	specular /= sum_w;
 }
 
+/* pt_q3_effect_layer_in_numbers (global_ubo.h): what the game's framebuffer shows for a
+   layer of premultiplied numbers `n` at alpha `a` over the light `b`, in the numbers of
+   full light `white`, made light again */
+vec3 q3_layer_over_in_numbers(vec3 n, float a, vec3 b, float white)
+{
+	vec3 shown = n + (1.0 - a) * linear_to_srgb(max(b, vec3(0.0)) / white);
+	return srgb_to_linear(clamp(shown, vec3(0.0), vec3(64.0))) * white;
+}
+
+/* ... and the layer RR is handed for it: RR lays its layer over its output as light,
+   rgb + (1 - alpha) x what it denoised. The effects' colour is their light over their
+   alpha and full light, to numbers (clipped at full light: an added glow over that stays
+   light, added on top); over `behind` in numbers. Handed as the line that touches that
+   at `behind` - its slope, by the luminance, as 1 - alpha, and the colour that meets it
+   there - so a picture behind a little off the mean still gets near what the game gives,
+   and the mean's own noise moves the layer to second order only. Units of final_color. */
+vec4 q3_layer_in_numbers(vec4 layer, vec3 behind)
+{
+	const float white = global_ubo.pt_maxlight;
+	const float a = clamp(layer.a, 0.0, 1.0);
+	if (!(white > 0.0) || a <= 1.0 / 512.0 || a >= 1.0
+		|| !all(greaterThanEqual(layer.rgb, vec3(-1e6))) || !all(lessThan(layer.rgb, vec3(1e6))))
+		return layer;
+	const vec3 lit = max(layer.rgb, vec3(0.0));
+	const vec3 c = clamp(lit / (a * white), vec3(0.0), vec3(1.0));
+	const vec3 extra = max(lit - c * (a * white), vec3(0.0));
+	const vec3 n = linear_to_srgb(c) * a;
+	const vec3 b = clamp(behind, vec3(0.0), vec3(64.0 * white));
+	const vec3 target = q3_layer_over_in_numbers(n, a, b, white);
+	const vec3 h = max(b * 0.05, vec3(white * 1e-3));
+	const vec3 lo = max(b - h, vec3(0.0)), hi = b + h;
+	const vec3 slope = (q3_layer_over_in_numbers(n, a, hi, white) - q3_layer_over_in_numbers(n, a, lo, white)) / (hi - lo);
+	float through = clamp(dot(clamp(slope, vec3(0.0), vec3(1.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+	// (2: RR's alpha kept as it was, the colour alone made to meet the game's at `behind`)
+	if (global_ubo.pt_q3_effect_layer_in_numbers > 1.5)
+		through = 1.0 - a;
+	return vec4(max(target - through * b, vec3(0.0)) + extra, 1.0 - through);
+}
+
 void
 main()
 {
@@ -106,6 +145,11 @@ main()
 	   theirs, and RR puts the two together. In the layer's units: as
 	   store_particle_layer scaled it, x STORAGE_SCALE_HDR. Field 0 owns the layer,
 	   and this pass runs once a frame, so nothing is fogged twice. */
+	// (pt_q3_effect_layer_in_numbers: the layer as fogged here, put together in numbers at the end)
+	const bool layer_numbers = global_ubo.pt_q3_effect_layer_in_numbers > 0 && global_ubo.pt_dlss_particle_layer != 0
+		&& global_ubo.pt_q3_effect_numbers > 0.0 && global_ubo.pt_maxlight > 0.0 && global_ubo.pt_fullres_fields != 0
+		&& ipos.x < global_ubo.pt_field_offset;
+	vec4 fx_layer = vec4(0.0);
 	if(global_ubo.pt_dlss_particle_layer != 0 && global_ubo.pt_fog_q3_effects > 0 && ipos.x < global_ubo.pt_field_offset
 		&& q3_fog_exact_on())
 	{
@@ -117,7 +161,10 @@ main()
 			layer.rgb *= STORAGE_SCALE_HDR;
 			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, layer);
 		}
+		fx_layer = layer;
 	}
+	else if(layer_numbers)
+		fx_layer = imageLoad(IMG_DLSS_PARTICLE_LAYER, ipos);
 
 	/* FULL-RESOLUTION FIELDS: field 1 is only read for a split pixel.
 	   combine_fullres_fields (checkerboard_interleave.comp) loads field 1's
@@ -274,8 +321,19 @@ main()
 	final_color += glow_seen;
 
 	// the map's fog (the guide stays without it, as without every other fog)
-	final_color = q3_compose_fog(ipos, final_color,
-		composite_color(base_color, metal_rough.r, throughput, mean_lf, mean_hf, mean_spec, transparent) + glow_seen);
+	const vec3 mean_color = composite_color(base_color, metal_rough.r, throughput, mean_lf, mean_hf, mean_spec, transparent) + glow_seen;
+	final_color = q3_compose_fog(ipos, final_color, mean_color);
+
+	/* pt_q3_effect_layer_in_numbers (global_ubo.h): the effects in RR's layer laid over
+	   this picture as the game lays them, in the numbers of full light, at the picture's
+	   mean (fogged as the colour is). Only where the eye's surface is the whole pixel:
+	   a split's two fields are put together after this pass. */
+	if(layer_numbers && fx_layer.a > 1.0 / 512.0 && bitCount(checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
+	{
+		const vec3 behind = q3_compose_fog(ipos, mean_color, mean_color);
+		vec4 laid = q3_layer_in_numbers(vec4(fx_layer.rgb / STORAGE_SCALE_HDR, fx_layer.a), behind);
+		imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, vec4(laid.rgb * STORAGE_SCALE_HDR, laid.a));
+	}
 
 	// pt_dlss_bt_guide 1: put back the OPAQUE part of the overlay - sky and emissive -
 	// that primary_rays / reflect_refract accumulated in IMG_PT_BEFORE_TRANSPARENT, blended
