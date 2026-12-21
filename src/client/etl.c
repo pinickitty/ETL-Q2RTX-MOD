@@ -87,6 +87,7 @@ static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a ma
 static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
+static cvar_t *etl_show_parts;      // > 0: list the main view's model entities (first person, or all with 2) once, then count down
 static cvar_t *etl_model_axes;      // A MODEL'S OWN AXES: 1 = squashed/scaled axes drawn as the game gave them; 0 = angles + one scale
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
@@ -1240,6 +1241,27 @@ static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
     return true;
 }
 
+/* etl_show_parts: the main view's model entities as the game handed them -
+   model, kind, renderfx, frame, the rows' lengths, the tag it hangs on, the
+   custom shader and skin - once a frame while the cvar counts down (1: the
+   first-person ones only, 2 and up: all). Which of a gun's parts reach us. */
+static void etl_list_parts(const ete_scene_t *scene, const ete_view_t *view)
+{
+    const bool all = etl_show_parts->integer > 1;
+    for (int i = 0; i < view->num_entities; i++) {
+        const ete_entity_t *e = &scene->entities[view->first_entity + i];
+        if (e->type != ETE_ENT_MODEL || (!all && !(e->renderfx & ETE_RF_FIRST_PERSON)))
+            continue;
+        Com_Printf("ET: part %d: %s type %d rfx 0x%x frame %d/%d rows %.3f %.3f %.3f at %.1f %.1f %.1f tag %s shader %s(%d) skin %s(%d)\n",
+                   view->first_entity + i, e->model_name ? e->model_name : "?", e->model_type, e->renderfx, e->frame, e->old_frame,
+                   VectorLength(e->axis[0]), VectorLength(e->axis[1]), VectorLength(e->axis[2]),
+                   e->origin[0], e->origin[1], e->origin[2], e->tag_name ? e->tag_name : "",
+                   e->shader_name ? e->shader_name : "", e->custom_shader, e->skin_name ? e->skin_name : "", e->custom_skin);
+    }
+    Com_Printf("ET: parts listed (%d entities in the view)\n", view->num_entities);
+    Cvar_SetInteger(etl_show_parts, etl_show_parts->integer > 2 ? etl_show_parts->integer - 1 : 0, FROM_CODE);
+}
+
 static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)
 {
     entity_t ent;
@@ -2053,6 +2075,8 @@ void CL_ETL_RenderView(void)
     etl_take_remaps(scene);
     if (view) {
         etl_take_lightning(scene, view);    // (before the models: their light has it)
+        if (etl_show_parts->integer)
+            etl_list_parts(scene, view);
         for (int i = 0; i < view->num_entities; i++) {
             const ete_entity_t *e = &scene->entities[view->first_entity + i];
             if (e->type == ETE_ENT_SPRITE && etl_effects->integer)
@@ -2789,6 +2813,7 @@ void CL_ETL_Init(void)
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_model_axes = Cvar_Get("etl_model_axes", "0", 0);
+    etl_show_parts = Cvar_Get("etl_show_parts", "0", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "2", 0);
     etl_rain = Cvar_Get("etl_rain", "1", CVAR_ARCHIVE);

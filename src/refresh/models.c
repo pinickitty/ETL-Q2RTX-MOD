@@ -51,6 +51,7 @@ cvar_t    *cl_md5_models;
 cvar_t    *cl_classic_railgun;
 cvar_t    *cl_md5_flash_hide;
 cvar_t    *cl_testmodel;
+static cvar_t *etl_model_md3_first;
 cvar_t    *cl_testfps;
 cvar_t    *cl_testalpha;
 qhandle_t  cl_testmodel_handle = -1;
@@ -497,6 +498,29 @@ static void et_shaders_add(et_shaders_t *s, const char *name)
     s->count++;
 }
 
+/* AN .MDC NAME WITH AN .MD3 FILE (2026-12-21, review_day/fixes/cup). ET's
+   renderer loads a model named .md3 or .mdc the same way: the .md3 of that
+   name first, then the .mdc (tr_model.c RE_RegisterModel: the name's last
+   letter made '3', then 'c'). Its .weap files name some first-person parts
+   .mdc that exist only as .md3 - the KAR98's and GPG40's rifle-grenade cup
+   (v_kar98_barrel2, its clamp barrel5 and screw barrel6), the GPG40's right
+   hand (barrel3) - and here only an .md3 name fell back to the .mdc: such a
+   part did not load and was not drawn (etl.c counts it "unloaded"), so our
+   KAR98 had no cup at the muzzle. etl_model_md3_first 1 (default): an .mdc name loads
+   the .md3 of that name when there is one, as ET does; 0: as before. Writes
+   the file to read into out; false when the name is to be read as it is. */
+static bool MOD_ETMd3First(const char *name, char *out, size_t size)
+{
+    const size_t len = strlen(name);
+
+    if (!etl_model_md3_first || !etl_model_md3_first->integer || len < 5 || len >= size ||
+        Q_stricmp(name + len - 4, ".mdc"))
+        return false;
+    memcpy(out, name, len + 1);
+    out[len - 1] = '3';
+    return FS_FileExists(out);
+}
+
 static const et_shaders_t *et_model_shaders(const char *model, const char *skin)
 {
     byte *data = NULL;
@@ -514,7 +538,8 @@ static const et_shaders_t *et_model_shaders(const char *model, const char *skin)
     Q_strlcpy(s->skin, skin, sizeof(s->skin));
     et_shaders[et_num_shaders++] = s;
 
-    len = FS_LoadFile(model, (void **)&data);
+    char md3[MAX_QPATH];
+    len = FS_LoadFile(MOD_ETMd3First(model, md3, sizeof(md3)) ? md3 : model, (void **)&data);
     if (!data && strlen(model) > 4 && !Q_stricmp(model + strlen(model) - 4, ".md3")) {
         char mdc[MAX_QPATH];
         Q_strlcpy(mdc, model, sizeof(mdc));
@@ -949,6 +974,13 @@ qhandle_t R_RegisterModel(const char *name)
     if (MOD_MergedModel(normalized, source, sizeof(source), &skin_base))
         load_name = source;
     MOD_SkinModel(normalized, source, sizeof(source));     // an ET model asked for by its skin
+    {
+        char md3[MAX_QPATH];
+        if (MOD_ETMd3First(source, md3, sizeof(md3))) {     // ET's .md3 before its .mdc (MOD_ETMd3First)
+            Q_strlcpy(source, md3, sizeof(source));
+            load_name = source;
+        }
+    }
     srclen = strlen(source);
 
     // Always prefer models from the game dir, even if format might be 'inferior'
@@ -1346,6 +1378,11 @@ void MOD_Init(void)
     // to a point there, so its glow does not light the gun or show in
     // reflections; 0 = draw it where the model puts it. Takes effect live.
     cl_md5_flash_hide = Cvar_Get("cl_md5_flash_hide", "1", 0);
+
+    // An .mdc name loads the .md3 of that name when there is one, as ET's
+    // renderer does (MOD_ETMd3First; default on); 0 = the .mdc only. For the models
+    // registered after it is set (set it before the map, or in et.cfg).
+    etl_model_md3_first = Cvar_Get("etl_model_md3_first", "1", 0);
 
     // Path to the test model - can be an .md2, .md3 or .iqm file
     cl_testmodel = Cvar_Get("cl_testmodel", "", 0);
