@@ -75,6 +75,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on ET's game clock, 0 ours - see SHADER CLOCK
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
+static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
@@ -83,6 +84,7 @@ static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a ma
 static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
+static cvar_t *etl_model_axes;      // A MODEL'S OWN AXES: 1 = squashed/scaled axes drawn as the game gave them; 0 = angles + one scale
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
 static cvar_t *etl_coronas_numbers; // ... added in the picture's display numbers, this strength (1 the game's); 0 in light - see CORONAS
@@ -100,6 +102,7 @@ typedef enum {
 #define ETL_SKINNED_CACHE   1024
 #define ETL_PICS            1024    // ET's 2D shaders' pictures
 #define ETL_FX_SHADERS      1024    // shaders its effects drew with
+#define ETL_FX_PRELOAD_SPARE 256    // of them, not filled ahead of time (etl_fx_preload_new)
 #define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
 #define ETL_MAX_DECALS      1024    // marks kept (the oldest go first)
 
@@ -114,6 +117,7 @@ static struct {
     unsigned            start_ms;   // cls.realtime at its map's start
     int                 script_next;    // etl_script items done
     int                 world_serial;
+    int                 fx_preloaded;   // ET's shader handles below this were looked at (etl_fx_preload_new)
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
     int                 models[ETL_MODEL_CACHE];
@@ -227,6 +231,7 @@ static void etl_clear_models(void)
     memset(etl.models, 0, sizeof(etl.models));
     etl.numskinned = 0;
     etl.numfx = 0;
+    etl.fx_preloaded = 0;
     etl.numpics = 0;
     etl_flare_pic = 0;
     etl_coronas_reset();
@@ -931,6 +936,29 @@ static void etl_axis_to_angles(const float axis[3][3], vec3_t angles)
     angles[ROLL] = RAD2DEG(atan2f(l[2], u[2]));
 }
 
+/* A MODEL'S OWN AXES. GL1 draws a model through its axes as the game gives
+   them (R_RotateForEntity: the rows are the matrix; nonNormalizedAxes only
+   changes its lighting and culling), so a squash in them is drawn. Ours made
+   angles and one scale of them (the first row's length, and only with
+   nonNormalizedAxes) - right for a turned or evenly scaled model, not for one
+   squashed along one way: cg_weapons.c CG_AddViewWeapon shortens the Allied
+   bazooka's view model to 0.8 along its forward ("so it has bigger distance
+   to our crosshair"), and every part on its tags (tube, hands, sight;
+   CG_PositionEntityOnTag multiplies the tag's axes by the parent's) inherits
+   the squash WITHOUT the flag: we drew them a quarter longer, the tube reaching
+   further up the view and nearer the eye than in the game. etl_model_axes 1
+   hands such axes over whole (entity_t.has_axis); 0 = as before. */
+static bool etl_axes_squashed(const float axis[3][3])
+{
+    for (int i = 0; i < 3; i++) {
+        if (fabsf(DotProduct(axis[i], axis[i]) - 1.0f) > 2e-3f)
+            return true;
+        if (fabsf(DotProduct(axis[i], axis[(i + 1) % 3])) > 2e-3f)
+            return true;
+    }
+    return false;
+}
+
 // (etl.models: what is kept for a model that did not load)
 #define ETL_NO_MODEL    INT_MIN
 
@@ -1227,6 +1255,11 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
     VectorCopy(e->origin, ent.oldorigin);
     etl_axis_to_angles(e->axis, ent.angles);
     ent.scale = e->scaled ? VectorLength(e->axis[0]) : 1.0f;
+    if (etl_model_axes->integer && etl_axes_squashed(e->axis)) {
+        ent.has_axis = true;
+        for (int i = 0; i < 3; i++)
+            VectorCopy(e->axis[i], ent.axis[i]);
+    }
     ent.frame = e->frame;
     ent.oldframe = e->old_frame;
     ent.backlerp = e->backlerp;
@@ -1386,6 +1419,62 @@ static int etl_fx_shader(const char *name)
         Com_Printf("ET: effect shader %s -> %s, blend %d, image %d (fx %d)\n", name, found, etl.fx[index].blend,
                    etl.fx[index].image, index);
     return etl.fx[index].image ? index : -1;
+}
+
+/* EFFECT PICTURES AHEAD OF TIME (etl_fx_preload 1). An effect's picture used
+   to be loaded the first time ET drew with its shader (etl_fx_shader). That is
+   mid-frame: the renderer makes its GPU image at the NEXT frame's start, and a
+   quad whose picture is not on the GPU yet is not drawn that frame (vkpt
+   transparency.c quad_drawable - else the invalid texture's magenta square).
+   A panzerfaust's explosion is five puffs on the same one of 23 pictures
+   (explode1anim1..23), so on a session's FIRST explosion each step to a new
+   picture dropped all five puffs for a frame: the explosion "vanished" once
+   or more mid-life (fixes/vanish/INDEX.txt). ET's game registers all its
+   effect shaders at its start (cg_particles.c, CG_RegisterGraphics) - their
+   pictures are loaded here as soon as ET has them, before any frame draws
+   with them, as GL1 loads them in trap_R_RegisterShader. Not the world's
+   and models' (they are materials, loaded with the map) nor 2D's.
+   OFF by default (2026-12-21): the ~300 pictures made the first frame after a
+   map load 1 -> 6.5 s (all 28 test maps: load 18.1 -> 23.1 s); to be made
+   cheaper before it goes on. */
+static bool etl_fx_preload_name(const char *name)
+{
+    static const char *const skip[] = {
+        "textures/", "models/", "ui/", "gfx/2d/", "gfx/hud/", "gfx/limbo/", "gfx/loading/", "menu/",
+        "levelshots/", "fonts/", "icons/", "simpleicons/", "console", "white", NULL
+    };
+    if (!name || !Q_isalpha(*name))
+        return false;
+    for (int i = 0; skip[i]; i++)
+        if (!Q_strncasecmp(name, skip[i], strlen(skip[i])))
+            return false;
+    return true;
+}
+
+static void etl_fx_preload_new(void)
+{
+    if (!etl_fx_preload->integer || !etl.api->asset_count || !etl.api->asset_name)
+        return;
+    const int count = etl.api->asset_count(ETE_ASSET_SHADER);
+    if (etl.fx_preloaded < 1)
+        etl.fx_preloaded = 1;          // 0 is the renderer's default
+    if (count <= etl.fx_preloaded)
+        return;
+    // room is kept for the shaders effects are first drawn with later (a full
+    // table would leave those undrawn for the rest of the map)
+    int loaded = 0, looked = 0;
+    for (int h = etl.fx_preloaded; h < count && etl.numfx < ETL_FX_SHADERS - ETL_FX_PRELOAD_SPARE; h++) {
+        const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
+        if (!etl_fx_preload_name(name))
+            continue;
+        looked++;
+        if (etl_fx_shader(name) >= 0)
+            loaded++;
+    }
+    if (etl_show->integer > 1 || (etl_show->integer && looked))
+        Com_Printf("ET: effect pictures ahead of time: shaders %d..%d, %d looked at, %d with a picture\n",
+                   etl.fx_preloaded, count - 1, looked, loaded);
+    etl.fx_preloaded = count;
 }
 
 static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
@@ -1745,6 +1834,8 @@ void CL_ETL_RenderView(void)
         etl.world_serial = scene->world_serial;
         etl_clear_models();
     }
+    if (scene)
+        etl_fx_preload_new();
 
     // a local client can start in the limbo menu, which draws only its small
     // camera: closed (it is opened again by toggling) once it has been all
@@ -2461,6 +2552,7 @@ void CL_ETL_Init(void)
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
+    etl_fx_preload = Cvar_Get("etl_fx_preload", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
@@ -2468,6 +2560,7 @@ void CL_ETL_Init(void)
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);
+    etl_model_axes = Cvar_Get("etl_model_axes", "0", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "2", 0);
     etl_rain = Cvar_Get("etl_rain", "1", CVAR_ARCHIVE);
