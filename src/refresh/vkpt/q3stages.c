@@ -707,6 +707,33 @@ static bool q3_shown_as_it_is(const q3shader_t *q3)
    only gold they had and came out flat beige - 12 of the 120 real-game views
    (pictures/rg1_cmp). So they are drawn as the game draws them. Only on Enemy
    Territory maps; a map surface's (rgbGen vertex) keeps the rules it had. */
+/* ... OR LIT BY THE PICTURE MULTIPLIED OVER IT (map_et_env_lit_filter, 1;
+   2026-12-21). The MG42's belt (models/multiplayer/mg42/bullet, v_mg42_barrel2's
+   cartridges) draws envmap_gold.tga unlit (rgbGen identity, tcGen environment)
+   and multiplies bullet_yd.tga over it lit by the model's light (blendFunc
+   GL_DST_COLOR GL_ZERO, rgbGen lightingDiffuse): gold x picture x light, a
+   bright brass. An opaque reflection map with only a filter after it is
+   q3_analyze's chrome, so it was a mirror of base 230 (material.c) instead -
+   it reflected the dim room and the bullet_yd picture was gone: dark grey
+   cartridges where the game shows brass (review_day/fixes/cup, MG42 survey).
+   1 = such a reflection map - not lit itself, but a stage after it that
+   multiplies what is drawn (filter) is lit by lightingDiffuse - counts as lit
+   here, so the shader is drawn by its stages, as the game draws it. Of every
+   shader in pak0-2, legacy and the maps' pk3s only that one is such
+   (review_day/fixes/brass/scripts/envscan2.py). Read as the program is built (a
+   map load, 'mat reload'). 0 = chrome, as before. */
+static bool env_lit_by_filter(const q3shader_t *q3, int i)
+{
+    if (Cvar_Get("map_et_env_lit_filter", "1", 0)->integer == 0)
+        return false;
+    for (int k = i + 1; k < q3->num_stages; k++) {
+        const q3stage_t *st = &q3->stages[k];
+        if (st->blend == Q3BLEND_FILTER && !st->lightmap && !st->env_map && st->rgbgen_diffuse)
+            return true;
+    }
+    return false;
+}
+
 bool vkpt_q3_env_as_drawn(const q3shader_t *q3)
 {
     if (!q3 || q3->sky || q3->portal || !BSP_Q3_IsEnemyTerritory())
@@ -716,7 +743,7 @@ bool vkpt_q3_env_as_drawn(const q3shader_t *q3)
         const q3stage_t *st = &q3->stages[i];
         if (!st->env_map || st->lightmap)
             continue;
-        if (!st->rgbgen_diffuse)
+        if (!st->rgbgen_diffuse && !env_lit_by_filter(q3, i))
             return false;
         any = true;
     }
