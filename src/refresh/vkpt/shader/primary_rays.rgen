@@ -1614,6 +1614,38 @@ main()
 			trace_geometry_ray(ray, true, cull_mask);
 		}
 
+		/* VIEW WEAPON NEAR PLANE (pt_view_weapon_znear, global_ubo.h). The game
+		   clips its first-person models at its near plane; the eye's ray here
+		   started at the eye and took whatever of them came nearer - the
+		   panzerfaust's reload swings hands and tube through the eye, unlit
+		   insides filling the view. A weapon hit nearer than the plane (along
+		   the view, as the game's projection measures it) is passed over and the
+		   ray traced on behind it; only pixels whose first hit is such a hit pay. */
+		if (global_ubo.pt_view_weapon_znear > 0.0)
+		{
+			/* the game's plane comes nearer with a wide view (GL1 tr_main.c
+			   R_SetupProjection: past 90 degrees across, r_znear / ((fov_x - 90)
+			   * 0.09 + 1); 3 -> 1.22 at 16:9's 106.3) - client/etl.c's coronas
+			   take the same. P[0][0] = 1 / tan(fov_x / 2) (matrix.c). */
+			float znear = global_ubo.pt_view_weapon_znear;
+			if (global_ubo.P[0][0] > 0.0)
+			{
+				const float fov_x = degrees(2.0 * atan(1.0 / global_ubo.P[0][0]));
+				if (fov_x > 90.0)
+					znear /= (fov_x - 90.0) * 0.09 + 1.0;
+			}
+			const float along = abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz)));
+			Ray past = ray;
+			for (int i = 0; i < 4 && found_intersection(ray_payload_geometry); i++)
+			{
+				if ((get_hit_material_id(ray_payload_geometry) & MATERIAL_FLAG_WEAPON) == 0
+					|| ray_payload_geometry.hit_distance * along >= znear)
+					break;
+				past.t_min = ray_payload_geometry.hit_distance + 0.01;
+				trace_geometry_ray(past, true, cull_mask);
+			}
+		}
+
 		// HEAT HAZE: bent through any it crossed, and traced on (bend_through_haze)
 		if (global_ubo.haze_count > 0 && global_ubo.pt_heat_haze > 0.0)
 			bend_through_haze(ray, cull_mask);
