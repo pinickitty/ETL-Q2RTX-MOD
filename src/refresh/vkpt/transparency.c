@@ -56,6 +56,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPRITE_INFO_GLOW       32   // r_quad_t R_QUAD_FX: added as Doom 3 added it, at the exposure; alpha = brightness (EFFECT MATERIALS)
 #define SPRITE_INFO_FILTER     64   // r_quad_t R_QUAD_FILTER (with SPRITE_INFO_DARKEN): what is under it times its picture (a Doom 3 wound)
 #define SPRITE_INFO_STAIN      128  // r_quad_t R_QUAD_STAIN (with FILTER): what is under it toward its tint by its picture's alpha (a melted monster's blood pool)
+#define SPRITE_INFO_ORDER_SHIFT 16  // bits 16-31: r_quad_t.order, its place in the game's drawing order (GL1 ORDER, pt_q3_effect_gl_order); 0 by distance
 #define SPRITE_UV_SCALE        4096.0f  // 16 bits signed: +-8, in 1/4096ths
 
 
@@ -1614,6 +1615,8 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 				sprite_info[4 + k] = ((uint32_t)(uint16_t)(int16_t)t << 16) | (uint32_t)(uint16_t)(int16_t)s;
 			}
 		}
+		if (q->order > 0)
+			sprite_info[3] |= (uint32_t)min(q->order, 0xffff) << SPRITE_INFO_ORDER_SHIFT;
 		for (int k = 0; k < 4; k++)
 			VectorCopy(q->corner[k], vertex_positions[k]);
 		vertex_positions += 4;

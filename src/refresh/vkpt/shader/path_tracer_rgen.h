@@ -819,7 +819,8 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 
 		if (transparent.a > 0)
 		{
-			update_payload_transparency(ray_payload_effects, transparent, hitT);
+			update_payload_transparency(ray_payload_effects, transparent,
+				(!isProcedural && sbtOffset == SBTO_SPRITE) ? sprite_order_t(primitiveID, hitT) : hitT);
 			// pt_dlss_particle_layer 2 - see update_payload_dominant
 			update_payload_dominant(ray_payload_effects, transparent.a, hitT,
 				(!isProcedural && sbtOffset == SBTO_PARTICLE) ? uint(primitiveID / 2 + 1) : 0u);

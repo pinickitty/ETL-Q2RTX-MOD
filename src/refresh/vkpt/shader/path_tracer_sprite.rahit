@@ -57,7 +57,7 @@ void main()
 	}
 	else if (transparency.a > 0)
 	{
-		update_payload_transparency(ray_payload, transparency, gl_HitTEXT);
+		update_payload_transparency(ray_payload, transparency, sprite_order_t(gl_PrimitiveID, gl_HitTEXT));
 		update_payload_dominant(ray_payload, transparency.a, gl_HitTEXT, 0u);
 	}
 

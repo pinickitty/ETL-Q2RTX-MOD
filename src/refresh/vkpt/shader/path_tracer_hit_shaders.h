@@ -134,6 +134,20 @@ vec4 pt_logic_beam(int primitiveID, vec2 beam_fade_and_thickness, float hitT, fl
 	return vec4(0);
 }
 
+/* GL1 ORDER (pt_q3_effect_gl_order, global_ubo.h; client etl.c etl_gl_order):
+   an Enemy Territory effect with a place in the game's drawing order (sprite
+   info bits 16-31, 1 = drawn last) is laid over the others by that place, not
+   by its distance - a stand-in distance of half its place, which the
+   payload's near/far blend (update_payload_transparency) orders by. 0, or the
+   switch off: its distance. */
+float sprite_order_t(int primitiveID, float hitT)
+{
+	if (global_ubo.pt_q3_effect_gl_order <= 0.0)
+		return hitT;
+	const uint order = texelFetch(sprite_texure_buffer, (primitiveID / 2) * 2).w >> 16;
+	return order != 0u ? float(order) * 0.5 : hitT;
+}
+
 vec4 pt_logic_sprite(int primitiveID, vec2 bary)
 {
 	const vec3 barycentric = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);

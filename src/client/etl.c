@@ -70,6 +70,9 @@ static cvar_t *etl_connect;         // a server to join (host:port): ET's networ
 static cvar_t *etl_password;        // its join password (ET's "password")
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
 static cvar_t *etl_script;          // timed commands, see above
+static cvar_t *etl_fxlog;          // >0: log this frame's effect quads by shader (veil probe), counts down
+static cvar_t *etl_fxlog_all;      // >0: etl_fxlog also lists every quad nearer than this (FXQ lines)
+static cvar_t *pt_q3_effect_gl_order_cvar;   // the renderer's pt_q3_effect_gl_order: GL1 ORDER on
 static cvar_t *etl_show;            // 1: a line a second of what was drawn and not
 static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on ET's game clock, 0 ours - see SHADER CLOCK
@@ -149,6 +152,8 @@ static struct {
         bool        rain;       // gfx/misc/raindrop: a drop's triangle kept a pixel wide (etl_add_poly)
         bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
         bool        filter;     // with DECAL_DARKEN: blendfunc filter, a multiply (R_QUAD_FILTER)
+        int         gl_sort;    // GL1's sort for it (tr_shader.c SS_*): stated, or what FinishShader gives (GL1 ORDER)
+        int         handle;     // ET's shader handle (its creation order in GL1), 0 not seen
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -180,6 +185,7 @@ static struct {
 
     // etl_show
     unsigned            show_time;
+    unsigned            order_shown;    // cls.realtime: GL1 ORDER's last line
     int                 drawn, skipped_type[ETE_MODEL_MDX + 1], skipped_kind[ETE_ENT_PORTAL + 1];
     int                 skipped_shader, skipped_load, skipped_other, frames;
 } etl;
@@ -188,6 +194,7 @@ static struct {
 static float etl_joints[ETL_MAX_JOINTS][12];
 // this frame's sprites and polys (refdef_t quads)
 static r_quad_t etl_quads[ETL_MAX_QUADS];
+static short etl_quad_fx[ETL_MAX_QUADS];     // etl_fxlog: each quad's etl.fx
 static qhandle_t etl_flare_pic;       // gfx/misc/flare5.tga, the coronas' picture (CORONAS); -1 not found
 static void etl_coronas_reset(void);
 
@@ -1357,6 +1364,32 @@ static int etl_stage_blend(const q3stage_t *stage, bool *black, bool *filter)
 // etl_fx_preload_new's console line: where its time went (microseconds)
 static uint64_t etl_fx_time_find, etl_fx_time_resolve, etl_fx_time_register;
 
+/* GL1 ORDER (2026-12-21, pt_q3_effect_gl_order; review_day/fixes/veil). ET's GL1
+   draws the frame's blended effects in its shader sort order (tr_main.c
+   R_SortDrawSurfs: the shader's sortedIndex - its sort, then the order the
+   shaders were created in - not their distance): the panzerfaust's muzzle
+   smoke (smokeParticle, cg_weapons.c: a puff every few frames at the muzzle,
+   ~9 units from the eye, for a second) is created before the explosion's
+   cards, so the explosion 400 units away is drawn OVER the smoke round the
+   eye - a compact cream ball on the grey. By depth the smoke covers it.
+   A shader's sort as tr_shader.c gives it: stated (q3shader's numbers; its
+   "additive" 9 is the game's SS_BLEND1 10), else a polygonOffset one a decal
+   (4), a blended one that does not write depth SS_BLEND0 (9), one that does
+   seeThrough (5), else opaque (3). */
+static int etl_gl_sort(const q3shader_t *sh)
+{
+    if (sh->sort)
+        return sh->sort == 9 ? 10 : sh->sort;
+    if (sh->polygon_offset)
+        return 4;
+    for (int k = 0; k < sh->num_stages; k++) {
+        const q3stage_t *st = &sh->stages[k];
+        if (st->blend != Q3BLEND_OPAQUE)
+            return st->depth_write ? 5 : 9;
+    }
+    return 3;
+}
+
 // a shader's picture and blend, looked up once a world
 static int etl_fx_shader(const char *name)
 {
@@ -1376,6 +1409,8 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
     etl.fx[index].rain = etl.fx[index].filter = false;
     etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
+    etl.fx[index].gl_sort = 3;      // (an implicit shader's picture: opaque, as the game sorts it)
+    etl.fx[index].handle = 0;
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
     uint64_t tq = Sys_Microseconds();
@@ -1401,6 +1436,7 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].alpha_entity = stage->alphagen_entity;
         bool black, filter;
         etl.fx[index].blend = etl_stage_blend(stage, &black, &filter);
+        etl.fx[index].gl_sort = etl_gl_sort(sh);
         etl.fx[index].filter = filter;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
@@ -1505,6 +1541,7 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
         etl.fx_dropped++;
         return NULL;
     }
+    etl_quad_fx[etl.num_quads] = (short)fx;
     r_quad_t *q = &etl_quads[etl.num_quads++];
     memset(q, 0, sizeof(*q));
     q->image = etl.fx[fx].image;
@@ -1547,6 +1584,72 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
     return q;
 }
 
+// etl_fxlog (veil probe): this frame's quads by shader - how many, how near the eye, how many envelop it
+static void etl_fxlog_frame(const ete_view_t *view)
+{
+    typedef struct { int n, env, near64; float amin, amax, asum_env, dmin, hmax; } acc_t;
+    static acc_t acc[ETL_FX_SHADERS];
+    memset(acc, 0, sizeof(acc));
+    int shown = 0;
+    Com_Printf("FXLOG view %d eye %.2f %.2f %.2f angles %.3f %.3f %.3f fov %.3f %.3f size %dx%d quads %d\n", view ? view->time : -1,
+               etl.view_origin[0], etl.view_origin[1], etl.view_origin[2], etl.view_angles[0], etl.view_angles[1], etl.view_angles[2],
+               cl.refdef.fov_x, cl.refdef.fov_y, cl.refdef.width, cl.refdef.height, etl.num_quads);
+    for (int i = 0; i < etl.num_quads; i++) {
+        const r_quad_t *q = &etl_quads[i];
+        const int fx = etl_quad_fx[i];
+        if (fx < 0 || fx >= ETL_FX_SHADERS)
+            continue;
+        vec3_t c = { 0, 0, 0 }, d;
+        for (int k = 0; k < 4; k++)
+            VectorAdd(c, q->corner[k], c);
+        VectorScale(c, 0.25f, c);
+        float h = 0;
+        for (int k = 0; k < 4; k++) {
+            VectorSubtract(q->corner[k], c, d);
+            h = max(h, VectorLength(d));
+        }
+        VectorSubtract(c, etl.view_origin, d);
+        const float dist = VectorLength(d);
+        acc_t *a = &acc[fx];
+        if (!a->n) { a->amin = 9; a->dmin = 1e9f; }
+        a->n++;
+        a->amin = min(a->amin, q->alpha); a->amax = max(a->amax, q->alpha);
+        a->dmin = min(a->dmin, dist); a->hmax = max(a->hmax, h);
+        if (dist < 64) a->near64++;
+        // the eye inside the card's circle (a card facing the eye and wider than its distance fills the view)
+        if (dist < h) { a->env++; a->asum_env += q->alpha; }
+        if (etl_fxlog_all->integer && dist < etl_fxlog_all->value) {
+            Com_Printf("FXQ %s %.4f %08x %d", etl.fx[fx].name, q->alpha, q->rgba, q->flags);
+            for (int k = 0; k < 4; k++)
+                Com_Printf(" %.2f %.2f %.2f %.3f %.3f", q->corner[k][0], q->corner[k][1], q->corner[k][2], q->st[k][0], q->st[k][1]);
+            Com_Printf("\n");
+        }
+        if (dist < 1.5f * h && shown < 24 && etl_fxlog->integer >= 1) {
+            shown++;
+            vec3_t e1, e2, nrm, fwd, rt, up;
+            AngleVectors(etl.view_angles, fwd, rt, up);
+            VectorSubtract(q->corner[1], q->corner[0], e1);
+            VectorSubtract(q->corner[2], q->corner[0], e2);
+            CrossProduct(e1, e2, nrm);
+            VectorNormalize(nrm);
+            float dmin = 1e9f, dmax = -1e9f;
+            for (int k = 0; k < 4; k++) {
+                vec3_t o;
+                VectorSubtract(q->corner[k], etl.view_origin, o);
+                dmin = min(dmin, DotProduct(o, fwd)); dmax = max(dmax, DotProduct(o, fwd));
+            }
+            Com_Printf("FXLOG  near %s dist %.1f half %.1f alpha %.3f rgba %08x blend %d fwd/right/up %.1f %.1f %.1f depth %.1f..%.1f |n.f| %.2f\n",
+                       etl.fx[fx].name, dist, h, q->alpha, q->rgba, q->blend, DotProduct(d, fwd), DotProduct(d, rt), DotProduct(d, up),
+                       dmin, dmax, fabsf(DotProduct(nrm, fwd)));
+        }
+    }
+    for (int fx = 0; fx < etl.numfx; fx++)
+        if (acc[fx].n)
+            Com_Printf("FXLOG  shader %-28s n %4d near64 %3d envelop %3d (alpha sum %.2f) alpha %.3f-%.3f dmin %.1f halfmax %.1f\n",
+                       etl.fx[fx].name, acc[fx].n, acc[fx].near64, acc[fx].env, acc[fx].asum_env, acc[fx].amin, acc[fx].amax,
+                       acc[fx].dmin, acc[fx].hmax);
+}
+
 // a sprite: a square facing the view, turned by its rotation
 static void etl_add_sprite(const ete_view_t *view, const ete_entity_t *e)
 {
@@ -1555,6 +1658,8 @@ static void etl_add_sprite(const ete_view_t *view, const ete_entity_t *e)
         etl.fx_dropped++;
         return;
     }
+    if (e->custom_shader > 0)
+        etl.fx[fx].handle = e->custom_shader;
     r_quad_t *q = etl_new_quad(fx, e->shader_rgba);
     if (!q)
         return;
@@ -1642,6 +1747,8 @@ static void etl_add_rail(const ete_entity_t *e)
         etl.fx_dropped++;
         return;
     }
+    if (e->custom_shader > 0)
+        etl.fx[fx].handle = e->custom_shader;
     vec3_t dir, to_start, to_end, side;
     VectorSubtract(e->origin, e->old_origin, dir);
     const float len = VectorNormalize(dir);
@@ -1697,6 +1804,8 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
         etl.fx_dropped++;
         return;
     }
+    if (p->shader > 0)
+        etl.fx[fx].handle = p->shader;
     const ete_poly_vert_t *v = &scene->poly_verts[p->first_vert];
 
     if (p->num_indexes >= 3) {
@@ -1794,6 +1903,8 @@ static void etl_take_decals(const ete_scene_t *scene)
     for (int i = 0; i < scene->num_decals; i++) {
         const ete_decal_t *d = &scene->decals[i];
         const int fx = etl_fx_shader(d->shader_name);
+        if (fx >= 0 && d->shader > 0)
+            etl.fx[fx].handle = d->shader;
         etl_decal_t dec;
         if (fx < 0 || !etl_decal_place(d, &dec)) {
             etl.fx_dropped++;
@@ -1936,6 +2047,10 @@ void CL_ETL_RenderView(void)
         }
         etl.quads_total += etl.num_quads;
         etl.frames++;
+        if (etl_fxlog->integer > 0) {
+            etl_fxlog_frame(view);
+            Cvar_SetInteger(etl_fxlog, etl_fxlog->integer - 1, FROM_CODE);
+        }
     }
 
     if (etl_show->integer && cls.realtime - etl.show_time >= 1000) {
@@ -2484,6 +2599,54 @@ static void etl_coronas_reset(void)
     etl_corona_frame += 2;
 }
 
+/* GL1 ORDER: each quad's place in GL1's drawing order (r_quad_t.order, 1 =
+   drawn last, on top), when the renderer's pt_q3_effect_gl_order is on (default
+   0): its shader's sort, then the shader's handle (GL1 hands them out in
+   creation order). The renderer lays the effects over each other in that order instead of by distance
+   (pt_q3_effect_gl_order, path_tracer_transparency.glsl); walls still hide
+   what is behind them, as GL1's depth test does. Quads of one shader share
+   a place (GL1 draws them in the order they came, all the same picture). */
+static void etl_gl_order(void)
+{
+    static int keys[ETL_MAX_QUADS], uniq[ETL_MAX_QUADS];
+    if (pt_q3_effect_gl_order_cvar->integer <= 0) {
+        for (int i = 0; i < etl.num_quads; i++)
+            etl_quads[i].order = 0;
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < etl.num_quads; i++) {
+        const int fx = etl_quad_fx[i];
+        keys[i] = (fx >= 0 && fx < etl.numfx) ? (etl.fx[fx].gl_sort << 20) | (etl.fx[fx].handle & 0xfffff) : 0;
+        int k;
+        for (k = 0; k < n && uniq[k] != keys[i]; k++)
+            ;
+        if (k == n)
+            uniq[n++] = keys[i];
+    }
+    // ascending: the first drawn first
+    for (int a = 1; a < n; a++)
+        for (int b = a; b > 0 && uniq[b - 1] > uniq[b]; b--) {
+            const int t = uniq[b]; uniq[b] = uniq[b - 1]; uniq[b - 1] = t;
+        }
+    for (int i = 0; i < etl.num_quads; i++) {
+        int k = 0;
+        while (k < n && uniq[k] != keys[i])
+            k++;
+        etl_quads[i].order = n - k;     // the last drawn 1
+    }
+    if (etl_fxlog->integer > 0 || (etl_show->integer > 2 && cls.realtime - etl.order_shown >= 1000)) {
+        etl.order_shown = cls.realtime;
+        for (int k = 0; k < n; k++)
+            for (int i = 0; i < etl.num_quads; i++)
+                if (keys[i] == uniq[k]) {
+                    Com_Printf("ET: GL1 order %d (place %d): sort %d handle %d %s\n", k, n - k, keys[i] >> 20,
+                               keys[i] & 0xfffff, etl.fx[etl_quad_fx[i]].name);
+                    break;
+                }
+    }
+}
+
 void CL_ETL_FixRefdef(void)
 {
     if (!CL_ETL_Active() || !etl.have_view)
@@ -2493,6 +2656,7 @@ void CL_ETL_FixRefdef(void)
                         ((etl.view_rdflags & ETE_RDF_UNDERWATER) ? RDF_UNDERWATER : 0);
     Vector4Clear(cl.refdef.blend);
     if (etl_entities->integer && etl.num_quads) {
+        etl_gl_order();
         cl.refdef.num_quads = etl.num_quads;
         cl.refdef.quads = etl_quads;
     }
@@ -2569,6 +2733,9 @@ void CL_ETL_Init(void)
     etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);
+    etl_fxlog = Cvar_Get("etl_fxlog", "0", 0);
+    pt_q3_effect_gl_order_cvar = Cvar_Get("pt_q3_effect_gl_order", "0", 0);
+    etl_fxlog_all = Cvar_Get("etl_fxlog_all", "0", 0);
     etl_entities = Cvar_Get("etl_entities", "1", 0);
     etl_shader_clock = Cvar_Get("etl_shader_clock", "0", 0);
     etl_close_limbo = Cvar_Get("etl_close_limbo", "1", 0);

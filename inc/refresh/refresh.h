@@ -125,6 +125,9 @@ typedef struct r_quad_s {
     // "doom3/particles/impfireball2/smokepuff" (vkpt transparency.c EFFECT
     // MATERIALS); NULL: the picture's own
     const char  *system;
+    // GL1 ORDER (client etl.c etl_gl_order): its place in the game's drawing
+    // order, 1 drawn last (on top); 0 = laid by distance
+    int         order;
 } r_quad_t;
 
 #define R_QUAD_ST       1
