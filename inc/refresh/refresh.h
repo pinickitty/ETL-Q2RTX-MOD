@@ -353,6 +353,16 @@ typedef struct dlight_s {
     // thirds of its reach, where the two are nearest.
     // Below 0: no reach, but within 16 units as bright as at 16, as q3map2 has it.
     float   reach;
+
+    // AN ENEMY TERRITORY DLIGHT AS GL1 LAYS IT (2026-12-22; V_SetLightGL1,
+    // client etl.c FLASH LIGHT, GL1). Above 0: the game's intensity; the light
+    // is not traced - vkpt multiplies the surfaces round it in the screen's
+    // numbers as GL1's dynamic light pass does (q3stages.c q3_flash_upload,
+    // q3_compose.glsl THE GAME'S LIGHTNING). `radius` is then the game's.
+    // gl1_smooth: worked at every pixel, not at a triangle's corners. 0: a
+    // light as any other.
+    float   gl1;
+    bool    gl1_smooth;
 } dlight_t;
 
 typedef struct particle_s {
@@ -852,9 +862,15 @@ bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t siz
 // ...and an .mdm's bones as ET's game posed them (count 3x4 row-major
 // matrices, model space): where its bind pose is fitted from when it loads
 void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count);
+// true once ET's game has posed any body: an .mdm it has not posed is then fitted
+// from that pose (model_mdm.c A BODY NOT POSED YET)
+bool R_ETMDMPoseKnown(void);
 // ET's shader remaps now (its RemapShader): models made by R_ETSkinnedModel
 // from here on have their surfaces' shaders swapped by them (refresh/models.c)
 void R_ETShaderRemaps(int count, const char *const *from, const char *const *to);
+// a shader an ET .skin names, its texture loaded as a model's surface takes it
+// (client/etl.c etl_model_preload); false if it gave none. NULL: no such loading
+extern bool    (*R_ETPreloadSkin)(const char *shader);
 // for a model only R_DrawModel2D draws (models.c): kept out of the path tracer's
 // decision to compile the Quake III code in
 qhandle_t R_RegisterModel2D(const char *name);

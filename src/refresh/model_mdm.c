@@ -72,6 +72,7 @@ static struct {
     float   bones[MDM_MAX_BONES][12];
 } mdm_poses[MDM_POSES];
 static int mdm_num_poses;
+static int mdm_last_pose = -1;      // the one the game gave last (R_ETMDMPoseKnown)
 
 void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count)
 {
@@ -90,6 +91,20 @@ void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count)
     Q_strlcpy(mdm_poses[i].name, mdm, sizeof(mdm_poses[i].name));
     mdm_poses[i].count = count;
     memcpy(mdm_poses[i].bones, bones, sizeof(float) * 12 * count);
+    mdm_last_pose = i;
+}
+
+/* A BODY NOT POSED YET (client/etl.c etl_model_preload, review_day/fixes/preload15):
+   the classes' bodies are made at a map's start, before the game has drawn them.
+   Every ET body is the one skeleton (animations/human_base: 53 bones), so the pose
+   the game gave another body is the start its fit takes - as good a start as its
+   own (from nothing the fit stops 3-7x further off: 0.42-0.68 units against
+   0.05-0.20). True once the game has posed any body this run. A body the game
+   draws is given its own pose first (etl_model), so that one is as before.
+   Only with etl_model_preload > 0; 0: from nothing, as before. */
+bool R_ETMDMPoseKnown(void)
+{
+    return mdm_last_pose >= 0;
 }
 
 static const float (*mdm_pose(const char *mdm, int *count))[12]
@@ -508,6 +523,13 @@ bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
     // the bones: as ET's game had them, then fitted
     int num_bones = max_bone + 1, pose_count;
     const float (*start)[12] = mdm_pose(source, &pose_count);
+    bool other = false;
+    if (!start && mdm_last_pose >= 0 && mdm_poses[mdm_last_pose].count > max_bone &&
+        Cvar_VariableInteger("etl_model_preload") > 0) {
+        start = (const float (*)[12])mdm_poses[mdm_last_pose].bones;    // another body's (R_ETMDMPoseKnown)
+        pose_count = mdm_poses[mdm_last_pose].count;
+        other = true;
+    }
     if (start && pose_count > max_bone)
         num_bones = pose_count;     // as many joints as the game poses
     mdm_bone_t *bones = Z_Mallocz(sizeof(*bones) * num_bones);
@@ -522,7 +544,7 @@ bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
     const float after = mdm_fit(bones, num_bones, verts, num_verts, weights, pos, MDM_FIT_PASSES);
     if (Cvar_VariableInteger("etl_show"))
         Com_Printf("%s (%s): %d bones, %d verts, %d surfaces drawn; bind pose fitted from %s: offsets disagree %.3f -> %.3f units\n",
-                source, name, num_bones, num_verts, num_surfs, start ? "the game's pose" : "nothing", before, after);
+                source, name, num_bones, num_verts, num_surfs, other ? "the game's pose of another body" : start ? "the game's pose" : "nothing", before, after);
 
     // the .md5mesh
     mdm_text_t t = { 0 };

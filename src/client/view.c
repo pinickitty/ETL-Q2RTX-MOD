@@ -314,6 +314,19 @@ void V_SetLightReach(float reach)
 	r_dlights[r_numdlights - 1].reach = reach;
 }
 
+// the light most recently added is an Enemy Territory dlight as GL1 lays it:
+// the game's intensity and radius, multiplied in by the renderer, not traced
+// (dlight_t.gl1)
+void V_SetLightGL1(float intensity, float radius, bool smooth)
+{
+	if (r_numdlights <= 0)
+		return;
+
+	r_dlights[r_numdlights - 1].gl1 = intensity;
+	r_dlights[r_numdlights - 1].radius = radius;
+	r_dlights[r_numdlights - 1].gl1_smooth = smooth;
+}
+
 // whether the game's trigger_flashlight state says the light is on
 static bool V_MapFlashlight(void)
 {

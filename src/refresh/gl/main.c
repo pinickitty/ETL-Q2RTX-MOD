@@ -1004,6 +1004,7 @@ void R_RegisterFunctionsGL()
 	// none here: the 2D icons (and a switch from RTX must not keep its hooks)
 	R_DrawModel2D = NULL;
 	R_DrawModelScene2D = NULL;
+	R_ETPreloadSkin = NULL;
 	R_End2DGameLayer = NULL;
 	R_ModelBounds = NULL;
 	R_TileClear = R_TileClear_GL;

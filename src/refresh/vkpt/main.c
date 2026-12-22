@@ -4381,6 +4381,9 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 			return;
 
 		const dlight_t* dlight = dlights + i;
+		// (an Enemy Territory dlight laid as GL1 lays it is not traced: dlight_t.gl1, q3stages.c q3_flash_upload)
+		if (dlight->gl1 > 0.f)
+			continue;
 		light_poly_t* light = light_list + *num_lights;
 
 		// No BSP: a no-world scene (the player setup menu), whose one light list
@@ -14007,6 +14010,25 @@ static bool R_IsHDR_RTX(void)
 	return qvk.surf_is_hdr;
 }
 
+/* An ET .skin's shader, its texture loaded now as a model's surface would load it
+   when the model is first drawn with that skin (vkpt models.c: the MD3 loader's
+   md3_sibling_skin and an .mdm's "et:" mesh both take MAT_Find of the name, a .tga
+   when it has no extension). client/etl.c etl_model_preload: the classes' and
+   weapons' textures made at the map's start, as GL1 makes them in
+   trap_R_RegisterSkin, not at the first frame that draws them. */
+static bool R_ETPreloadSkin_RTX(const char *shader)
+{
+	char name[MAX_QPATH];
+
+	if (!shader || !*shader || Q_strlcpy(name, shader, sizeof(name) - 4) >= sizeof(name) - 4)
+		return false;
+	FS_NormalizePath(name);
+	if (!*COM_FileExtension(name))
+		Q_strlcat(name, ".tga", sizeof(name));
+	const pbr_material_t *mat = MAT_Find(name, IT_SKIN, IF_NONE);
+	return mat && mat->image_base;
+}
+
 void R_RegisterFunctionsRTX()
 {
 	R_Init = R_Init_RTX;
@@ -14059,6 +14081,7 @@ void R_RegisterFunctionsRTX()
 	MOD_LoadMD2 = MOD_LoadMD2_RTX;
 	MOD_LoadMD3 = MOD_LoadMD3_RTX;
 	R_ETWorldRemaps = MAT_ETWorldRemaps;
+	R_ETPreloadSkin = R_ETPreloadSkin_RTX;
 	MOD_LoadIQM = MOD_LoadIQM_RTX;
 	MOD_LoadMD5 = MOD_LoadMD5_RTX;
 	MOD_LoadD3Mesh = MOD_LoadD3Mesh_RTX;

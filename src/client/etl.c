@@ -80,6 +80,8 @@ static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is al
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
+static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
+static cvar_t *etl_follow_wait;     // 1: after ours asked ET's game for a map, the map it is leaving is not followed (etl_follow_world)
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
@@ -108,6 +110,10 @@ static cvar_t *etl_dlights_carried;  // >0: a dlight this close to the eye is th
 static cvar_t *etl_dlights_unbury;   // >0: a dlight inside solid put this far over the top it is under - see FLASH LIGHT
 static cvar_t *etl_dlights_own_dist; // >0: the player's own flash (etl_dlights_carried) no farther than this from the eye - see FLASH LIGHT
 static cvar_t *etl_dlights_linear;   // >0: a dlight as GL1 lays it (its light falls off linearly to its radius), this many times GL1's - see FLASH LIGHT
+static cvar_t *etl_dlights_gl1;      // >0: a ball dlight laid exactly as GL1 lays it, in the screen's numbers and not traced, its intensity x this - see FLASH LIGHT, GL1
+static cvar_t *etl_decals_project;   // 1: a four-point decal (the players' shadow blobs) is put down where ET projects it - see ET's decals
+static cvar_t *etl_dlights_log;      // (debug) >0: this many frames, every dlight the game hands over, logged - see FLASH LIGHT
+static cvar_t *etl_dlights_gl1_smooth; // ... 1: worked at every pixel, not at a triangle's corners as GL1 does - see FLASH LIGHT, GL1
 static cvar_t *etl_dlights_directed; // ... a light from a way (a thunder's flash) as the game lays it on every surface, this strength (1 the game's); 0 a ball light - see LIGHTNING
 
 typedef enum {
@@ -140,6 +146,14 @@ static struct {
     int                 world_serial;
     int                 fx_preloaded;   // ET's shader handles below this were looked at (etl_fx_preload_new)
     int                 pics_preloaded; // ... and for their 2D pictures (etl_2d_preload_new)
+    int                 models_preloaded, skins_preloaded, ranks_preloaded; // ET's model, skin, shader handles below these (etl_model_preload_new)
+    int                 pairs_waiting;  // bodies not made yet (etl_preload_pairs)
+    bool                pairs_spread;   // ... made one a frame
+    char                left_map[MAX_QPATH];    // the map ET was on when ours disconnected from it (etl_follow_wait)
+    char                stale_world[MAX_QPATH]; // ... the one not to follow back to while ET leaves it
+    unsigned            stale_since;
+    bool                stale_noted;
+    unsigned            draw_models, draw_models_us;    // etl_show: models first registered while drawing, this frame
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
     int                 models[ETL_MODEL_CACHE];
@@ -212,6 +226,10 @@ static struct {
     // this frame's lights from a way (LIGHTNING), as refdef_t.q3_lightning has them
     int                 num_lightning;
     vec4_t              lightning[MAX_Q3_LIGHTNING * 2];
+    // ... and its ball dlights laid as GL1 lays them (FLASH LIGHT, GL1), for the models' light:
+    // [0] place, radius; [1] colour, intensity (x etl_dlights_gl1)
+    int                 num_gl1;
+    vec4_t              gl1[32][2];
     int                 remap_serial;   // ete_scene_t.remap_serial last taken
     int                 num_remaps;     // ET's shader remaps in force
     int                 decal_serial;   // the scene whose decals were taken
@@ -301,6 +319,9 @@ static void etl_clear_models(void)
     etl.numfx = 0;
     etl.fx_preloaded = 0;
     etl.pics_preloaded = 0;
+    etl.models_preloaded = etl.skins_preloaded = etl.ranks_preloaded = 0;
+    etl.pairs_waiting = 0;
+    etl.pairs_spread = false;
     etl.numpics = 0;
     etl.numstaged = 0;
     etl_flare_pic = 0;
@@ -660,6 +681,14 @@ void CL_ETL_MapLoaded(void)
             char cmd[MAX_QPATH + 16];
             Q_snprintf(cmd, sizeof(cmd), "%s %s", etl_devmap->integer ? "devmap" : "map", name);
             etl.api->command(cmd);
+            // the map ET's game is leaving, not to be followed back to (etl_follow_world)
+            const char *old = etl.map[0] ? etl.map : etl.left_map;
+            etl.stale_world[0] = 0;
+            if (etl_follow_wait->integer > 0 && old[0] && Q_stricmp(old, name)) {
+                Q_strlcpy(etl.stale_world, old, sizeof(etl.stale_world));
+                etl.stale_since = cls.realtime;
+                etl.stale_noted = false;
+            }
         }
     } else {
         return;
@@ -677,6 +706,8 @@ void CL_ETL_Disconnect(void)
     if (etl.state == ETL_RUNNING && etl.active)
         etl.api->command("disconnect");
     etl.active = false;
+    if (etl.map[0])
+        Q_strlcpy(etl.left_map, etl.map, sizeof(etl.left_map));
     etl.map[0] = 0;
     etl_clear_models();
     Cmd_HoldMapCvars(false);    // (FAIR PLAY, CL_ETL_Frame)
@@ -729,10 +760,21 @@ static void etl_run_script(void)
 static bool etl_has_input(void);
 static void etl_release_keys(void);
 static void etl_2d_preload_new(void);
+static void etl_model_preload_new(void);
 
 /* ET's game went to another map by itself (the next one of its campaign or
    rotation, one picked in its menus): ours follows, and the engine is left
-   as it is (CL_ETL_MapLoaded, CL_ETL_Disconnect). */
+   as it is (CL_ETL_MapLoaded, CL_ETL_Disconnect).
+   NOT BACK TO THE MAP IT IS LEAVING (etl_follow_wait 1; review_day/fixes/preload15,
+   2026-12-22). A map change of ours ("map et/etl_warbell" on oasis) asks ET's game
+   for the new map (CL_ETL_MapLoaded), but until ET's client has loaded it, the
+   scene still names the world it had: oasis. That was taken for ET's game going
+   to oasis by itself, and ours loaded oasis again, then etl_warbell once more
+   when ET got there - THREE maps loaded for one change (fixes/play14 session.log
+   SpawnServer warbell / oasis / warbell, goldrush / warbell / goldrush): the
+   two extra loads cost 7.3 + 18.3 s on the change to etl_warbell there. 1 =
+   the map ours asked ET to leave is not followed while ET's scene still names it
+   (60 s at most), only a map other than that one. 0 = as before. */
 static void etl_follow_world(void)
 {
     const ete_scene_t *scene = etl.api->scene();
@@ -748,7 +790,20 @@ static void etl_follow_world(void)
     if (!Q_strncasecmp(base, "maps/", 5))
         base += 5;
     COM_StripExtension(name, base, sizeof(name));
-    if (!name[0] || !Q_stricmp(name, etl.map))
+    if (!name[0])
+        return;
+    if (etl.stale_world[0]) {
+        if (!Q_stricmp(name, etl.stale_world) && cls.realtime - etl.stale_since < 60000) {
+            if (!etl.stale_noted)
+                Com_Printf("ET: its game is still on %s, the map ours asked it to leave: not followed (etl_follow_wait)\n", name);
+            etl.stale_noted = true;
+            return;
+        }
+        if (etl_show->integer)
+            Com_Printf("ET: its game is off %s after %u ms (now %s)\n", etl.stale_world, cls.realtime - etl.stale_since, name);
+        etl.stale_world[0] = 0;
+    }
+    if (!Q_stricmp(name, etl.map))
         return;
     Com_Printf("ET: its game went to %s: following it\n", name);
     Q_strlcpy(etl.following, name, sizeof(etl.following));
@@ -788,10 +843,15 @@ void CL_ETL_Frame(void)
         return;
     }
     etl_follow_world();
+    if (etl.draw_models && etl_show->integer)
+        Com_Printf("ET: %u models asked for while drawing, %.1f ms\n", etl.draw_models, etl.draw_models_us / 1000.0);
+    etl.draw_models = etl.draw_models_us = 0;
     // the 2D pictures of shaders ET registered in this frame, before our frame
     // starts (R_BeginFrame makes their textures): on the GPU when first drawn
-    if (CL_ETL_Active())
+    if (CL_ETL_Active()) {
         etl_2d_preload_new();
+        etl_model_preload_new();
+    }
 }
 
 /*
@@ -1072,6 +1132,16 @@ static void etl_axes_note(const ete_entity_t *e)
 #define ETL_NO_MODEL    INT_MIN
 
 // ET's model (and skin) as one of ours; 0 for none
+// a model first asked for as it is drawn (etl_show: counted, its time on the line)
+static qhandle_t etl_register_drawn(const char *name)
+{
+    const uint64_t t0 = Sys_Microseconds();
+    const qhandle_t h = R_RegisterModel(name);
+    etl.draw_models++;
+    etl.draw_models_us += (unsigned)(Sys_Microseconds() - t0);
+    return h;
+}
+
 static qhandle_t etl_model(const ete_entity_t *e)
 {
     const char *name = e->model_name ? e->model_name : "";
@@ -1090,7 +1160,7 @@ static qhandle_t etl_model(const ete_entity_t *e)
         if (e->model_type == ETE_MODEL_MDM && e->num_bones > 0 && etl_num_joints >= e->num_bones)
             R_ETSetMDMPose(name, (const float (*)[12])etl_joints[etl_num_joints - e->num_bones], e->num_bones);
         if (R_ETSkinnedModel(name, e->skin_name, alias, sizeof(alias)))
-            h = R_RegisterModel(alias);
+            h = etl_register_drawn(alias);
         if (etl.numskinned < ETL_SKINNED_CACHE) {
             etl.skinned[etl.numskinned].model = e->model;
             etl.skinned[etl.numskinned].skin = e->custom_skin;
@@ -1098,7 +1168,7 @@ static qhandle_t etl_model(const ete_entity_t *e)
             etl.numskinned++;
         }
         if (etl_show->integer > 1)
-            Com_Printf("ET: model %s skin %s -> %s\n", name, e->skin_name, h ? "drawn" : "not drawn");
+            Com_Printf("ET: model %s (%d) skin %s (%d) -> %s\n", name, e->model, e->skin_name, e->custom_skin, h ? "drawn" : "not drawn");
         return h;
     }
 
@@ -1119,12 +1189,12 @@ static qhandle_t etl_model(const ete_entity_t *e)
     if (etl.num_remaps && (e->model_type == ETE_MODEL_MD3 || e->model_type == ETE_MODEL_MDC)) {
         char alias[MAX_QPATH];
         if (R_ETSkinnedModel(name, "", alias, sizeof(alias)))
-            h = R_RegisterModel(alias);
+            h = etl_register_drawn(alias);
         if (etl_show->integer > 1)
             Com_Printf("ET: model %s under %d shader remaps: %s\n", name, etl.num_remaps, h ? alias : "as it is");
     }
     if (!h)
-        h = R_RegisterModel(name);
+        h = etl_register_drawn(name);
     if (slot)
         *slot = h ? h : ETL_NO_MODEL;
     if (etl_show->integer > 1)
@@ -1275,6 +1345,22 @@ static void etl_take_lightning(const ete_scene_t *scene, const ete_view_t *view)
     }
     cl.refdef.num_q3_lightning = etl.num_lightning;
     memcpy(cl.refdef.q3_lightning, etl.lightning, sizeof(etl.lightning[0]) * 2 * etl.num_lightning);
+
+    // the ball dlights GL1 adds to a model's directed light (FLASH LIGHT, GL1): not one
+    // with a shader of its own (tr_light.c R_SetupEntityLighting)
+    etl.num_gl1 = 0;
+    for (int i = 0; etl_dlights->value > 0 && etl_dlights_gl1->value > 0 && i < view->num_lights && etl.num_gl1 < 32; i++) {
+        if (view->first_light + i >= scene->num_lights)
+            break;
+        const ete_light_t *l = &scene->lights[view->first_light + i];
+        if ((l->flags & ETE_DLIGHT_DIRECTED) || l->radius <= 0.f || l->intensity <= 0.f || l->shader > 0)
+            continue;
+        VectorCopy(l->origin, etl.gl1[etl.num_gl1][0]);
+        etl.gl1[etl.num_gl1][0][3] = l->radius;
+        VectorCopy(l->color, etl.gl1[etl.num_gl1][1]);
+        etl.gl1[etl.num_gl1][1][3] = l->intensity * etl_dlights_gl1->value;
+        etl.num_gl1++;
+    }
 }
 
 static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
@@ -1286,8 +1372,10 @@ static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
         return false;
 
     // a light from a way, added to the directed light as the game adds it, the
-    // way between the two by how much each has (LIGHTNING)
-    if (etl.num_lightning > 0) {
+    // way between the two by how much each has (LIGHTNING); and a ball dlight laid
+    // as GL1 lays it (FLASH LIGHT, GL1): intensity x (radius - distance) of its
+    // colour, from where it is (tr_light.c R_SetupEntityLighting)
+    if (etl.num_lightning > 0 || etl.num_gl1 > 0) {
         vec3_t dir, way;
         VectorScale(ent->q3_directed, 255.f, dir);
         VectorScale(ent->q3_light_way, VectorLength(dir), way);
@@ -1297,6 +1385,16 @@ static bool etl_model_light(const ete_entity_t *e, entity_t *ent)
                 continue;
             VectorMA(dir, at[3] * 255.f, colour, dir);
             VectorMA(way, at[3] * 255.f, at, way);
+        }
+        const float *lo = (e->renderfx & ETE_RF_LIGHTING_ORIGIN) ? e->lighting_origin : e->origin;
+        for (int i = 0; i < etl.num_gl1; i++) {
+            vec3_t to;
+            VectorSubtract(etl.gl1[i][0], lo, to);
+            const float d = etl.gl1[i][0][3] - VectorNormalize(to);
+            if (d <= 0.f)
+                continue;
+            VectorMA(dir, etl.gl1[i][1][3] * d, etl.gl1[i][1], dir);
+            VectorMA(way, etl.gl1[i][1][3] * d, to, way);
         }
         for (int i = 0; i < 3; i++)
             ent->q3_directed[i] = min(dir[i], 255.f) / 255.f;
@@ -1976,12 +2074,42 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
    every surface inside: here a square of its size on the nearest surface
    the box reaches (straight down first, as ET casts them). Raised a little off
    the surface. */
+/* ... BUT A FOUR-POINT DECAL IS NOT ALWAYS ON ITS SURFACE (etl_decals_project;
+   2026-12-22, review_day/fixes/light15). A player's shadow blob (cg_shadows 1:
+   cg_players.c CG_PlayerShadow, CG_ImpactMark markShadowTorso / markShadowFoot)
+   is a square of 18 or 10 round the torso or a foot, 18 units over the ground,
+   with a projection (0 0 -1) 64 long: GL1 casts it down onto the floor
+   (tr_decals.c RE_ProjectDecal). Drawn where its points are, the player's own
+   torso blob hung in the air a few units under the eye, and whenever the eye
+   dropped toward it - the landing after a jump or a setviewpos, a grenade's
+   knockback - it covered the lower half of the view: goldrush, the floor's
+   mean 45 -> 38 for half a second after a landing, 45 -> 22 for a frame or
+   two after a near grenade (flash14's "dark frame"), and one level always
+   (45.2 where cg_shadows 0 gives 46.2). 1: the square moved along its
+   projection to the first solid its middle meets within its length (a bullet
+   hole's is on its wall already and moves by nothing). 0: where its points are,
+   as before. */
 static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
 {
     if (d->num_points == 4) {
         static const int order[4] = { 1, 0, 3, 2 };     // ET's st (0,0) (0,1) (1,1) (1,0) at 0..3
         vec3_t back;
         VectorScale(d->projection, -0.25f, back);
+        if (etl_decals_project->integer > 0 && cl.bsp && d->projection[3] > 0) {
+            vec3_t mid, way, end;
+            trace_t tr;
+            VectorClear(mid);
+            for (int k = 0; k < 4; k++)
+                VectorAdd(mid, d->points[k], mid);
+            VectorScale(mid, 0.25f, mid);
+            VectorCopy(d->projection, way);
+            if (VectorNormalize(way) > 0) {
+                VectorMA(mid, d->projection[3], way, end);
+                CM_BoxTrace(&tr, mid, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+                if (!tr.startsolid && tr.fraction < 1)
+                    VectorScale(way, tr.fraction * d->projection[3] - 0.25f, back);
+            }
+        }
         for (int k = 0; k < 4; k++)
             VectorAdd(d->points[order[k]], back, out->corner[k]);
         return true;
@@ -2173,6 +2301,35 @@ static void etl_add_dlight(const float *origin, float value, float radius, const
         etl_held.num++;
         etl_held.time = cls.realtime;
     }
+    /* FLASH LIGHT, GL1 (2026-12-22, review_day/fixes/light15; etl_dlights_gl1).
+       GL1 (r_dynamiclight 1: tr_shade.c DynamicLightSinglePass) does not light
+       with a dlight: at each corner of a surface it works intensity x (1 -
+       |dx|/R)(1 - |dy|/R)(1 - |dz|/R) - no facing, no shadow, either side -
+       at most 1, adds the colours x that (at most 1) and multiplies the
+       finished surface by 1 + it (blend GL_DST_COLOR, GL_ONE). So a lit wall
+       gains in proportion and a shadow stays a shadow, in the light's colour;
+       the traced light (etl_dlights_linear) shaded by angle - the floor beside a
+       set gun short, the wall it faces 2.3 to 3.7 times over - and was held to
+       the lightmap ceiling, filling shadows and leaving lit parts as they were.
+       Above 0: every ball dlight goes to the renderer as GL1's (V_SetLightGL1:
+       the game's intensity x this, its radius, where the game put it), is not
+       traced, and vkpt lays it as GL1 does on the world in the screen's numbers
+       (q3stages.c q3_flash_upload, q3_compose.glsl q3_gl1_dlights, with THE
+       GAME'S LIGHTNING); a model with its own light gets it in its directed
+       light as R_SetupEntityLighting gives it (etl_model_light). At 1 goldrush,
+       flash frames, ours / stock: set MG42 floor 71.2 / 75.5 (idle 48.0 / 51.5;
+       with etl_decals_project 1 76.8 / 77.0 for the Browning, idle 51.3 / 51.7),
+       the planter it faces 49.0 / 51.3, the carried MG42's wall lit part
+       133.6 / 135.5 (+41 / +43), its shadow 85.4 / 84.5, colour 181,120,78 /
+       185,122,78; a grenade 61.7 57.0 52.7 49.7 / 61.4 54.9 49.6 46.1 every
+       0.15 s. No traced light: firing at a wall 63 fps where the traced one
+       gives 53. At most eight at a time (the strongest at the eye; GL1 32). */
+    if (etl_dlights_gl1->value > 0 && radius > 0) {
+        V_AddLight(lo, 1.f, color[0], color[1], color[2]);
+        V_SetLightGL1(value / radius * etl_dlights_gl1->value, radius, etl_dlights_gl1_smooth->integer > 0);
+        etl.lights_total++;
+        return;
+    }
     // the player's own flash (FLASH LIGHT): no farther than etl_dlights_own_dist
     // on its line from the eye, and off the first surface that line meets
     const bool own = etl_dlights_carried->value > 0 && Distance(lo, cl.refdef.vieworg) < etl_dlights_carried->value;
@@ -2244,6 +2401,7 @@ void CL_ETL_RenderView(void)
     if (scene) {
         etl_fx_preload_new();
         etl_2d_preload_new();
+        etl_model_preload_new();
     }
 
     // a local client can start in the limbo menu, which draws only its small
@@ -2362,10 +2520,18 @@ void CL_ETL_RenderView(void)
             // (a light from a way is laid on every surface instead: LIGHTNING)
             if ((l->flags & ETE_DLIGHT_DIRECTED) && etl_dlights_directed->value > 0)
                 continue;
+            if (etl_dlights_log->integer > 0)
+                Com_Printf("ET: dlight %d at %d (view %d): %.1f %.1f %.1f radius %.0f intensity %.3f colour %.2f %.2f %.2f flags %d shader %d\n",
+                           i, cls.realtime, view->time, l->origin[0], l->origin[1], l->origin[2], l->radius, l->intensity,
+                           l->color[0], l->color[1], l->color[2], l->flags, l->shader);
             if (added == 0)
                 etl_held.num = 0;
             added++;
             etl_add_dlight(l->origin, l->radius * l->intensity, l->radius, l->color, true);
+        }
+        if (etl_dlights_log->integer > 0) {
+            Com_Printf("ET: dlights at %d (view %d): %d\n", cls.realtime, view->time, view->num_lights);
+            Cvar_SetInteger(etl_dlights_log, etl_dlights_log->integer - 1, FROM_CODE);
         }
         // (debug, etl_dlights_hold) the last lights again, while none come
         if (!added && etl_dlights_hold->integer > 0 && etl_dlights->value > 0 &&
@@ -2712,6 +2878,225 @@ static void etl_2d_preload_new(void)
                    "%d more stages, %.1f ms%s\n", etl.pics_preloaded, count - 1, looked, etl.numpics - before, pics,
                    stages, (Sys_Microseconds() - t0) / 1000.0, h < count ? " (table full)" : "");
     etl.pics_preloaded = count;     // a full table: the rest first drawn later, as before
+}
+
+/* MODELS AND SKINS AHEAD OF TIME (etl_model_preload; review_day/fixes/preload15,
+   2026-12-22). A model ET's game draws was registered here the first time an
+   entity showed it (etl_model -> R_RegisterModel, of the model with the .skin the
+   game gave: R_ETSkinnedModel), its textures made at the next frame's start. ET's
+   game registers every class's body, head, helmet and HUD head of both teams,
+   and every weapon, at its start (cg_character.c CG_RegisterCharacter:
+   trap_R_RegisterModel / trap_R_RegisterSkin; CG_RegisterWeapon), and GL1 loads
+   their textures there. Ours did it at first sight, mid-game: the first follow of
+   a class not yet seen on a map made 68 textures in 73 ms in one frame, its head
+   and gun missing that frame (fixes/play14, goldrush), and the HUD head's skins -
+   its class's face, the blood skins under 60 HP, eyes, helmet, inside.tga, the
+   rank - were left out for a frame by etl_2d_wait_gpu the first time each was
+   drawn (14 events in one session). Here, as soon as ET has them: every skin ET
+   registered gets the textures of the shaders it names (each "surface,shader"
+   line; the md3_ lines name models), loaded as a model's surface takes them
+   (R_ETPreloadSkin: the same material the model then finds), and every MD3/MDC
+   model ET registered is registered here too (its own surfaces' shaders; the
+   model with a skin is still made when first drawn - a mesh read, its textures
+   there already). An .mdm body is left to its first sight: its bind pose is
+   fitted from the pose the game gives then (model_mdm.c). With etl_hud_models,
+   the rank's pictures on the HUD helmet (arank<n> / xrank<n>, etl_hud_model_skin)
+   are registered too, with the mip levels etl_hud_models_rank gives. 1 = the
+   players' (models/players/: bodies' and heads' skins, helmets, caps, the HUD
+   head and its blood skins, the ranks); 2 = every model and skin ET registered
+   (weapons, map objects too). 0 = as before. Not while ours is loading a map ET
+   went to (what is registered then is freed at that load's end). The cost is on
+   etl_show's line. */
+static qhandle_t etl_hud_model_skin(int shader, const char *name, bool mips, bool *alpha_test);
+
+static bool etl_model_preload_wanted(const char *name, int level)
+{
+    if (!name || !Q_isalpha(*name))
+        return false;           // a brush model ("*3"), none
+    return level >= 2 || !Q_strncasecmp(name, "models/players/", 15);
+}
+
+// a .skin's shaders' textures; the number loaded
+static int etl_preload_skin_file(const char *skin)
+{
+    char *text = NULL;
+    int n = 0;
+
+    if (FS_LoadFile(skin, (void **)&text) <= 0 || !text)
+        return 0;
+    for (const char *line = text; line && *line; ) {
+        const char *eol = strchr(line, '\n');
+        while (*line == ' ' || *line == '\t')
+            line++;
+        const char *comma = strchr(line, ',');
+        if (comma && (!eol || comma < eol) && Q_strncasecmp(line, "md3_", 4) && line[0] != '/') {
+            const char *v = comma + 1;
+            size_t k = 0;
+            char name[MAX_QPATH];
+            while (*v == ' ' || *v == '\t' || *v == '"')
+                v++;
+            while (v[k] && v[k] != '\n' && v[k] != '\r' && v[k] != ' ' && v[k] != '\t' && v[k] != '"')
+                k++;
+            if (k > 0 && k < sizeof(name)) {
+                memcpy(name, v, k);
+                name[k] = 0;
+                const char *ext = COM_FileExtension(name);
+                if (Q_stricmp(ext, ".md3") && Q_stricmp(ext, ".mdc") && Q_stricmp(ext, ".mdm") &&
+                    !Q_stristr(name, "nodraw") && R_ETPreloadSkin(name))
+                    n++;
+            }
+        }
+        line = eol ? eol + 1 : NULL;
+    }
+    FS_FreeFile(text);
+    return n;
+}
+
+/* A model and a skin ET's game draws it with (cg_character.c, cg_weapons.c): the
+   skin "<model>_<name>.skin" beside it (a body's .mdm and its class's skin, the
+   helmet's, the cap's, the corpse's), the HUD head and every skin under
+   models/players/hud/ (each class's face, the blood skins), a first-person part
+   (v_*) and a skin in its folder (the team's: kar98_axis.skin). Others (the knife
+   with knife_kbar's skin, the map's markers) are still made when first drawn. */
+static bool etl_preload_pair(const char *model, const char *skin)
+{
+    char stem[MAX_QPATH];
+    const size_t mlen = COM_StripExtension(stem, model, sizeof(stem));
+
+    if (Q_stricmp(COM_FileExtension(skin), ".skin") || mlen >= sizeof(stem) - 1)
+        return false;
+    if (!Q_strncasecmp(skin, stem, mlen) && skin[mlen] == '_')
+        return true;
+    if (!Q_strncasecmp(model, "models/players/hud/", 19))
+        return !Q_strncasecmp(skin, "models/players/hud/", 19);
+    const char *base = COM_SkipPath(model);
+    const size_t dir = base - model;
+    return !Q_strncasecmp(base, "v_", 2) && dir > 0 && !Q_strncasecmp(skin, model, dir) && !strchr(skin + dir, '/');
+}
+
+/* Each such pair made as etl_model makes it (R_ETSkinnedModel), into its cache.
+   An .mdm body is fitted to the pose the game gave a body (model_mdm.c A BODY NOT
+   POSED YET): before the game has posed any (the run's first map, its first
+   seconds), it waits; on the first map one body is then made per frame (each
+   fit ~35 ms, so not all in one), on later maps all at the start. The number made. */
+static int etl_preload_pairs(int num_models, int num_skins)
+{
+    int made = 0, waiting = 0, fits = 0;
+    const bool pose = R_ETMDMPoseKnown();
+
+    for (int h = 1; h < num_models && h < ETL_MODEL_CACHE; h++) {
+        const char *name = etl.api->asset_name(ETE_ASSET_MODEL, h);
+        if (!name || !Q_isalpha(*name))
+            continue;
+        const char *ext = COM_FileExtension(name);
+        const bool mdm = !Q_stricmp(ext, ".mdm");
+        if (!mdm && Q_stricmp(ext, ".md3") && Q_stricmp(ext, ".mdc"))
+            continue;
+        for (int k = 1; k < num_skins; k++) {
+            const char *skin = etl.api->asset_name(ETE_ASSET_SKIN, k);
+            if (!skin || !etl_preload_pair(name, skin))
+                continue;
+            int i;
+            for (i = 0; i < etl.numskinned; i++)
+                if (etl.skinned[i].model == h && etl.skinned[i].skin == k)
+                    break;
+            if (i < etl.numskinned || etl.numskinned >= ETL_SKINNED_CACHE)
+                continue;
+            if (mdm && (!pose || (etl.pairs_spread && fits > 0))) {
+                waiting++;
+                continue;
+            }
+            char alias[MAX_QPATH];
+            qhandle_t m = 0;
+            if (R_ETSkinnedModel(name, skin, alias, sizeof(alias)))
+                m = R_RegisterModel(alias);
+            etl.skinned[etl.numskinned].model = h;
+            etl.skinned[etl.numskinned].skin = k;
+            etl.skinned[etl.numskinned].handle = m;
+            etl.numskinned++;
+            made += m != 0;
+            fits += mdm;
+            if (etl_show->integer > 1)
+                Com_Printf("ET: %s (%d) with %s (%d) ahead of time -> %s\n", name, h, skin, k, m ? alias : "not made");
+        }
+    }
+    // the bodies still waiting for a pose, or one a frame
+    etl.pairs_waiting = waiting;
+    if (!pose && waiting)
+        etl.pairs_spread = true;    // the game is to pose its first body on this map: from then one a frame
+    return made;
+}
+
+static void etl_model_preload_new(void)
+{
+    const int level = etl_model_preload ? etl_model_preload->integer : 0;
+
+    if (level <= 0 || !etl.api->asset_count || !etl.api->asset_name || etl.following[0])
+        return;
+    const int num_models = etl.api->asset_count(ETE_ASSET_MODEL);
+    const int num_skins = etl.api->asset_count(ETE_ASSET_SKIN);
+    const int num_shaders = etl.api->asset_count(ETE_ASSET_SHADER);
+    const bool ranks = etl_hud_models && etl_hud_models->integer > 0 &&
+                       etl_hud_models_blend && etl_hud_models_blend->integer > 0;
+    etl.models_preloaded = max(etl.models_preloaded, 1);    // 0 is the renderer's default
+    etl.skins_preloaded = max(etl.skins_preloaded, 1);
+    etl.ranks_preloaded = max(etl.ranks_preloaded, 1);
+    if (etl.pairs_waiting && level >= 2 && R_ETMDMPoseKnown()) {
+        const uint64_t t0 = Sys_Microseconds();
+        const int n = etl_preload_pairs(num_models, num_skins);
+        if (etl_show->integer)
+            Com_Printf("ET: bodies ahead of time: %d made, %.1f ms, %d still to make\n", n, (Sys_Microseconds() - t0) / 1000.0, etl.pairs_waiting);
+    }
+    if (num_models <= etl.models_preloaded && num_skins <= etl.skins_preloaded &&
+        (!ranks || num_shaders <= etl.ranks_preloaded))
+        return;
+
+    const uint64_t t0 = Sys_Microseconds();
+    int models = 0, models_looked = 0, skins = 0, textures = 0, rank_pics = 0;
+    for (int h = etl.models_preloaded; h < num_models; h++) {
+        const char *name = etl.api->asset_name(ETE_ASSET_MODEL, h);
+        if (!etl_model_preload_wanted(name, level))
+            continue;
+        const char *ext = COM_FileExtension(name);
+        if (Q_stricmp(ext, ".md3") && Q_stricmp(ext, ".mdc"))
+            continue;           // an .mdm body (its pose), an .mdx (bones only)
+        models_looked++;
+        if (R_RegisterModel(name))
+            models++;
+    }
+    const uint64_t t1 = Sys_Microseconds();
+    for (int h = etl.skins_preloaded; h < num_skins && R_ETPreloadSkin; h++) {
+        const char *name = etl.api->asset_name(ETE_ASSET_SKIN, h);
+        if (!etl_model_preload_wanted(name, level))
+            continue;
+        skins++;
+        textures += etl_preload_skin_file(name);
+    }
+    const uint64_t t2 = Sys_Microseconds();
+    // the models ET draws with a skin of its own choosing, made now into etl_model's cache
+    const int bodies = level >= 2 ? etl_preload_pairs(num_models, num_skins) : 0;
+    const uint64_t t3 = Sys_Microseconds();
+    if (ranks) {
+        const bool mips = etl_hud_models_rank && etl_hud_models_rank->integer > 0;
+        for (int h = etl.ranks_preloaded; h < num_shaders; h++) {
+            const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
+            if (!name || Q_strncasecmp(name, "models/players/", 15) ||
+                (!Q_stristr(name, "/common/arank") && !Q_stristr(name, "/common/xrank")))
+                continue;
+            bool alpha_test;
+            if (etl_hud_model_skin(h, name, mips, &alpha_test) > 0)
+                rank_pics++;
+        }
+        etl.ranks_preloaded = num_shaders;
+    }
+    if (etl_show->integer && (models_looked || skins || bodies || rank_pics))
+        Com_Printf("ET: models ahead of time (etl_model_preload %d): models %d..%d, %d looked at, %d registered, %.1f ms; "
+                   "skins %d..%d, %d read, %d textures, %.1f ms; %d bodies, %.1f ms; %d rank pictures; %.1f ms in all\n",
+                   level, etl.models_preloaded, num_models - 1, models_looked, models, (t1 - t0) / 1000.0,
+                   etl.skins_preloaded, num_skins - 1, skins, textures, (t2 - t1) / 1000.0, bodies, (t3 - t2) / 1000.0,
+                   rank_pics, (Sys_Microseconds() - t0) / 1000.0);
+    etl.models_preloaded = num_models;
+    etl.skins_preloaded = num_skins;
 }
 
 static uint32_t etl_pack_color(const float c[4])
@@ -3070,7 +3455,7 @@ static bool etl_draw_staged(const ete_draw2d_t *d, int index, float sx, float sy
    new map's registration keeps it. 0: no picture. */
 static qhandle_t etl_hud_model_skin(int shader, const char *name, bool mips, bool *alpha_test)
 {
-    static struct { char name[MAX_QPATH]; char path[MAX_QPATH + 1]; bool alpha_ge128; } known[16];
+    static struct { char name[MAX_QPATH]; char path[MAX_QPATH + 1]; bool alpha_ge128; } known[32];  // 20 ranks (etl_model_preload)
     static int num_known;
     *alpha_test = false;
     if (shader <= 0 || !name || !*name)
@@ -3722,6 +4107,8 @@ void CL_ETL_Init(void)
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
+    etl_model_preload = Cvar_Get("etl_model_preload", "0", 0);
+    etl_follow_wait = Cvar_Get("etl_follow_wait", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_dlights_hold = Cvar_Get("etl_dlights_hold", "0", 0);
@@ -3729,6 +4116,10 @@ void CL_ETL_Init(void)
     etl_dlights_unbury = Cvar_Get("etl_dlights_unbury", "0", 0);
     etl_dlights_linear = Cvar_Get("etl_dlights_linear", "0", 0);
     etl_dlights_own_dist = Cvar_Get("etl_dlights_own_dist", "0", 0);
+    etl_dlights_gl1 = Cvar_Get("etl_dlights_gl1", "0", 0);
+    etl_dlights_gl1_smooth = Cvar_Get("etl_dlights_gl1_smooth", "0", 0);
+    etl_dlights_log = Cvar_Get("etl_dlights_log", "0", 0);
+    etl_decals_project = Cvar_Get("etl_decals_project", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
     etl_hud_models_blend = Cvar_Get("etl_hud_models_blend", "0", 0);

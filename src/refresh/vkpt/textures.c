@@ -3305,9 +3305,12 @@ vkpt_textures_end_registration()
 
 	vkpt_invalidate_texture_descriptors();
 
+	// (etl_show: every frame that makes any - the ones an ET game makes mid-play, review_day/fixes/preload15)
 	if (new_image_num >= 64) {
 		Com_Printf("Vulkan: %u textures made in %u ms\n", new_image_num, Sys_Milliseconds() - textures_start);
 		Com_LoadMark("textures");
+	} else if (new_image_num > 0 && Cvar_VariableInteger("etl_show") > 0) {
+		Com_Printf("Vulkan: %u textures made in %u ms\n", new_image_num, Sys_Milliseconds() - textures_start);
 	}
 
 	size_t texture_memory_allocated, texture_memory_used;

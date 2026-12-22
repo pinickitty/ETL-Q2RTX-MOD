@@ -3235,6 +3235,41 @@ void R_SetLightBakeFill(const qhandle_t *images, const float *origin, const floa
     q3_bake.layers_x = layers_x;
 }
 
+/* the strongest at the eye of the dlights of one kind - GL1's (dlight_t.gl1) or
+   the traced ones that are not the map's own (dlight_t.fixture) - into pick[],
+   brightest first; their number */
+static int q3_flash_pick(const refdef_t *fd, bool gl1, int *pick, int most)
+{
+    float score[8];
+    int   npick = 0;
+
+    most = min(most, 8);
+    for (int i = 0; i < fd->num_dlights && most > 0; i++) {
+        const dlight_t *dl = fd->dlights + i;
+        vec3_t d;
+
+        if (gl1 ? !(dl->gl1 > 0.f) : (dl->gl1 > 0.f || dl->fixture || dl->intensity <= 0.f))
+            continue;
+        VectorSubtract(dl->origin, fd->vieworg, d);
+        const float s = (gl1 ? dl->gl1 * dl->radius * dl->radius : dl->intensity)
+            * max(dl->color[0], max(dl->color[1], dl->color[2])) / (DotProduct(d, d) + 64.f * 64.f);
+        int at = npick;
+        while (at > 0 && score[at - 1] < s)
+            at--;
+        if (at >= most)
+            continue;
+        for (int k = min(npick, most - 1); k > at; k--) {
+            pick[k] = pick[k - 1];
+            score[k] = score[k - 1];
+        }
+        pick[at] = i;
+        score[at] = s;
+        if (npick < most)
+            npick++;
+    }
+    return npick;
+}
+
 static void q3_flash_upload(QVKUniformBuffer_t *ubo)
 {
     /* THE LIGHTS THE CEILINGS MUST LET THROUGH (2026-12-09): the
@@ -3249,35 +3284,38 @@ static void q3_flash_upload(QVKUniformBuffer_t *ubo)
        and a cut-out's own (pt_q3_own_light_most, q3_compose.glsl) need them
        too, with the lightmaps' one on or off. */
     memset(ubo->q3_flash, 0, sizeof(ubo->q3_flash));
-    if ((ubo->q3_bake_images_b[2] > 0.f || Cvar_Get("pt_q3_model_light_most", "0", 0)->value > 0.f
-         || Cvar_Get("pt_q3_own_light_most", "0", 0)->value > 0.f) && vkpt_refdef.fd) {
+    /* ... AND ENEMY TERRITORY'S DLIGHTS AS GL1 LAYS THEM, FIRST (2026-12-22;
+       dlight_t.gl1, client etl.c FLASH LIGHT, GL1; review_day/fixes/light15):
+       not traced, so no leave - the shader multiplies the surfaces round each
+       in the screen's numbers after the rules (q3_compose.glsl THE GAME'S
+       LIGHTNING). [k * 2] its place and the game's radius, below 0 where it is
+       worked at every pixel (dlight_t.gl1_smooth) and not at a triangle's
+       corners; [k * 2 + 1] its colour and minus the game's intensity: .w < 0
+       marks it, and the leave (q3_flash_leave) passes it by. */
+    int ngl1 = 0;
+    if (vkpt_refdef.fd) {
         const refdef_t *fd = vkpt_refdef.fd;
-        int   pick[8], npick = 0;
-        float score[8];
+        int pick[8];
 
-        for (int i = 0; i < fd->num_dlights; i++) {
-            const dlight_t *dl = fd->dlights + i;
-            vec3_t d;
+        ngl1 = q3_flash_pick(fd, true, pick, 8);
+        for (int k = 0; k < ngl1; k++) {
+            const dlight_t *dl = fd->dlights + pick[k];
 
-            if (dl->fixture || dl->intensity <= 0.f)
-                continue;
-            VectorSubtract(dl->origin, fd->vieworg, d);
-            const float s = dl->intensity * max(dl->color[0], max(dl->color[1], dl->color[2])) / (DotProduct(d, d) + 64.f * 64.f);
-            int at = npick;
-            while (at > 0 && score[at - 1] < s)
-                at--;
-            if (at >= 8)
-                continue;
-            for (int k = min(npick, 7); k > at; k--) {
-                pick[k] = pick[k - 1];
-                score[k] = score[k - 1];
-            }
-            pick[at] = i;
-            score[at] = s;
-            if (npick < 8)
-                npick++;
+            VectorCopy(dl->origin, ubo->q3_flash[k * 2]);
+            ubo->q3_flash[k * 2][3] = max(dl->radius, 1.f) * (dl->gl1_smooth ? -1.f : 1.f);
+            VectorCopy(dl->color, ubo->q3_flash[k * 2 + 1]);
+            for (int c = 0; c < 3; c++)
+                ubo->q3_flash[k * 2 + 1][c] = max(ubo->q3_flash[k * 2 + 1][c], 1e-6f);
+            ubo->q3_flash[k * 2 + 1][3] = -dl->gl1;
         }
-        for (int k = 0; k < npick; k++) {
+    }
+    if ((ubo->q3_bake_images_b[2] > 0.f || Cvar_Get("pt_q3_model_light_most", "0", 0)->value > 0.f
+         || Cvar_Get("pt_q3_own_light_most", "0", 0)->value > 0.f) && vkpt_refdef.fd && ngl1 < 8) {
+        const refdef_t *fd = vkpt_refdef.fd;
+        int   pick[8];
+        const int npick = ngl1 + q3_flash_pick(fd, false, pick + ngl1, 8 - ngl1);
+
+        for (int k = ngl1; k < npick; k++) {
             const dlight_t *dl = fd->dlights + pick[k];
 
             VectorCopy(dl->origin, ubo->q3_flash[k * 2]);

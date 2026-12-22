@@ -476,6 +476,7 @@ void R_ETShaderRemaps(int count, const char *const *from, const char *const *to)
 }
 
 void (*R_ETWorldRemaps)(int count, const char *const *from, const char *const *to);
+bool (*R_ETPreloadSkin)(const char *shader);
 
 /* The shaders a model's surfaces are drawn with (its MD3 or MDC's own, then
    its skin's), without extensions, read once per model and skin. */

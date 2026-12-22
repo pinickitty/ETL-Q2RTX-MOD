@@ -327,6 +327,9 @@ float q3_flash_leave(vec3 on, vec3 normal)
 		float fpeak = max(fc.r, max(fc.g, fc.b));
 		if (fpeak <= 0.0)
 			break;
+		// (one GL1 lays, untraced, needs no leave: THE GAME'S LIGHTNING, q3_gl1_dlights)
+		if (freach < 0.0)
+			continue;
 		vec4 fp = global_ubo.q3_flash[fl * 2];
 		vec3 to = fp.xyz - on;
 		float d2 = max(dot(to, to), fp.w * fp.w);
@@ -372,6 +375,69 @@ bool q3_seen_corners(ivec2 ipos, out vec3 w)
 		unpackHalf2x16(primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].custom1.y).y,
 		unpackHalf2x16(primitive_buffers[nonuniformEXT(buffer_idx)].primitives[prim].custom2.y).y);
 	return true;
+}
+
+/* ENEMY TERRITORY'S DLIGHTS AS GL1 LAYS THEM (2026-12-22; client etl.c FLASH
+   LIGHT, GL1, etl_dlights_gl1; q3stages.c q3_flash_upload: global_ubo.q3_flash
+   entries with .w < 0, first; review_day/fixes/light15). GL1's dynamic light pass
+   (tr_shade.c DynamicLightSinglePass, r_dynamiclight 1) works at the corners of
+   each triangle of a lit surface: for each light, intensity x (1 - |dx| / R) x
+   (1 - |dy| / R) x (1 - |dz| / R) - a box round it, R its radius (320 for a
+   muzzle, 512 or 320 for an explosion), with no facing and no shadow: a floor
+   under a gun and the wall it is fired at alike, either side - left out under
+   1/128, at most 1; the lights' colours x that summed, at most 1 (a byte); that
+   blended across the triangle, and the surface's own numbers x (1 + it). Here:
+   the factor m of that, at the corners of the world's triangle the eye sees
+   (its corners are in the world's own place) and at the pixel where it is a
+   brush model's or a model's, or where the light asks for it (a radius below
+   0: dlight_t.gl1_smooth). `at`: the pixel's place. */
+float q3_gl1_box(vec3 p, vec4 fp, float intensity)
+{
+	const vec3 d = vec3(1.0) - abs(p - fp.xyz) / abs(fp.w);
+	if (d.x <= 0.0 || d.y <= 0.0 || d.z <= 0.0)
+		return 0.0;
+	const float m = intensity * d.x * d.y * d.z;
+	return (m < 1.0 / 128.0) ? 0.0 : min(m, 1.0);
+}
+
+vec3 q3_gl1_dlights(ivec2 ipos, vec3 at)
+{
+	if (!(global_ubo.q3_flash[1].w < 0.0))
+		return vec3(0.0);
+	bool corners = false;
+	vec3 p0 = at, p1 = at, p2 = at, bary = vec3(1.0, 0.0, 0.0);
+	const uvec2 vis = texelFetch(TEX_PT_VISBUF_PRIM_A, ipos, 0).xy;
+	if (vis.y != ~0u && vis.x == ~0u)
+	{
+		p0 = primitive_buffers[nonuniformEXT(VERTEX_BUFFER_WORLD)].primitives[vis.y].pos0;
+		p1 = primitive_buffers[nonuniformEXT(VERTEX_BUFFER_WORLD)].primitives[vis.y].pos1;
+		p2 = primitive_buffers[nonuniformEXT(VERTEX_BUFFER_WORLD)].primitives[vis.y].pos2;
+		bary.yz = texelFetch(TEX_PT_VISBUF_BARY_A, ipos, 0).xy;
+		bary.x = 1.0 - bary.y - bary.z;
+		bary = max(bary, vec3(0.0));
+		bary /= max(bary.x + bary.y + bary.z, 1e-4);
+		corners = true;
+	}
+	vec3 c0 = vec3(0.0), c1 = vec3(0.0), c2 = vec3(0.0), cp = vec3(0.0);
+	for (int fl = 0; fl < 8; fl++)
+	{
+		const vec4 fc = global_ubo.q3_flash[fl * 2 + 1];
+		if (!(fc.w < 0.0))
+			break;
+		const vec4 fp = global_ubo.q3_flash[fl * 2];
+		if (corners && fp.w > 0.0)
+		{
+			c0 += fc.rgb * q3_gl1_box(p0, fp, -fc.w);
+			c1 += fc.rgb * q3_gl1_box(p1, fp, -fc.w);
+			c2 += fc.rgb * q3_gl1_box(p2, fp, -fc.w);
+		}
+		else
+			cp += fc.rgb * q3_gl1_box(at, fp, -fc.w);
+	}
+	vec3 m = min(cp, vec3(1.0));
+	if (corners)
+		m += min(c0, vec3(1.0)) * bary.x + min(c1, vec3(1.0)) * bary.y + min(c2, vec3(1.0)) * bary.z;
+	return m;
 }
 
 /* AN ENEMY TERRITORY CUT-OUT'S OWN LIGHT (pt_q3_own_light; common bsp_q3.c A
@@ -969,7 +1035,10 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	   it, as the game gives a model (etl.c etl_model_light), and is left as it
 	   is. warbell's courtyard (view 0) flashes so to 1.40 times its numbers.
 	   Nothing sent (etl_dlights_directed 0): one uniform test. */
-	if (global_ubo.q3_lightning[0].w > 0.0 && global_ubo.pt_maxlight > 0.0
+	/* ... AND ITS BALL DLIGHTS SO TOO (etl_dlights_gl1: q3_gl1_dlights above) -
+	   a gun's flash, an explosion - added to m as GL1 adds them to the same
+	   colours. */
+	if ((global_ubo.q3_lightning[0].w > 0.0 || global_ubo.q3_flash[1].w < 0.0) && global_ubo.pt_maxlight > 0.0
 		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{
 		// the face's material, as q3_seen_corners finds its triangle
@@ -1000,6 +1069,9 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			if (k >= 1.0 / 128.0)
 				m += global_ubo.q3_lightning[i * 2 + 1].rgb * min(k, 1.0);
 		}
+		if (!own_light)
+			m += q3_gl1_dlights(ipos, global_ubo.cam_pos.xyz + texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).xyz
+				* abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x));
 		m = clamp(m, vec3(0.0), vec3(1.0));
 		if (max(m.r, max(m.g, m.b)) > 0.0)
 		{
