@@ -54,6 +54,7 @@ texture path).
 #include "common/files.h"
 #include "refresh/refresh.h"
 #include "refresh/models.h"
+#include "system/system.h"
 
 #define MDM_IDENT       MakeLittleLong('M','D','M','W')
 #define MDM_VERSION     3
@@ -73,6 +74,67 @@ static struct {
 } mdm_poses[MDM_POSES];
 static int mdm_num_poses;
 static int mdm_last_pose = -1;      // the one the game gave last (R_ETMDMPoseKnown)
+static int mdm_first_pose = -1;     // the session's first (or the one kept): every fit's start with etl_model_bodies 1
+
+/* THE POSE KEPT (etl_model_bodies 1; review_day/fixes/load17, 2026-12-22). On a
+   session's first map no body had been posed when the classes' bodies were made
+   (client/etl.c etl_model_preload): they waited for the first body the game drew,
+   then were made one a frame (19 frames of ~18 ms in the warmup). The first pose
+   the game gives in a session is kept in the home folder (MDM_POSE_FILE: the body's
+   name, its bone count and 3x4 matrices) and taken, at the next session's start, as
+   the pose of another body (A BODY NOT POSED YET) - every ET body is the one
+   skeleton, so it is as good a start. Written once (not again while one is
+   kept). 0: none kept or read. */
+#define MDM_POSE_FILE   "etl_body_pose.dat"
+#define MDM_POSE_MAGIC  MakeLittleLong('E','T','B','P')
+
+static void mdm_pose_store(int i)
+{
+    static bool stored;
+
+    if (stored || Cvar_VariableInteger("etl_model_bodies") <= 0 ||
+        (mdm_first_pose >= 0 && !strcmp(mdm_poses[mdm_first_pose].name, "(kept)")))
+        return;     // one kept already: the same start every session
+    stored = true;
+    const int count = mdm_poses[i].count;
+    const size_t len = 8 + MAX_QPATH + sizeof(float) * 12 * count;
+    byte *buf = Z_Mallocz(len);
+    const uint32_t head[2] = { MDM_POSE_MAGIC, (uint32_t)count };
+    memcpy(buf, head, 8);
+    Q_strlcpy((char *)buf + 8, mdm_poses[i].name, MAX_QPATH);
+    memcpy(buf + 8 + MAX_QPATH, mdm_poses[i].bones, sizeof(float) * 12 * count);
+    if (FS_WriteFile(MDM_POSE_FILE, buf, len) < 0)
+        Com_WPrintf("Couldn't write %s\n", MDM_POSE_FILE);
+    Z_Free(buf);
+}
+
+static void mdm_pose_stored(void)
+{
+    static bool tried;
+    byte *buf = NULL;
+
+    if (tried || Cvar_VariableInteger("etl_model_bodies") <= 0 || mdm_num_poses >= MDM_POSES)
+        return;
+    tried = true;
+    const int len = FS_LoadFile(MDM_POSE_FILE, (void **)&buf);
+    if (len < 8 + MAX_QPATH || !buf)
+        goto done;
+    uint32_t head[2];
+    memcpy(head, buf, 8);
+    if (head[0] != MDM_POSE_MAGIC || head[1] < 1 || head[1] > MDM_MAX_BONES ||
+        (size_t)len != 8 + MAX_QPATH + sizeof(float) * 12 * head[1])
+        goto done;
+    const int i = mdm_num_poses++;
+    Q_strlcpy(mdm_poses[i].name, "(kept)", sizeof(mdm_poses[i].name));
+    mdm_poses[i].count = (int)head[1];
+    memcpy(mdm_poses[i].bones, buf + 8 + MAX_QPATH, sizeof(float) * 12 * head[1]);
+    mdm_last_pose = mdm_first_pose = i;
+    if (Cvar_VariableInteger("etl_show"))
+        Com_Printf("%s: the pose of %.64s kept from an earlier session, %d bones\n", MDM_POSE_FILE, (const char *)buf + 8, (int)head[1]);
+done:
+    if (buf)
+        FS_FreeFile(buf);
+}
 
 void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count)
 {
@@ -92,6 +154,14 @@ void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count)
     mdm_poses[i].count = count;
     memcpy(mdm_poses[i].bones, bones, sizeof(float) * 12 * count);
     mdm_last_pose = i;
+    // the session's first, a copy of its own that later poses of that body leave as it is
+    if (mdm_first_pose < 0 && mdm_num_poses < MDM_POSES && Cvar_VariableInteger("etl_model_bodies") > 0) {
+        const int f = mdm_num_poses++;
+        mdm_poses[f] = mdm_poses[i];
+        Q_strlcpy(mdm_poses[f].name, "(first)", sizeof(mdm_poses[f].name));
+        mdm_first_pose = f;
+    }
+    mdm_pose_store(i);
 }
 
 /* A BODY NOT POSED YET (client/etl.c etl_model_preload, review_day/fixes/preload15):
@@ -104,6 +174,8 @@ void R_ETSetMDMPose(const char *mdm, const float (*bones)[12], int count)
    Only with etl_model_preload > 0; 0: from nothing, as before. */
 bool R_ETMDMPoseKnown(void)
 {
+    if (mdm_last_pose < 0)
+        mdm_pose_stored();
     return mdm_last_pose >= 0;
 }
 
@@ -409,6 +481,26 @@ The .mdm in *data (len bytes) as a .md5mesh's text: *data and *len replaced
 pose's key), (name) the name it is registered under (its skin's). False
 (data untouched) if it is not one this reads.
 */
+// the fits made (ONE FIT PER BODY, MOD_ConvertMDM)
+#define MDM_FITS        32
+static struct {
+    uint64_t    key;
+    int         num_bones;
+    float       before, after;
+    mdm_bone_t  bones[MDM_MAX_BONES];
+} mdm_fits[MDM_FITS];
+static int mdm_fits_count;
+
+static uint64_t mdm_hash(uint64_t h, const void *data, size_t len)
+{
+    const byte *p = data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
 {
     const byte      *src = *data;
@@ -524,10 +616,16 @@ bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
     int num_bones = max_bone + 1, pose_count;
     const float (*start)[12] = mdm_pose(source, &pose_count);
     bool other = false;
-    if (!start && mdm_last_pose >= 0 && mdm_poses[mdm_last_pose].count > max_bone &&
+    /* with etl_model_bodies 1 every body starts from the session's first pose (or
+       the one kept), its own too: the same start each time, so a body's fit is
+       made once a session (ONE FIT PER BODY below) */
+    const bool first = Cvar_VariableInteger("etl_model_bodies") > 0 && mdm_first_pose >= 0 &&
+                       mdm_poses[mdm_first_pose].count > max_bone && Cvar_VariableInteger("etl_model_preload") > 0;
+    const int another = first ? mdm_first_pose : mdm_last_pose;
+    if ((!start || first) && another >= 0 && mdm_poses[another].count > max_bone &&
         Cvar_VariableInteger("etl_model_preload") > 0) {
-        start = (const float (*)[12])mdm_poses[mdm_last_pose].bones;    // another body's (R_ETMDMPoseKnown)
-        pose_count = mdm_poses[mdm_last_pose].count;
+        start = (const float (*)[12])mdm_poses[another].bones;    // another body's (R_ETMDMPoseKnown)
+        pose_count = mdm_poses[another].count;
         other = true;
     }
     if (start && pose_count > max_bone)
@@ -540,11 +638,46 @@ bool MOD_ConvertMDM(byte **data, int *len, const char *source, const char *name)
             bones[b].t[i] = start ? start[b][i * 4 + 3] : 0;
         }
     }
-    const float before = mdm_fit(bones, num_bones, verts, num_verts, weights, pos, 0);
-    const float after = mdm_fit(bones, num_bones, verts, num_verts, weights, pos, MDM_FIT_PASSES);
+    /* ONE FIT PER BODY (etl_model_bodies 1; review_day/fixes/load17): a body is
+       made once per skin the game draws it with (naked.mdm ten times, the four
+       Axis classes' bodies the same file), and each was fitted again: ~18 ms of
+       the ~20 per body. The fitted bones are kept, keyed by the file's bytes and
+       the start pose, and taken again - the same numbers the fit gives. */
+    const bool cache = Cvar_VariableInteger("etl_model_bodies") > 0;
+    uint64_t key = 0;
+    int slot = -1;
+    float before = 0, after = 0;
+    const uint64_t fit_t0 = Sys_Microseconds();
+    if (cache) {
+        key = mdm_hash(14695981039346656037ULL, src, (size_t)srclen);
+        key = mdm_hash(key, &num_bones, sizeof(num_bones));
+        if (start)
+            key = mdm_hash(key, start, sizeof(float) * 12 * min(num_bones, pose_count));
+        for (int c = 0; c < mdm_fits_count; c++)
+            if (mdm_fits[c].key == key && mdm_fits[c].num_bones == num_bones)
+                slot = c;
+    }
+    if (slot >= 0) {
+        memcpy(bones, mdm_fits[slot].bones, sizeof(*bones) * num_bones);
+        before = mdm_fits[slot].before;
+        after = mdm_fits[slot].after;
+    } else {
+        before = mdm_fit(bones, num_bones, verts, num_verts, weights, pos, 0);
+        after = mdm_fit(bones, num_bones, verts, num_verts, weights, pos, MDM_FIT_PASSES);
+        if (cache && num_bones <= MDM_MAX_BONES) {
+            const int c = mdm_fits_count < MDM_FITS ? mdm_fits_count++ : (int)(key % MDM_FITS);
+            mdm_fits[c].key = key;
+            mdm_fits[c].num_bones = num_bones;
+            mdm_fits[c].before = before;
+            mdm_fits[c].after = after;
+            memcpy(mdm_fits[c].bones, bones, sizeof(*bones) * num_bones);
+        }
+    }
     if (Cvar_VariableInteger("etl_show"))
-        Com_Printf("%s (%s): %d bones, %d verts, %d surfaces drawn; bind pose fitted from %s: offsets disagree %.3f -> %.3f units\n",
-                source, name, num_bones, num_verts, num_surfs, other ? "the game's pose of another body" : start ? "the game's pose" : "nothing", before, after);
+        Com_Printf("%s (%s): %d bones, %d verts, %d surfaces drawn; bind pose %s from %s: offsets disagree %.3f -> %.3f units%s\n",
+                source, name, num_bones, num_verts, num_surfs, slot >= 0 ? "as fitted before" : "fitted",
+                other ? (first ? "the session's first pose" : "the game's pose of another body") : start ? "the game's pose" : "nothing", before, after,
+                cache ? va(", %.1f ms", (Sys_Microseconds() - fit_t0) / 1000.0) : "");
 
     // the .md5mesh
     mdm_text_t t = { 0 };

@@ -1139,7 +1139,9 @@ void V_SetLightCarried(void);
 // the light most recently added falls off in a straight line and ends at this distance. See dlight_t.reach.
 void V_SetLightReach(float reach);
 // the light most recently added is an Enemy Territory dlight laid as GL1 lays it, not traced. See dlight_t.gl1.
-void V_SetLightGL1(float intensity, float radius, bool smooth);
+void V_SetLightGL1(const vec3_t origin, float intensity, float radius, bool smooth);
+// ... and traced as well, kept off the eye's own surface. See dlight_t.gl1_hybrid.
+void V_SetLightGL1Hybrid(int mode);
 void V_AddSpotLight(const vec3_t org, const vec3_t dir, float intensity, float r, float g, float b, float width_angle, float falloff_angle);
 // a spot light with q3map2's cone: `k` units wide for each unit along it, its light as 1 / distance^2 x the cosine at the surface
 void V_AddSpotLightQ3(const vec3_t org, const vec3_t dir, float intensity, float r, float g, float b, float k);

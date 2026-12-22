@@ -26,6 +26,26 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #define MAX_BRUTEFORCE_SAMPLING 8
 
+/* AN ENEMY TERRITORY DLIGHT LAID AS GL1 LAYS IT AND TRACED TOO (2026-12-22,
+   review_day/fixes/light17; client etl.c FLASH LIGHT, HYBRID; dlight_t.gl1_hybrid,
+   vkpt main.c add_dlights: the fifth vec4's w of a sphere or spot light). On
+   the eye's own surface its light is GL1's multiply (q3_compose.glsl), so the
+   traced one is not drawn there: set while that surface is shaded
+   (direct_lighting.rgen, indirect_lighting.rgen - not a reflection's), and
+   light_selection_mass then gives such a light none (1), or the light is drawn
+   and only its shine kept (2: get_direct_illumination). Elsewhere - in a
+   mirror, in water - it is traced as any other. */
+bool light_skip_gl1 = false;
+
+float
+light_gl1_hybrid(uint index)
+{
+	const uint type = uint(light_buffer.light_polys[index * LIGHT_POLY_VEC4S + 3].z);
+	if (type != DYNLIGHT_SPHERE && type != DYNLIGHT_SPOT)
+		return 0.0;
+	return light_buffer.light_polys[index * LIGHT_POLY_VEC4S + 4].w;
+}
+
 float
 projected_tri_area(mat3 positions, vec3 p, vec3 n, vec3 V, float phong_exp, float phong_scale, float phong_weight)
 {
@@ -269,6 +289,10 @@ light_selection_mass(LightPolygon light, vec3 p, vec3 n, vec3 V, float phong_exp
 	bool spherical_tri, bool is_gradient, float max_dyn_irradiance)
 {
 	float m = 0.0f;
+	// (light17) a GL1 dlight traced too, on the eye's own surface: none (light_skip_gl1)
+	if (light_skip_gl1 && light.window.z > 0.5 && light.window.z < 1.5
+		&& (uint(light.type) == DYNLIGHT_SPHERE || uint(light.type) == DYNLIGHT_SPOT))
+		return 0.0;
 	switch (uint(light.type)) {
 	case DYNLIGHT_POLYGON:
 		m = spherical_tri

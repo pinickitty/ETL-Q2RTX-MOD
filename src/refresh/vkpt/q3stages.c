@@ -3250,8 +3250,9 @@ static int q3_flash_pick(const refdef_t *fd, bool gl1, int *pick, int most)
 
         if (gl1 ? !(dl->gl1 > 0.f) : (dl->gl1 > 0.f || dl->fixture || dl->intensity <= 0.f))
             continue;
-        VectorSubtract(dl->origin, fd->vieworg, d);
-        const float s = (gl1 ? dl->gl1 * dl->radius * dl->radius : dl->intensity)
+        // (a GL1 one by the game's place and radius: dlight_t.gl1_origin, light17)
+        VectorSubtract(gl1 ? dl->gl1_origin : dl->origin, fd->vieworg, d);
+        const float s = (gl1 ? dl->gl1 * dl->gl1_radius * dl->gl1_radius : dl->intensity)
             * max(dl->color[0], max(dl->color[1], dl->color[2])) / (DotProduct(d, d) + 64.f * 64.f);
         int at = npick;
         while (at > 0 && score[at - 1] < s)
@@ -3270,8 +3271,22 @@ static int q3_flash_pick(const refdef_t *fd, bool gl1, int *pick, int most)
     return npick;
 }
 
+/* WHETHER THE GL1 DLIGHTS CAN BE MULTIPLIED IN (2026-12-22, light17): only on a
+   map with the game's full light (pt_maxlight: the shader's multiply works in
+   the screen's numbers, q3_compose.glsl THE GAME'S LIGHTNING). Without it a GL1
+   dlight is traced as it was added (main.c add_dlights): the flashes vanished
+   with the lightmap rules off (pt_q3_maxlight 0). Last frame's: add_dlights
+   runs before this frame's UBO is made. */
+static bool q3_gl1_multiply_on;
+
+bool vkpt_q3_gl1_multiply(void)
+{
+    return q3_gl1_multiply_on;
+}
+
 static void q3_flash_upload(QVKUniformBuffer_t *ubo)
 {
+    q3_gl1_multiply_on = ubo->pt_maxlight > 0.f;
     /* THE LIGHTS THE CEILINGS MUST LET THROUGH (2026-12-09): the
        lightmap is all the light the MAP had, and a gun's flash, a rocket or
        an explosion is light it never had - held to the lightmap they would
@@ -3301,8 +3316,8 @@ static void q3_flash_upload(QVKUniformBuffer_t *ubo)
         for (int k = 0; k < ngl1; k++) {
             const dlight_t *dl = fd->dlights + pick[k];
 
-            VectorCopy(dl->origin, ubo->q3_flash[k * 2]);
-            ubo->q3_flash[k * 2][3] = max(dl->radius, 1.f) * (dl->gl1_smooth ? -1.f : 1.f);
+            VectorCopy(dl->gl1_origin, ubo->q3_flash[k * 2]);
+            ubo->q3_flash[k * 2][3] = max(dl->gl1_radius, 1.f) * (dl->gl1_smooth ? -1.f : 1.f);
             VectorCopy(dl->color, ubo->q3_flash[k * 2 + 1]);
             for (int c = 0; c < 3; c++)
                 ubo->q3_flash[k * 2 + 1][c] = max(ubo->q3_flash[k * 2 + 1][c], 1e-6f);

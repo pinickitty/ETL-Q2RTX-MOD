@@ -795,7 +795,7 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				break;
 
 			case SBTO_SPRITE: // sprites
-				transparent = pt_logic_sprite(primitiveID, bary);
+				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT);
 				// a Doom 3 added particle: summed in the display's values (pt_d3_glow)
 				if (transparent.a < -1.5)
 				{
@@ -2373,6 +2373,11 @@ get_direct_illumination(
 
 	float diffuse_brdf = NdotL / M_PI;
 	diffuse = radiance * diffuse_brdf * (vec3(1.0) - F) * (1.0 - photon_share);
+	// (light17) a GL1 dlight traced too, its shine kept on the eye's surface
+	// (dlight_t.gl1_hybrid 2): its diffuse there is GL1's multiply (light_lists.h
+	// light_skip_gl1)
+	if (light_skip_gl1 && light_index >= 0 && light_gl1_hybrid(uint(light_index)) > 1.5)
+		diffuse = vec3(0);
 }
 
 

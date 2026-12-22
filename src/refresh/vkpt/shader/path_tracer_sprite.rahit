@@ -37,7 +37,7 @@ hitAttributeEXT vec2 hit_attribs;
 
 void main()
 {
-	vec4 transparency = pt_logic_sprite(gl_PrimitiveID, hit_attribs.xy);
+	vec4 transparency = pt_logic_sprite(gl_PrimitiveID, hit_attribs.xy, gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT);
 	
 	// a darkening decal: a multiply of what is behind (pt_decal_filter)
 	// a Doom 3 added particle: summed in the display's values (pt_d3_glow)

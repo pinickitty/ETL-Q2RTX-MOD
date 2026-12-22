@@ -305,6 +305,7 @@ void vkpt_q3_set_minvertexlight(float units);
 float vkpt_q3_minlight_vertex(float own, bool above);
 float vkpt_q3_compose_curve(void);  // ... AND WHERE: ON THE COMPOSED LIGHT (q3stages.c)
 float vkpt_q3_maxlight(void);       // THE GAME'S FULL LIGHT AS A CEILING (q3stages.c)
+bool vkpt_q3_gl1_multiply(void);    // WHETHER THE GL1 DLIGHTS CAN BE MULTIPLIED IN (q3stages.c; light17)
 
 // What the fog's sun term (pt_fog_scale_sun) is multiplied by under a Quake III sun, so the
 // haze keeps the sun's brightness at pt_q3_sun_scale 0.1 while pt_q3_sun_scale dims only

@@ -1125,6 +1125,9 @@ direct_lighting(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq, out ve
 	get_reflectivity(primary_base_color.rgb, primary_metallic, primary_albedo, primary_base_reflectivity);
 
 	vec3 direct_diffuse, direct_specular;
+	// (light17) the eye's own surface: no GL1 dlight traced too - its light here is
+	// GL1's multiply (light_lists.h light_skip_gl1); a reflection's surface keeps it
+	light_skip_gl1 = (int(view_direction.w) & CHECKERBOARD_FLAG_PRIMARY) != 0;
 	get_direct_illumination(
 		position, 
 		normal, 
@@ -1157,9 +1160,29 @@ direct_lighting(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq, out ve
 	// Everything below describes the reflected surface, so it must not overwrite them.
 	bool mirror_model_guides = (int(view_direction.w) & CHECKERBOARD_FLAG_MIRROR_MODEL) != 0;
 
+	/* GL1 FLASH SHADOW (pt_q3_gl1_shadow, global_ubo.h; light17): whether the
+	   strongest GL1 dlight (q3stages.c q3_flash_upload: q3_flash[0], first) sees
+	   the eye's own surface here, for q3_compose.glsl q3_gl1_dlights - one ray to
+	   it, its place pulled 16 units toward the eye (a set gun's muzzle lies in
+	   the floor), past the player's own gun and body (GL1 has no shadow; nor of
+	   those), within its box only. Kept as what is hidden, 0 = seen, in the
+	   spare alpha of the albedo guide (Ray Reconstruction reads its colour). */
+	float gl1_hidden = 0.0;
+	if(global_ubo.pt_q3_gl1_shadow > 0.0 && global_ubo.q3_flash[1].w < 0.0 && light_skip_gl1
+		&& all(lessThan(abs(position - global_ubo.q3_flash[0].xyz), vec3(abs(global_ubo.q3_flash[0].w)))))
+	{
+		vec3 lp = global_ubo.q3_flash[0].xyz;
+		const vec3 to_eye = global_ubo.cam_pos.xyz - lp;
+		const float d_eye = length(to_eye);
+		if(d_eye > 1e-3)
+			lp += to_eye * (min(16.0, 0.5 * d_eye) / d_eye);
+		Ray gl1_ray = get_shadow_ray(position - view_direction.xyz * 0.01, lp, 0);
+		gl1_hidden = 1.0 - trace_shadow_ray(gl1_ray, shadow_cull_mask & ~int(AS_FLAG_VIEWER_MODELS | AS_FLAG_VIEWER_WEAPON));
+	}
+
 	if(!mirror_model_guides)
 	{
-		imageStore(IMG_PT_ALBEDO, ipos, vec4(primary_albedo, 0));
+		imageStore(IMG_PT_ALBEDO, ipos, vec4(primary_albedo, gl1_hidden));
 		imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness));
 		imageStore(IMG_PT_NORMAL, ipos, vec4(normal, 0));
 	}

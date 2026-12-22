@@ -363,6 +363,17 @@ typedef struct dlight_s {
     // light as any other.
     float   gl1;
     bool    gl1_smooth;
+    // ... ITS PLACE AND RADIUS, AND A TRACED LIGHT BESIDE IT (2026-12-22,
+    // review_day/fixes/light17; V_SetLightGL1, V_SetLightGL1Hybrid). gl1_origin
+    // and gl1_radius: the game's place and radius for the multiply; origin,
+    // radius and intensity stay the traced light's - traced only where the
+    // renderer cannot multiply (no game's full light: pt_maxlight 0) unless
+    // gl1_hybrid: 1, it is traced always and kept off the eye's own surface
+    // (the multiply is its light there; reflections, the bounce from them and
+    // the fog keep it); 2, the same with its shine on the eye's surface kept.
+    vec3_t  gl1_origin;
+    float   gl1_radius;
+    int     gl1_hybrid;
 } dlight_t;
 
 typedef struct particle_s {

@@ -148,7 +148,32 @@ float sprite_order_t(int primitiveID, float hitT)
 	return order != 0u ? float(order) * 0.5 : hitT;
 }
 
-vec4 pt_logic_sprite(int primitiveID, vec2 bary)
+/* AN ENEMY TERRITORY FLASH ON THE SMOKE (pt_q3_gl1_smoke, global_ubo.h; light17):
+   GL1's dlight factor at `at` - the sum over the GL1 dlights (q3_flash entries
+   whose .w is below 0, first: q3stages.c q3_flash_upload) of colour x
+   min(1, intensity x (1 - |dx| / R)(1 - |dy| / R)(1 - |dz| / R)), a light under
+   1/128 left out, at most 1 (q3_compose.glsl q3_gl1_box) */
+vec3 q3_gl1_point_light(vec3 at)
+{
+	vec3 m = vec3(0.0);
+	for (int fl = 0; fl < 8; fl++)
+	{
+		const vec4 fc = global_ubo.q3_flash[fl * 2 + 1];
+		if (!(fc.w < 0.0))
+			break;
+		const vec4 fp = global_ubo.q3_flash[fl * 2];
+		const vec3 d = vec3(1.0) - abs(at - fp.xyz) / abs(fp.w);
+		if (d.x <= 0.0 || d.y <= 0.0 || d.z <= 0.0)
+			continue;
+		const float k = -fc.w * d.x * d.y * d.z;
+		if (k >= 1.0 / 128.0)
+			m += fc.rgb * min(k, 1.0);
+	}
+	return min(m, vec3(1.0));
+}
+
+// `at`: where the ray meets the card (for pt_q3_gl1_smoke)
+vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 {
 	const vec3 barycentric = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 	
@@ -247,6 +272,9 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary)
 			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
 			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
 			vec3 shown = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint, vec3(0.0), vec3(1.0));
+			// (light17) lit by a gun's flash or an explosion as a surface is (pt_q3_gl1_smoke)
+			if (global_ubo.pt_q3_gl1_smoke > 0.0 && global_ubo.q3_flash[1].w < 0.0)
+				shown = min(shown * (vec3(1.0) + global_ubo.pt_q3_gl1_smoke * q3_gl1_point_light(at)), vec3(1.0));
 			color.rgb = srgb_to_linear(shown) * global_ubo.pt_maxlight * color.a;
 			return color;
 		}

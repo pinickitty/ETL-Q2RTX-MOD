@@ -1873,7 +1873,9 @@ copy_light(light_poly_t* light, float* vblight, const float* sky_radiance)
 	// dlight_t.carried) - read by light_shadow_mask in the shaders
 	vblight[17] = (light->type == DYNLIGHT_SPHERE || light->type == DYNLIGHT_SPOT) ? light->window[0] : 0.f;
 	vblight[18] = 0.f;
-	vblight[19] = 0.f;
+	// ... and its w, a GL1 dlight traced too (add_dlights: window[2], dlight_t.gl1_hybrid;
+	// read by light_lists.h light_gl1_hybrid; light17)
+	vblight[19] = (light->type == DYNLIGHT_SPHERE || light->type == DYNLIGHT_SPOT) ? light->window[2] : 0.f;
 	// a world lamp whose light is the one its compiler cast (material.c THE
 	// LIGHT ITS COMPILER CAST): its window's y, which no polygon light reads
 	// otherwise - read by q3_cast_shine in the shaders (pt_q3_surfacelight_no_shine)

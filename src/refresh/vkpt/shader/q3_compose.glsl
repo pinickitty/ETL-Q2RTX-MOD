@@ -425,14 +425,20 @@ vec3 q3_gl1_dlights(ivec2 ipos, vec3 at)
 		if (!(fc.w < 0.0))
 			break;
 		const vec4 fp = global_ubo.q3_flash[fl * 2];
+		// (light17) the strongest one's shadow, where pt_q3_gl1_shadow traced it
+		// (direct_lighting.rgen GL1 FLASH SHADOW): its factor x (1 - s x hidden),
+		// never below the unflashed surface
+		vec3 colour = fc.rgb;
+		if (fl == 0 && global_ubo.pt_q3_gl1_shadow > 0.0)
+			colour *= 1.0 - clamp(global_ubo.pt_q3_gl1_shadow, 0.0, 1.0) * clamp(imageLoad(IMG_PT_ALBEDO, ipos).a, 0.0, 1.0);
 		if (corners && fp.w > 0.0)
 		{
-			c0 += fc.rgb * q3_gl1_box(p0, fp, -fc.w);
-			c1 += fc.rgb * q3_gl1_box(p1, fp, -fc.w);
-			c2 += fc.rgb * q3_gl1_box(p2, fp, -fc.w);
+			c0 += colour * q3_gl1_box(p0, fp, -fc.w);
+			c1 += colour * q3_gl1_box(p1, fp, -fc.w);
+			c2 += colour * q3_gl1_box(p2, fp, -fc.w);
 		}
 		else
-			cp += fc.rgb * q3_gl1_box(at, fp, -fc.w);
+			cp += colour * q3_gl1_box(at, fp, -fc.w);
 	}
 	vec3 m = min(cp, vec3(1.0));
 	if (corners)
@@ -1161,12 +1167,40 @@ bool q3_fog_exact_on()
    `mean` is the colour with little noise in it, as above (the colour itself
    where that has none): the blend bends too. */
 // (the blend: the fog's share `fog_f` of its colour over the colour)
+/* (light17) THE FLASH IN THE FOG (pt_q3_gl1_fog, global_ubo.h): the fog's colour
+   over this pixel lit as a surface by the GL1 dlights - its numbers x (1 + this
+   x m), m their factor (q3_gl1_box) at four points along the eye's ray through
+   it, evenly (the fog laid on in a straight line with the depth). Set by
+   q3_compose_fog for its blend; 0 elsewhere. */
+vec3 q3_fog_gl1 = vec3(0.0);
+
+vec3 q3_gl1_fog_glow(vec3 dir, float depth)
+{
+	if (global_ubo.pt_q3_gl1_fog <= 0.0 || !(global_ubo.q3_flash[1].w < 0.0))
+		return vec3(0.0);
+	vec3 m = vec3(0.0);
+	for (int k = 0; k < 4; k++)
+	{
+		const vec3 p = global_ubo.cam_pos.xyz + dir * (depth * (float(k) + 0.5) * 0.25);
+		vec3 mk = vec3(0.0);
+		for (int fl = 0; fl < 8; fl++)
+		{
+			const vec4 fc = global_ubo.q3_flash[fl * 2 + 1];
+			if (!(fc.w < 0.0))
+				break;
+			mk += fc.rgb * q3_gl1_box(p, global_ubo.q3_flash[fl * 2], -fc.w);
+		}
+		m += min(mk, vec3(1.0));
+	}
+	return m * 0.25 * global_ubo.pt_q3_gl1_fog;
+}
+
 vec3 q3_compose_fog_blend(vec3 final_color, vec3 mean, float fog_f, vec3 fog_color)
 {
 	float white = max(global_ubo.pt_maxlight, 1e-3);
 	vec3 was = clamp(mean / white, vec3(0.0), vec3(64.0));
 	vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
-	vec3 fog_n = vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * fog_f;
+	vec3 fog_n = min(vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * (vec3(1.0) + q3_fog_gl1), vec3(1.0)) * fog_f;
 	vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f) + fog_n;
 	vec3 blended = vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white;
 	// (a line from the fog alone, at no light, through the mean's own blend)
@@ -1197,7 +1231,12 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 			else
 				fog_f = q3_whole_map_fog(normalize(fog_dir), fog_depth, fog_color);
 			if (fog_f > 0.0)
-				return q3_compose_fog_blend(final_color, mean, fog_f, fog_color);
+			{
+				q3_fog_gl1 = q3_gl1_fog_glow(normalize(fog_dir), fog_depth);
+				const vec3 fogged = q3_compose_fog_blend(final_color, mean, fog_f, fog_color);
+				q3_fog_gl1 = vec3(0.0);
+				return fogged;
+			}
 		}
 		/* WHAT IS SEEN STRAIGHT THROUGH GLASS (pt_fog_q3_through_glass,
 		   global_ubo.h): its path's legs were left without this fog, which

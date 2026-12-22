@@ -315,16 +315,27 @@ void V_SetLightReach(float reach)
 }
 
 // the light most recently added is an Enemy Territory dlight as GL1 lays it:
-// the game's intensity and radius, multiplied in by the renderer, not traced
-// (dlight_t.gl1)
-void V_SetLightGL1(float intensity, float radius, bool smooth)
+// the game's intensity and radius at `origin`, multiplied in by the renderer,
+// not traced (dlight_t.gl1) - but where it cannot multiply (light17: its own
+// place, radius and intensity are then traced as they were added)
+void V_SetLightGL1(const vec3_t origin, float intensity, float radius, bool smooth)
 {
 	if (r_numdlights <= 0)
 		return;
 
 	r_dlights[r_numdlights - 1].gl1 = intensity;
-	r_dlights[r_numdlights - 1].radius = radius;
+	VectorCopy(origin, r_dlights[r_numdlights - 1].gl1_origin);
+	r_dlights[r_numdlights - 1].gl1_radius = radius;
 	r_dlights[r_numdlights - 1].gl1_smooth = smooth;
+}
+
+// ... and traced as well, kept off the eye's own surface (dlight_t.gl1_hybrid)
+void V_SetLightGL1Hybrid(int mode)
+{
+	if (r_numdlights <= 0)
+		return;
+
+	r_dlights[r_numdlights - 1].gl1_hybrid = mode;
 }
 
 // whether the game's trigger_flashlight state says the light is on

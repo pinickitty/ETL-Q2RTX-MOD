@@ -4381,8 +4381,11 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 			return;
 
 		const dlight_t* dlight = dlights + i;
-		// (an Enemy Territory dlight laid as GL1 lays it is not traced: dlight_t.gl1, q3stages.c q3_flash_upload)
-		if (dlight->gl1 > 0.f)
+		// (an Enemy Territory dlight laid as GL1 lays it is not traced: dlight_t.gl1, q3stages.c q3_flash_upload -
+		// but where it cannot be laid so (no game's full light: vkpt_q3_gl1_multiply), and when it is traced too
+		// (dlight_t.gl1_hybrid), it is traced as it was added; light17)
+		const bool gl1_laid = dlight->gl1 > 0.f && vkpt_q3_gl1_multiply();
+		if (gl1_laid && dlight->gl1_hybrid <= 0)
 			continue;
 		light_poly_t* light = light_list + *num_lights;
 
@@ -4443,6 +4446,11 @@ add_dlights(const dlight_t* dlights, int num_dlights, light_poly_t* light_list, 
 			// flashes) - its shadow rays then skip the player's own body and gun.
 			light->window[0] = dlight->carried ? 1.f : 0.f;
 			light->window[1] = light->window[2] = 0.f;
+			// ... and window[2] that it is a GL1 dlight traced too, kept off the eye's own
+			// surface, where it is GL1's multiply (dlight_t.gl1_hybrid: 1, or 2 with its shine;
+			// shader light_lists.h light_skip_gl1; light17)
+			if (gl1_laid)
+				light->window[2] = (float)min(dlight->gl1_hybrid, 2);
 
 			switch (dlight->light_type) {
 			case DLIGHT_SPHERE:

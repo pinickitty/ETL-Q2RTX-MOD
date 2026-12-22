@@ -452,6 +452,10 @@ indirect_lighting(
 	if(half_res)
 		throughput.rgb *= 2;
 
+	// (light17) a bounce from the eye's own surface: no GL1 dlight traced too - its
+	// light on that surface is GL1's multiply (light_lists.h light_skip_gl1)
+	light_skip_gl1 = (int(texelFetch(TEX_PT_VIEW_DIRECTION, ipos, 0).w) & CHECKERBOARD_FLAG_PRIMARY) != 0;
+
 	if(spec_bounce_index == 0)
 	{
 		// First bounce: use primary/reflected view direction,
