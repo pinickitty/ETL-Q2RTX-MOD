@@ -105,7 +105,9 @@ typedef struct {
 	// ... and the screen's gamma they are added under (etl_coronas_gamma): above 0
 	// on the numbers, below 0 on the light, 0 none
 	float numbers_gamma;
-	int32_t numbers_pad[2];
+	// the screen's gamma the 2D layer goes under (etl_2d_gamma_order, below)
+	float layer_gamma;
+	int32_t numbers_pad[1];
 } StretchPic_UBO_t;
 
 /* The final blit of this frame (note_final_blit): which source, its covered
@@ -120,6 +122,13 @@ static bool       draw_numbers_queued;
 static clipRect_t clip_rect;
 static bool clip_enable = false;
 
+/* etl_2d_gamma_order: the queue's first game_2d_end pics are the game's own 2D -
+   Enemy Territory's HUD, menus, console and coronas, drawn under its screen gamma
+   (R_End2DGameLayer, called at the end of client etl.c CL_ETL_Draw2D); the rest is
+   the engine's own (Quake II RTX's menu, console, overlays), drawn over the
+   picture as always. -1: not marked this frame - then none of it is the game's. */
+static int game_2d_end = -1;
+
 static StretchPic_t stretch_pic_queue[MAX_STRETCH_PICS];
 
 static VkPipelineLayout        pipeline_layout_stretch_pic;
@@ -129,6 +138,24 @@ static VkPipeline              pipeline_stretch_pic[STRETCH_PIC_NUM_PIPELINES];
 static VkPipeline              pipeline_final_blit;
 static VkPipeline              pipeline_film_grain;
 static VkFramebuffer*          framebuffer_stretch_pic = NULL;
+// etl_2d_gamma_order: the 2D drawn into UI_NUMBERS, then laid over the picture
+static VkRenderPass            render_pass_ui_layer;
+static VkFramebuffer           framebuffer_ui_layer;
+static VkPipeline              pipeline_ui_layer;
+static VkPipeline              pipeline_ui_composite;
+
+/* R_2D_DST_COLOR (GL_DST_COLOR GL_ONE: behind x (1 + colour); client etl.c
+   etl_2d_stages - Enemy Territory's console and menu backgrounds lay clouds over
+   clouds with it). No premultiplied trick gives a factor above 1, so such pics
+   are drawn with pipelines of their own (stretch_pic.frag spec_dst_color):
+   [0] over the picture in light, [1] into UI_NUMBERS (etl_2d_gamma_order) - rgb
+   times (1 + colour), and the layer's alpha (the share of the picture left)
+   times (1 + its grey). Their places in the queue, in order; the queue is drawn
+   in runs between them. None on an HDR screen (dropped there). */
+#define MAX_DST_COLOR_PICS 512
+static VkPipeline              pipeline_dst_color[2];
+static int                     dst_color_pics[MAX_DST_COLOR_PICS];
+static int                     num_dst_color_pics;
 static BufferResource_t        buf_stretch_pic_queue[MAX_FRAMES_IN_FLIGHT];
 static BufferResource_t        buf_ubo[MAX_FRAMES_IN_FLIGHT];
 static VkDescriptorSetLayout   desc_set_layout_sbo;
@@ -176,11 +203,54 @@ static cvar_t *cvar_ui_hdr_video_gamma;
    to the finished numbers, as before. Live. */
 static cvar_t *cvar_etl_coronas_gamma;
 
+/* etl_2d_gamma_order (2026-12-22, Enemy Territory; review_day/fixes/hud2d;
+   shader/stretch_pic.vert/.frag spec_ui_mode, the image UI_NUMBERS). THE 2D UNDER
+   THE SCREEN'S GAMMA, AS GL1 DRAWS IT. GL1 draws the HUD, menus and console into
+   the framebuffer's numbers over the view, and only then raises the WHOLE frame,
+   2D included, to 1 / r_gamma (tr_gamma.c R_ScreenGamma, in RB_SwapBuffers; ET
+   1.3). Here the screen's gamma (tm_gamma 1.3 on the numbers, tm_gamma_encoded)
+   is in the tone map, so the 2D is laid over the finished picture - after the
+   gamma - and in light: stretch_pic.vert raises the colour, alpha too, to 2.4, and
+   the blend is in linear light. So a translucent box (CG_FillRect: the HUD's
+   panels, the mortar sight's boxes, the scoreboard, the console) shows darker
+   than the game's and covers less, and a multiplied mask (the binoculars', blendfunc
+   filter) darkens by m where the game darkens by m ^ (1 / 1.3): its soft edge is
+   darker. 1 = the frame's 2D drawn into UI_NUMBERS, an image of its own, in the
+   numbers GL1 has - colours and alpha as the game gives them, the pictures' own
+   numbers, every blend as GL1's (blend, add, filter, the coronas' add) - and laid
+   over the picture in one pass: the picture under it taken back to its numbers
+   before the gamma, the 2D put on, the gamma put back (stretch_pic.frag
+   ui_composite). Colour and alpha both as the game's, whatever the picture under
+   them. Where nothing 2D is drawn the picture is left as it is. Only on an SDR
+   screen, without the CRT, and with one picture blitted this frame (not with frame
+   generation): otherwise as before. The picture under the 2D is read from the 3D
+   view as the blit took it (nearest texel; film grain is not under the 2D). 0 = as
+   before. Live. Only the game's own 2D (R_End2DGameLayer: Enemy Territory's HUD,
+   menus, console, coronas); Quake II RTX's own menu and console are drawn over it
+   as always (review_day/fixes/combo: under the gamma the ESC menu came out 25%
+   brighter than everywhere else). */
+static cvar_t *cvar_etl_2d_gamma_order;
+
 void
 vkpt_draw_init_cvars(void)
 {
 	cvar_ui_hdr_video_gamma = Cvar_Get("ui_hdr_video_gamma", "2.2", CVAR_ARCHIVE);
 	cvar_etl_coronas_gamma = Cvar_Get("etl_coronas_gamma", "0", 0);
+	cvar_etl_2d_gamma_order = Cvar_Get("etl_2d_gamma_order", "0", 0);
+}
+
+// stretch_pic.frag's layer_gamma: the screen's gamma the 2D goes under, + on the
+// numbers (tm_gamma_encoded), - on the light, 0 none
+static float
+draw_layer_gamma(void)
+{
+	extern cvar_t *cvar_tm_gamma, *cvar_tm_gamma_encoded;
+	if (!cvar_tm_gamma || !cvar_tm_gamma_encoded)
+		return 0.f;
+	const float gamma = cvar_tm_gamma->value;
+	if (gamma == 1.f || !(gamma > 0.f))
+		return 0.f;
+	return cvar_tm_gamma_encoded->value > 0.f ? gamma : -gamma;
 }
 
 // stretch_pic.frag's numbers_gamma: the screen's gamma R_2D_ADD_NUMBERS adds under
@@ -603,6 +673,32 @@ create_render_pass(void)
 
 	_VK(vkCreateRenderPass(qvk.device, &render_pass_info, NULL, &render_pass_stretch_pic));
 	ATTACH_LABEL_VARIABLE(render_pass_stretch_pic, RENDER_PASS);
+
+	/* etl_2d_gamma_order: UI_NUMBERS, cleared to "nothing drawn" (0 0 0 1) - a
+	   screen image, in GENERAL as they all are */
+	VkAttachmentDescription layer_attachment = {
+		.format         = VK_FORMAT_R16G16B16A16_SFLOAT,
+		.samples        = VK_SAMPLE_COUNT_1_BIT,
+		.loadOp         = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
+		.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.initialLayout  = VK_IMAGE_LAYOUT_GENERAL,
+		.finalLayout    = VK_IMAGE_LAYOUT_GENERAL,
+	};
+	VkAttachmentReference layer_ref = {
+		.attachment = 0,
+		.layout     = VK_IMAGE_LAYOUT_GENERAL,
+	};
+	VkSubpassDescription layer_subpass = {
+		.pipelineBindPoint    = VK_PIPELINE_BIND_POINT_GRAPHICS,
+		.colorAttachmentCount = 1,
+		.pColorAttachments    = &layer_ref,
+	};
+	render_pass_info.pAttachments = &layer_attachment;
+	render_pass_info.pSubpasses = &layer_subpass;
+	_VK(vkCreateRenderPass(qvk.device, &render_pass_info, NULL, &render_pass_ui_layer));
+	ATTACH_LABEL_VARIABLE(render_pass_ui_layer, RENDER_PASS);
 }
 
 VkResult
@@ -784,6 +880,18 @@ vkpt_draw_destroy_pipelines()
 	framebuffer_stretch_pic = NULL;
 
 	vkDestroyRenderPass(qvk.device, render_pass_stretch_pic, NULL);
+
+	vkDestroyPipeline(qvk.device, pipeline_ui_layer, NULL);
+	vkDestroyPipeline(qvk.device, pipeline_ui_composite, NULL);
+	vkDestroyFramebuffer(qvk.device, framebuffer_ui_layer, NULL);
+	vkDestroyRenderPass(qvk.device, render_pass_ui_layer, NULL);
+	pipeline_ui_layer = pipeline_ui_composite = VK_NULL_HANDLE;
+	for (int i = 0; i < LENGTH(pipeline_dst_color); i++) {
+		vkDestroyPipeline(qvk.device, pipeline_dst_color[i], NULL);
+		pipeline_dst_color[i] = VK_NULL_HANDLE;
+	}
+	framebuffer_ui_layer = VK_NULL_HANDLE;
+	render_pass_ui_layer = VK_NULL_HANDLE;
 	
 	return VK_SUCCESS;
 }
@@ -1019,6 +1127,81 @@ vkpt_draw_create_pipelines()
 	_VK(vkCreateGraphicsPipelines(qvk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline_crt));
 	ATTACH_LABEL_VARIABLE(pipeline_crt, PIPELINE);
 
+	/* etl_2d_gamma_order: the 2D into UI_NUMBERS (spec_ui_mode 1) - colour as
+	   premultiplied, its alpha the share of the picture left (ZERO, ONE_MINUS_SRC_ALPHA) -
+	   and UI_NUMBERS laid over the picture (spec_ui_mode 2); SDR only */
+	{
+		static const uint32_t spec_layer[2] = { 0, 1 }, spec_composite[2] = { 0, 2 };
+		static const VkSpecializationMapEntry ui_entries[] = {
+			{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
+			{ .constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+		};
+		VkSpecializationInfo si_layer = { .mapEntryCount = 2, .pMapEntries = ui_entries, .dataSize = sizeof(spec_layer), .pData = spec_layer };
+		VkSpecializationInfo si_composite = { .mapEntryCount = 2, .pMapEntries = ui_entries, .dataSize = sizeof(spec_composite), .pData = spec_composite };
+		VkPipelineShaderStageCreateInfo shader_info_layer[] = {
+			SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_VERT, VK_SHADER_STAGE_VERTEX_BIT, &si_layer),
+			SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_FRAG, VK_SHADER_STAGE_FRAGMENT_BIT, &si_layer)
+		};
+		VkPipelineShaderStageCreateInfo shader_info_composite[] = {
+			SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_VERT, VK_SHADER_STAGE_VERTEX_BIT, &si_composite),
+			SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_FRAG, VK_SHADER_STAGE_FRAGMENT_BIT, &si_composite)
+		};
+		pipeline_info.layout = pipeline_layout_stretch_pic;
+
+		pipeline_info.pStages = shader_info_composite;
+		pipeline_info.renderPass = render_pass_stretch_pic;
+		_VK(vkCreateGraphicsPipelines(qvk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline_ui_composite));
+		ATTACH_LABEL_VARIABLE(pipeline_ui_composite, PIPELINE);
+
+		color_blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		color_blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		pipeline_info.pStages = shader_info_layer;
+		pipeline_info.renderPass = render_pass_ui_layer;
+		_VK(vkCreateGraphicsPipelines(qvk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline_ui_layer));
+		ATTACH_LABEL_VARIABLE(pipeline_ui_layer, PIPELINE);
+
+		/* R_2D_DST_COLOR (etl_2d_stages): GL_DST_COLOR GL_ONE, [0] over the picture,
+		   [1] into UI_NUMBERS (its alpha, the share of the picture left, scaled by
+		   1 + the pic's grey too); SDR only */
+		if (!qvk.surf_is_hdr) {
+			static const uint32_t spec_dst[2][3] = { { 0, 0, 1 }, { 0, 1, 1 } };
+			static const VkSpecializationMapEntry dst_entries[] = {
+				{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
+				{ .constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+				{ .constantID = 2, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+			};
+			for (int i = 0; i < LENGTH(pipeline_dst_color); i++) {
+				VkSpecializationInfo si_dst = { .mapEntryCount = LENGTH(dst_entries), .pMapEntries = dst_entries,
+				                                .dataSize = sizeof(spec_dst[i]), .pData = spec_dst[i] };
+				VkPipelineShaderStageCreateInfo shader_info_dst[] = {
+					SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_VERT, VK_SHADER_STAGE_VERTEX_BIT, &si_dst),
+					SHADER_STAGE_SPEC(QVK_MOD_STRETCH_PIC_FRAG, VK_SHADER_STAGE_FRAGMENT_BIT, &si_dst)
+				};
+				color_blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+				color_blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+				color_blend_attachment.srcAlphaBlendFactor = i ? VK_BLEND_FACTOR_DST_ALPHA : VK_BLEND_FACTOR_ZERO;
+				color_blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				pipeline_info.pStages = shader_info_dst;
+				pipeline_info.renderPass = i ? render_pass_ui_layer : render_pass_stretch_pic;
+				_VK(vkCreateGraphicsPipelines(qvk.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline_dst_color[i]));
+				ATTACH_LABEL_VARIABLE(pipeline_dst_color[i], PIPELINE);
+			}
+		}
+
+		VkImageView layer_view = qvk.images_views[VKPT_IMG_UI_NUMBERS];
+		VkFramebufferCreateInfo layer_fb_info = {
+			.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+			.renderPass      = render_pass_ui_layer,
+			.attachmentCount = 1,
+			.pAttachments    = &layer_view,
+			.width           = vkpt_draw_get_extent().width,
+			.height          = vkpt_draw_get_extent().height,
+			.layers          = 1,
+		};
+		_VK(vkCreateFramebuffer(qvk.device, &layer_fb_info, NULL, &framebuffer_ui_layer));
+		ATTACH_LABEL_VARIABLE(framebuffer_ui_layer, FRAMEBUFFER);
+	}
+
 	framebuffer_stretch_pic = malloc(qvk.num_swap_chain_images * sizeof(*framebuffer_stretch_pic));
 	for(int i = 0; i < qvk.num_swap_chain_images; i++) {
 		VkImageView attachments[] = {
@@ -1046,6 +1229,8 @@ VkResult
 vkpt_draw_clear_stretch_pics()
 {
 	num_stretch_pics = 0;
+	num_dst_color_pics = 0;
+	game_2d_end = -1;
 	draw_numbers_queued = false;
 	final_blit_count = 0;
 	return VK_SUCCESS;
@@ -1058,6 +1243,31 @@ vkpt_draw_stretch_pic_queue(int *count, size_t *record_size, int *max_count)
 	*record_size = sizeof(StretchPic_t);
 	*max_count = MAX_STRETCH_PICS;
 	return stretch_pic_queue;
+}
+
+/* The queue's pics first .. first + count - 1 with the pipeline bound for them,
+   each R_2D_DST_COLOR one (dst_color_pics) with dst instead - skipped when there
+   is none - and the plain pipeline bound again after it. */
+static void
+draw_stretch_pic_runs(VkCommandBuffer cmd_buf, int first, int count, VkPipeline plain, VkPipeline dst)
+{
+	int at = first;
+	const int end = first + count;
+	for (int k = 0; k < num_dst_color_pics && at < end; k++) {
+		const int i = dst_color_pics[k];
+		if (i < at || i >= end)
+			continue;
+		if (i > at)
+			vkCmdDraw(cmd_buf, 4, i - at, 0, at);
+		if (dst) {
+			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, dst);
+			vkCmdDraw(cmd_buf, 4, 1, 0, i);
+			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, plain);
+		}
+		at = i + 1;
+	}
+	if (end > at)
+		vkCmdDraw(cmd_buf, 4, end - at, 0, at);
 }
 
 static VkResult
@@ -1078,8 +1288,21 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	/* R_2D_ADD_NUMBERS: the 3D view under the 2D layer, if this frame blitted
 	   exactly one that stretch_pic.frag can read. Frame generation draws the
 	   layer over several blits from one UBO, so it reads none (added in light). */
-	const int numbers_source = (draw_numbers_queued && final_blit_count == 1 && !qvk.surf_is_hdr && !crt_enabled())
+	int numbers_source = (draw_numbers_queued && final_blit_count == 1 && !qvk.surf_is_hdr && !crt_enabled())
 		? final_blit_last_source : -1;
+
+	/* etl_2d_gamma_order: on an SDR screen without the CRT, over one picture the
+	   layer can read (or none: nothing under the 2D), and not over frame generation's
+	   several */
+	/* Only the game's own 2D (game_2d_end): Quake II RTX's menu and console are not
+	   Enemy Territory's and were never under its gamma - put there, the ESC menu came
+	   out brighter than it is drawn everywhere else (review_day/fixes/combo). */
+	const int layer_count = min(game_2d_end, num_stretch_pics);
+	const bool ui_layer = cvar_etl_2d_gamma_order && cvar_etl_2d_gamma_order->integer > 0
+		&& layer_count > 0 && pipeline_ui_layer && framebuffer_ui_layer && !qvk.surf_is_hdr && !crt_enabled()
+		&& (final_blit_count == 0 || (final_blit_count == 1 && final_blit_last_source >= 0));
+	if (ui_layer)
+		numbers_source = final_blit_count == 1 ? final_blit_last_source : -1;
 
 	BufferResource_t *ubo_res = buf_ubo + qvk.current_frame_index;
 	StretchPic_UBO_t *ubo = (StretchPic_UBO_t *) buffer_map(ubo_res);
@@ -1091,6 +1314,7 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	ubo->numbers_out_width = (int32_t)qvk.extent_unscaled.width;
 	ubo->numbers_out_height = (int32_t)qvk.extent_unscaled.height;
 	ubo->numbers_gamma = draw_numbers_gamma();
+	ubo->layer_gamma = draw_layer_gamma();
 	buffer_unmap(ubo_res);
 	ubo = NULL;
 
@@ -1125,12 +1349,65 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 		desc_set_ubo[qvk.current_frame_index],
 	};
 
-	vkCmdBeginRenderPass(cmd_buf, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
-	vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-			pipeline_layout_stretch_pic, 0, LENGTH(desc_sets), desc_sets, 0, 0);
-	vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_stretch_pic[qvk.surf_is_hdr ? STRETCH_PIC_HDR : STRETCH_PIC_SDR]);
-	vkCmdDraw(cmd_buf, 4, num_stretch_pics, 0, 0);
-	vkCmdEndRenderPass(cmd_buf);
+	if (ui_layer) {
+		/* the frame's 2D into UI_NUMBERS in the screen's numbers, then laid over
+		   the picture under the screen's gamma (etl_2d_gamma_order) */
+		VkImageSubresourceRange layer_range = numbers_range;
+		IMAGE_BARRIER(cmd_buf,
+			.image = qvk.images[VKPT_IMG_UI_NUMBERS],
+			.subresourceRange = layer_range,
+			.srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL
+		);
+		const VkClearValue nothing = { .color = { .float32 = { 0.f, 0.f, 0.f, 1.f } } };
+		VkRenderPassBeginInfo layer_pass_info = {
+			.sType             = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+			.renderPass        = render_pass_ui_layer,
+			.framebuffer       = framebuffer_ui_layer,
+			.renderArea.offset = { 0, 0 },
+			.renderArea.extent = vkpt_draw_get_extent(),
+			.clearValueCount   = 1,
+			.pClearValues      = &nothing
+		};
+		vkCmdBeginRenderPass(cmd_buf, &layer_pass_info, VK_SUBPASS_CONTENTS_INLINE);
+		vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+				pipeline_layout_stretch_pic, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_ui_layer);
+		draw_stretch_pic_runs(cmd_buf, 0, layer_count, pipeline_ui_layer, pipeline_dst_color[1]);
+		vkCmdEndRenderPass(cmd_buf);
+
+		IMAGE_BARRIER(cmd_buf,
+			.image = qvk.images[VKPT_IMG_UI_NUMBERS],
+			.subresourceRange = layer_range,
+			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL
+		);
+
+		vkCmdBeginRenderPass(cmd_buf, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
+		vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+				pipeline_layout_stretch_pic, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_ui_composite);
+		vkCmdDraw(cmd_buf, 4, 1, 0, 0);
+		// the engine's own 2D after the game's, over it as always
+		if (num_stretch_pics > layer_count) {
+			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_stretch_pic[STRETCH_PIC_SDR]);
+			draw_stretch_pic_runs(cmd_buf, layer_count, num_stretch_pics - layer_count,
+			                      pipeline_stretch_pic[STRETCH_PIC_SDR], pipeline_dst_color[0]);
+		}
+		vkCmdEndRenderPass(cmd_buf);
+	} else {
+		vkCmdBeginRenderPass(cmd_buf, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
+		vkCmdBindDescriptorSets(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+				pipeline_layout_stretch_pic, 0, LENGTH(desc_sets), desc_sets, 0, 0);
+		const VkPipeline plain = pipeline_stretch_pic[qvk.surf_is_hdr ? STRETCH_PIC_HDR : STRETCH_PIC_SDR];
+		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, plain);
+		draw_stretch_pic_runs(cmd_buf, 0, num_stretch_pics, plain, qvk.surf_is_hdr ? VK_NULL_HANDLE : pipeline_dst_color[0]);
+		vkCmdEndRenderPass(cmd_buf);
+	}
 
 	// whatever writes the view next waits for that read
 	if (numbers_source >= 0) {
@@ -1146,6 +1423,8 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 
 	if (!keep_queue) {
 		num_stretch_pics = 0;
+		num_dst_color_pics = 0;
+		game_2d_end = -1;
 		draw_numbers_queued = false;
 		final_blit_count = 0;
 	}
@@ -1493,6 +1772,12 @@ vkpt_final_blit_filtered(VkCommandBuffer cmd_buf)
 	return VK_SUCCESS;
 }
 
+// the 2D queued so far this frame is the game's own (game_2d_end, etl_2d_gamma_order)
+void R_End2DGameLayer_RTX(void)
+{
+	game_2d_end = num_stretch_pics;
+}
+
 void R_SetClipRect_RTX(const clipRect_t *clip) 
 { 
 	if (clip)
@@ -1713,6 +1998,7 @@ typedef struct {
 	uint32_t    color[3];
 	uint32_t    tex_handle;
 	float       depth;          // how far ahead of the icon's camera
+	float       iz[3];          // 1 / the corners' depth (R_DrawModelScene2D's visibility)
 } model2d_tri_t;
 
 static model2d_tri_t    model2d_tris[MODEL2D_MAX_TRIS];
@@ -1776,6 +2062,64 @@ static void enqueue_triangle(const model2d_tri_t *tri)
 	sp->tex_handle = tri->tex_handle;
 }
 
+/* A model's triangle cut to the 2D clip rectangle (R_SetClipRect), as GL1 cuts a
+   scene to its viewport: Enemy Territory's HUD head (client etl.c etl_hud_models)
+   is drawn in a view of its own, and its neck runs below that view's box over the
+   HP text. The corners' texture coordinates and colours are cut with it; what is
+   left goes in as a fan. Only while a clip rectangle is set. */
+static void enqueue_triangle_clipped(const model2d_tri_t *tri)
+{
+	enum { MAXV = 9, NA = 8 };  // x y s t r g b a
+	float poly[2][MAXV][NA];
+	int n = 3, cur = 0;
+	for (int k = 0; k < 3; k++) {
+		color_t c;
+		c.u32 = tri->color[k];
+		poly[0][k][0] = tri->x[k];
+		poly[0][k][1] = tri->y[k];
+		poly[0][k][2] = tri->s[k];
+		poly[0][k][3] = tri->t[k];
+		for (int j = 0; j < 4; j++)
+			poly[0][k][4 + j] = c.u8[j];
+	}
+	const float edge[4] = { clip_rect.left, clip_rect.right, clip_rect.top, clip_rect.bottom };
+	for (int e = 0; e < 4 && n >= 3; e++) {
+		const int axis = e >> 1;
+		const float sign = (e & 1) ? -1.f : 1.f;  // inside: sign * (v - edge) >= 0
+		int m = 0;
+		for (int k = 0; k < n; k++) {
+			const float *a = poly[cur][k], *b = poly[cur][(k + 1) % n];
+			const float da = sign * (a[axis] - edge[e]), db = sign * (b[axis] - edge[e]);
+			if (da >= 0.f && m < MAXV)
+				memcpy(poly[cur ^ 1][m++], a, sizeof(float) * NA);
+			if ((da >= 0.f) != (db >= 0.f) && m < MAXV) {
+				const float f = da / (da - db);
+				for (int j = 0; j < NA; j++)
+					poly[cur ^ 1][m][j] = a[j] + (b[j] - a[j]) * f;
+				m++;
+			}
+		}
+		n = m;
+		cur ^= 1;
+	}
+	for (int k = 1; k + 1 < n; k++) {
+		model2d_tri_t t = *tri;
+		const int idx[3] = { 0, k, k + 1 };
+		for (int v = 0; v < 3; v++) {
+			const float *p = poly[cur][idx[v]];
+			color_t c;
+			t.x[v] = p[0];
+			t.y[v] = p[1];
+			t.s[v] = p[2];
+			t.t[v] = p[3];
+			for (int j = 0; j < 4; j++)
+				c.u8[j] = (uint8_t)model2d_clip((int)(p[4 + j] + 0.5f), 0, 255);
+			t.color[v] = c.u32;
+		}
+		enqueue_triangle(&t);
+	}
+}
+
 /* A TEXTURED TRIANGLE IN THE 2D LAYER (R_DrawTriangle2D; Enemy Territory's 2D,
    client/etl.c: its 2D polys, its turned pictures with part of their texture,
    its compass map cut round): corners in the 2D layer's units, as a pic's,
@@ -1805,7 +2149,22 @@ void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint
 		               | ((flags & R_2D_MULTIPLY) ? STRETCH_PIC_FLAG_MULTIPLY
 		                  : (flags & R_2D_ADDITIVE) ? STRETCH_PIC_FLAG_ADDITIVE : 0);
 	}
+	// its picture's alpha ignored (etl_2d_stages: an opaque stage, a GL_ONE GL_ONE add)
+	if (flags & R_2D_OPAQUE)
+		tri.tex_handle |= STRETCH_PIC_FLAG_OPAQUE;
 	tri.depth = 0;
+	/* R_2D_DST_COLOR: drawn with a pipeline of its own (dst_color_pics); none
+	   (HDR, D3D12) or no room left: not drawn */
+	if (flags & R_2D_DST_COLOR) {
+		if (!pipeline_dst_color[0] || num_dst_color_pics >= MAX_DST_COLOR_PICS)
+			return;
+		tri.tex_handle &= ~(STRETCH_PIC_FLAG_MULTIPLY | STRETCH_PIC_FLAG_ADDITIVE);
+		const int before = num_stretch_pics;
+		enqueue_triangle(&tri);
+		if (num_stretch_pics > before)
+			dst_color_pics[num_dst_color_pics++] = before;
+		return;
+	}
 	enqueue_triangle(&tri);
 }
 
@@ -1842,14 +2201,19 @@ R_ModelBounds_RTX(qhandle_t handle, vec3_t mins, vec3_t maxs)
 	return any;
 }
 
-bool
-R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, const entity_t *ent)
+/* One model's triangles, transformed, lit and culled, appended to model2d_tris
+   from num_tris on; the new count. light: MODEL2D_LIGHT_Q3 (Quake III's light for a
+   scene with no world) or MODEL2D_LIGHT_ET (Enemy Territory's, below). */
+#define MODEL2D_LIGHT_Q3    0
+#define MODEL2D_LIGHT_ET    1
+
+static int
+model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, const entity_t *ent,
+                int light, int num_tris)
 {
 	const model_t *model = MOD_ForHandle(ent->model);
 	if (!model || model->type != MOD_ALIAS || !model->meshes || model->iqmData || model->numframes < 1)
-		return false;
-	if (draw.alpha_scale == 0.f)
-		return true;
+		return -1;
 
 	const int frame = model2d_clip(ent->frame, 0, model->numframes - 1);
 	const int oldframe = model2d_clip(ent->oldframe, 0, model->numframes - 1);
@@ -1874,16 +2238,35 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 	   ambient 150 + the minimum 32, directed 150, both at identityLight 0.5, from the
 	   default sun (0.45, 0.3, 0.9) - here in the icon's camera space, as there - and
 	   rgbGen lightingDiffuse. The 2D layer's colours stop at 1, so the lit side is 1
-	   and the dark side keeps its share: 91 of 166. */
+	   and the dark side keeps its share: 91 of 166.
+	   ENEMY TERRITORY'S (MODEL2D_LIGHT_ET; etlegacy tr_light.c R_SetupEntityLighting
+	   for RDF_NOWORLDMODEL, review_day/fixes/combo): ambient 64 64 96, + 32 with
+	   RF_MINLIGHT (CG_DrawPlayerHead sets it), directed 255 232 224 from (-1, 1, 1.25)
+	   - from the camera's side, up and to the left: the face lit; Quake III's sun
+	   lit the head from behind, the face showed only its ambient (review: "the face
+	   much darker than stock") - at identityLight 1 (GL1 windowed: no overbright
+	   bits), and RB_CalcDiffuseColor's 64-step table: ambient + directed x
+	   min(int(64 x n.l), 63) / 63, each channel at most 255. The direction is in the
+	   view's space; ET's head views have the identity axis (AxisClear), so camera
+	   space. */
 	vec3_t sun = { 0.45f, 0.3f, 0.9f };
+	float ambient_c[3] = { 91.f / 166.f, 91.f / 166.f, 91.f / 166.f }, directed_c[3] = { 75.f / 166.f, 75.f / 166.f, 75.f / 166.f };
+	if (light == MODEL2D_LIGHT_ET) {
+		const float minlight = (ent->flags & RF_MINLIGHT) ? 32.f : 0.f;
+		VectorSet(sun, -1.f, 1.f, 1.25f);
+		ambient_c[0] = min(64.f + minlight, 255.f) / 255.f;
+		ambient_c[1] = min(64.f + minlight, 255.f) / 255.f;
+		ambient_c[2] = min(96.f + minlight, 255.f) / 255.f;
+		directed_c[0] = 255.f / 255.f;
+		directed_c[1] = 232.f / 255.f;
+		directed_c[2] = 224.f / 255.f;
+	}
 	VectorNormalize(sun);
-	const float ambient = 91.f / 166.f;
 
 	const color_t tint = draw.colors[0];
 	float alpha = tint.u8[3] * draw.alpha_scale;
 	alpha = model2d_clipf(alpha, 0.f, 255.f);
 
-	int num_tris = 0;
 	for (int m = 0; m < model->nummeshes; m++) {
 		const maliasmesh_t *mesh = model->meshes + m;
 		const pbr_material_t *mat = model2d_material(ent, model, mesh);
@@ -1921,9 +2304,19 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 			model2d_sx[v] = cx - (cam[1] / depth) / tan_x * (w * 0.5f);
 			model2d_sy[v] = cy - (cam[2] / depth) / tan_y * (h * 0.5f);
 
-			const float lit = ambient + (1.f - ambient) * max(DotProduct(model2d_norm[v], sun), 0.f);
-			model2d_color[v] = MakeColor((int)(tint.u8[0] * lit), (int)(tint.u8[1] * lit),
-			                             (int)(tint.u8[2] * lit), (int)alpha);
+			const float nl = DotProduct(model2d_norm[v], sun);
+			float lit[3];
+			if (light == MODEL2D_LIGHT_ET) {
+				const int dp = (int)(64.f * nl);
+				const float d = dp <= 0 ? 0.f : (float)min(dp, 63) / 63.f;
+				for (int k = 0; k < 3; k++)
+					lit[k] = min(ambient_c[k] + d * directed_c[k], 1.f);
+			} else {
+				for (int k = 0; k < 3; k++)
+					lit[k] = ambient_c[k] + directed_c[k] * max(nl, 0.f);
+			}
+			model2d_color[v] = MakeColor((int)(tint.u8[0] * lit[0]), (int)(tint.u8[1] * lit[1]),
+			                             (int)(tint.u8[2] * lit[2]), (int)alpha);
 		}
 
 		for (int i = 0; i + 2 < mesh->numindices && num_tris < MODEL2D_MAX_TRIS; i += 3) {
@@ -1956,6 +2349,7 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 				tri->s[k] = mesh->tex_coords[idx[k]][0];
 				tri->t[k] = mesh->tex_coords[idx[k]][1];
 				tri->color[k] = model2d_color[idx[k]];
+				tri->iz[k] = 1.f / model2d_pos[idx[k]][0];
 			}
 			// the skin's colour alone: an alpha channel on a Quake III skin is more
 			// often a shine mask than a hole
@@ -1965,10 +2359,302 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 			num_tris++;
 		}
 	}
+	return num_tris;
+}
 
+// the queued triangles in model2d_order's order, cut to the clip rectangle if set
+static void
+model2d_emit(int count)
+{
+	for (int i = 0; i < count; i++) {
+		if (clip_enable)
+			enqueue_triangle_clipped(model2d_tris + model2d_order[i]);
+		else
+			enqueue_triangle(model2d_tris + model2d_order[i]);
+	}
+}
+
+bool
+R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, const entity_t *ent)
+{
+	if (draw.alpha_scale == 0.f) {
+		const model_t *model = MOD_ForHandle(ent->model);
+		return model && model->type == MOD_ALIAS && model->meshes && !model->iqmData && model->numframes >= 1;
+	}
+	const int num_tris = model2d_collect(x, y, w, h, fov_x, fov_y, ent, MODEL2D_LIGHT_Q3, 0);
+	if (num_tris < 0)
+		return false;
 	qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
+	model2d_emit(num_tris);
+	return true;
+}
+
+/*
+A SCENE OF SEVERAL MODELS, WHAT HIDES WHAT RESOLVED AS A DEPTH BUFFER WOULD
+(R_DrawModelScene2D; review_day/fixes/combo, 2026-12-22). Enemy Territory's HUD
+head is one scene of two or three models - the head, the helmet on its
+tag_mouth, the rank on the helmet - that GL1 draws with a depth buffer. Drawn as
+one R_DrawModel2D each, each model was sorted on its own and the helmet, drawn
+after the head, lay whole over it: its inner liner (the back of the helmet seen
+from inside, facing the camera under the brim) covered the face - the Axis
+helmet's dark visor with a bar down the middle, the Allied one's striped band
+(review of hud2d). Painter's order alone is not enough even in one scene: a
+triangle's mean depth does not tell which of two overlapping triangles is in
+front.
+So here every model's triangles go in one list, and a small visibility buffer is
+drawn on the CPU over the scene's box, one sample per pixel centre, depth as
+1 / z (exact across a triangle in screen space): every sample knows its nearest
+triangle. A triangle that is nearest at no sample is hidden and not drawn; for
+the rest, every sample where triangle A is covered by the nearest triangle B
+says "A before B", and the triangles are drawn in an order that keeps all of
+those (a topological sort, ties and cycles - triangles through each other - by
+painter's order). Each pixel then ends with its nearest triangle on top, as with
+a depth test, while the 2D queue stays a plain list of triangles (no depth
+attachment; D3D12 draws the same queue). A box wider than 512 samples is sampled
+every few pixels. flags: MODEL2D_SCENE_ET_LIGHT = Enemy Territory's light
+(model2d_collect), an entity's RF_MINLIGHT its minimum light. Cut to the clip
+rectangle when one is set, as GL1's viewport cuts the scene.
+*/
+#define MODEL2D_VIS_MAX         512
+#define MODEL2D_MAX_EDGES       (1 << 16)
+
+static int      model2d_vis[MODEL2D_VIS_MAX * MODEL2D_VIS_MAX];        // the nearest triangle, -1 none
+static float    model2d_visz[MODEL2D_VIS_MAX * MODEL2D_VIS_MAX];       // its 1 / z
+static int      model2d_edge_from[MODEL2D_MAX_EDGES], model2d_edge_to[MODEL2D_MAX_EDGES];
+static int      model2d_succ_start[MODEL2D_MAX_TRIS + 1], model2d_succ[MODEL2D_MAX_EDGES];
+static int      model2d_indeg[MODEL2D_MAX_TRIS], model2d_rank[MODEL2D_MAX_TRIS], model2d_stamp[MODEL2D_MAX_TRIS];
+static int      model2d_heap[MODEL2D_MAX_TRIS], model2d_sorted[MODEL2D_MAX_TRIS];
+static bool     model2d_shown[MODEL2D_MAX_TRIS], model2d_done[MODEL2D_MAX_TRIS];
+
+typedef struct {
+	int     x0, y0, nx, ny;     // the samples: pixel x0 + i * step, y0 + j * step
+	int     step;
+	float   unit;               // the 2D layer's units per pixel (draw.scale)
+} model2d_grid_t;
+
+static int model2d_num_edges;
+static bool model2d_edges_full;
+
+/* Triangle t over the samples (pixel centres, edges included, either winding),
+   in one pass: where it is nearer than the sample's nearest so far it becomes
+   the nearest, and the one it covers is drawn before it; where it is farther,
+   it is drawn before that one. Every triangle on a sample is then ordered
+   before the sample's final nearest through that chain. A pair is noted once
+   per triangle (model2d_stamp). A tie goes to the later triangle (a model drawn
+   again over itself). */
+static void
+model2d_raster(const model2d_grid_t *g, int t)
+{
+	const model2d_tri_t *tri = model2d_tris + t;
+	float px[3], py[3];
+	for (int k = 0; k < 3; k++) {
+		px[k] = tri->x[k] / g->unit - g->x0 - 0.5f;     // in samples' pixels, centre at 0
+		py[k] = tri->y[k] / g->unit - g->y0 - 0.5f;
+	}
+	const float area = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+	if (fabsf(area) < 1e-8f)
+		return;
+	const float inv = 1.f / area, st = (float)g->step;
+	int i0 = (int)ceilf(min(px[0], min(px[1], px[2])) / st), i1 = (int)floorf(max(px[0], max(px[1], px[2])) / st);
+	int j0 = (int)ceilf(min(py[0], min(py[1], py[2])) / st), j1 = (int)floorf(max(py[0], max(py[1], py[2])) / st);
+	i0 = max(i0, 0); j0 = max(j0, 0);
+	i1 = min(i1, g->nx - 1); j1 = min(j1, g->ny - 1);
+	if (i0 > i1 || j0 > j1)
+		return;
+	// barycentric weights w0, w1 as planes over the sample grid; 1/z likewise
+	const float a0 = (py[1] - py[2]) * inv, b0 = (px[2] - px[1]) * inv, c0 = (px[1] * py[2] - py[1] * px[2]) * inv;
+	const float a1 = (py[2] - py[0]) * inv, b1 = (px[0] - px[2]) * inv, c1 = (px[2] * py[0] - py[2] * px[0]) * inv;
+	const float dz1 = tri->iz[1] - tri->iz[0], dz2 = tri->iz[2] - tri->iz[0];
+	for (int j = j0; j <= j1; j++) {
+		const float sy = j * st;
+		float sx = i0 * st;
+		float w0 = a0 * sx + b0 * sy + c0, w1 = a1 * sx + b1 * sy + c1;
+		const float dw0 = a0 * st, dw1 = a1 * st;
+		int *vis = model2d_vis + j * g->nx;
+		float *visz = model2d_visz + j * g->nx;
+		for (int i = i0; i <= i1; i++, w0 += dw0, w1 += dw1) {
+			const float w2 = 1.f - w0 - w1;
+			if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f)
+				continue;
+			// iz = w0 iz0 + w1 iz1 + w2 iz2
+			const float iz = tri->iz[0] + w1 * dz1 + w2 * dz2;
+			const int other = vis[i];
+			if (other < 0 || iz >= visz[i]) {
+				vis[i] = t;
+				visz[i] = iz;
+			}
+			if (other < 0 || model2d_stamp[other] == t + 1)
+				continue;
+			model2d_stamp[other] = t + 1;
+			if (model2d_num_edges >= MODEL2D_MAX_EDGES) {
+				model2d_edges_full = true;
+				continue;
+			}
+			// the farther first
+			const bool nearer = vis[i] == t;
+			model2d_edge_from[model2d_num_edges] = nearer ? other : t;
+			model2d_edge_to[model2d_num_edges] = nearer ? t : other;
+			model2d_num_edges++;
+		}
+	}
+}
+
+static void
+model2d_heap_push(int *n, int t)
+{
+	int i = (*n)++;
+	while (i > 0) {
+		const int parent = (i - 1) / 2;
+		if (model2d_rank[model2d_heap[parent]] <= model2d_rank[t])
+			break;
+		model2d_heap[i] = model2d_heap[parent];
+		i = parent;
+	}
+	model2d_heap[i] = t;
+}
+
+static int
+model2d_heap_pop(int *n)
+{
+	const int top = model2d_heap[0];
+	const int last = model2d_heap[--(*n)];
+	int i = 0;
+	for (;;) {
+		int c = 2 * i + 1;
+		if (c >= *n)
+			break;
+		if (c + 1 < *n && model2d_rank[model2d_heap[c + 1]] < model2d_rank[model2d_heap[c]])
+			c++;
+		if (model2d_rank[model2d_heap[c]] >= model2d_rank[last])
+			break;
+		model2d_heap[i] = model2d_heap[c];
+		i = c;
+	}
+	if (*n > 0)
+		model2d_heap[i] = last;
+	return top;
+}
+
+/* model2d_order[0..num_tris) in painter's order on entry; on return its first
+   *count entries are the triangles to draw, in an order that leaves every
+   sample's nearest triangle on top */
+static void
+model2d_resolve(const model2d_grid_t *g, int num_tris, int *count)
+{
+	*count = num_tris;
+	if (num_tris <= 1 || g->nx <= 0 || g->ny <= 0)
+		return;
+
+	for (int s = 0; s < g->nx * g->ny; s++)
+		model2d_vis[s] = -1;
+	for (int t = 0; t < num_tris; t++) {
+		model2d_shown[t] = false;
+		model2d_stamp[t] = 0;
+		model2d_indeg[t] = 0;
+		model2d_done[t] = false;
+	}
 	for (int i = 0; i < num_tris; i++)
-		enqueue_triangle(model2d_tris + model2d_order[i]);
+		model2d_rank[model2d_order[i]] = i;
+
+	model2d_num_edges = 0;
+	model2d_edges_full = false;
+	for (int t = 0; t < num_tris; t++)
+		model2d_raster(g, t);
+	if (model2d_edges_full)
+		return;     // painter's order, as before
+	for (int s = 0; s < g->nx * g->ny; s++)
+		if (model2d_vis[s] >= 0)
+			model2d_shown[model2d_vis[s]] = true;
+
+	// successors, grouped by the triangle drawn first
+	for (int t = 0; t <= num_tris; t++)
+		model2d_succ_start[t] = 0;
+	for (int e = 0; e < model2d_num_edges; e++) {
+		model2d_succ_start[model2d_edge_from[e] + 1]++;
+		model2d_indeg[model2d_edge_to[e]]++;
+	}
+	for (int t = 0; t < num_tris; t++)
+		model2d_succ_start[t + 1] += model2d_succ_start[t];
+	for (int t = 0; t < num_tris; t++)
+		model2d_stamp[t] = model2d_succ_start[t];
+	for (int e = 0; e < model2d_num_edges; e++)
+		model2d_succ[model2d_stamp[model2d_edge_from[e]]++] = model2d_edge_to[e];
+
+	// hidden ones are left out only when every pixel had its sample
+	const bool drop_hidden = g->step == 1;
+	int heap_n = 0, out = 0, next_forced = 0;
+	for (int t = 0; t < num_tris; t++)
+		if (model2d_indeg[t] == 0)
+			model2d_heap_push(&heap_n, t);
+	while (out < num_tris) {
+		int t;
+		if (heap_n > 0) {
+			t = model2d_heap_pop(&heap_n);
+			if (model2d_done[t])
+				continue;
+		} else {
+			// a cycle: the farthest left
+			while (next_forced < num_tris && model2d_done[model2d_order[next_forced]])
+				next_forced++;
+			if (next_forced >= num_tris)
+				break;
+			t = model2d_order[next_forced];
+		}
+		model2d_done[t] = true;
+		model2d_sorted[out++] = t;
+		for (int k = model2d_succ_start[t]; k < model2d_succ_start[t + 1]; k++) {
+			const int u = model2d_succ[k];
+			if (--model2d_indeg[u] == 0 && !model2d_done[u])
+				model2d_heap_push(&heap_n, u);
+		}
+	}
+	int n = 0;
+	for (int i = 0; i < out; i++)
+		if (!drop_hidden || model2d_shown[model2d_sorted[i]])
+			model2d_order[n++] = model2d_sorted[i];
+	*count = n;
+}
+
+bool
+R_DrawModelScene2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y,
+                       const entity_t *ents, int num_ents, int flags)
+{
+	const int light = (flags & MODEL2D_SCENE_ET_LIGHT) ? MODEL2D_LIGHT_ET : MODEL2D_LIGHT_Q3;
+	int num_tris = 0;
+	bool any = false;
+	for (int e = 0; e < num_ents; e++) {
+		const int n = model2d_collect(x, y, w, h, fov_x, fov_y, ents + e, light, num_tris);
+		if (n < 0)
+			continue;
+		any = true;
+		num_tris = n;
+	}
+	if (!any || draw.alpha_scale == 0.f || num_tris == 0)
+		return any;
+	qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
+
+	// the samples: the scene's box (and the clip rectangle), in pixels
+	model2d_grid_t g;
+	g.unit = draw.scale > 0.f ? draw.scale : 1.f;
+	float bx0 = x / g.unit, by0 = y / g.unit, bx1 = (x + w) / g.unit, by1 = (y + h) / g.unit;
+	if (clip_enable) {
+		bx0 = max(bx0, clip_rect.left / g.unit);
+		by0 = max(by0, clip_rect.top / g.unit);
+		bx1 = min(bx1, clip_rect.right / g.unit);
+		by1 = min(by1, clip_rect.bottom / g.unit);
+	}
+	g.x0 = (int)floorf(bx0);
+	g.y0 = (int)floorf(by0);
+	const int pw = (int)ceilf(bx1) - g.x0, ph = (int)ceilf(by1) - g.y0;
+	g.step = 1;
+	while (pw > 0 && ph > 0 && ((pw + g.step - 1) / g.step > MODEL2D_VIS_MAX || (ph + g.step - 1) / g.step > MODEL2D_VIS_MAX))
+		g.step++;
+	g.nx = pw > 0 ? (pw + g.step - 1) / g.step : 0;
+	g.ny = ph > 0 ? (ph + g.step - 1) / g.step : 0;
+
+	int count = num_tris;
+	model2d_resolve(&g, num_tris, &count);
+	model2d_emit(count);
 	return true;
 }
 

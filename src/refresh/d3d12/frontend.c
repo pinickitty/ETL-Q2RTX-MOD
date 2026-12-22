@@ -1776,6 +1776,8 @@ void d3d12_frontend_register_functions(void)
     R_DrawStretchSubPic = R_DrawStretchSubPic_RTX;
     // vkpt's models and its 2D queue (draw.c)
     R_DrawModel2D = R_DrawModel2D_RTX;
+    R_DrawModelScene2D = R_DrawModelScene2D_RTX;
+    R_End2DGameLayer = R_End2DGameLayer_RTX;
     R_ModelBounds = R_ModelBounds_RTX;
     R_TileClear = R_TileClear_RTX;
     R_DrawFill8 = R_DrawFill8_RTX;

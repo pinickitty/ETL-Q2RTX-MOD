@@ -860,6 +860,9 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
             stage->detail = true;
         } else if (!Q_stricmp(tok, "depthwrite")) {
             stage->depth_write = true;
+        } else if (!Q_stricmp(tok, "depthfunc")) {
+            tok = q3_parse(text, false);
+            stage->depth_equal = !Q_stricmp(tok, "equal");
         }
 
         // whatever is left of the line - wave parameters and so on

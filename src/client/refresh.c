@@ -510,6 +510,7 @@ void(*R_SetAlpha)(float clpha) = NULL;
 void(*R_SetAlphaScale)(float alpha) = NULL;
 void(*R_SetColor)(uint32_t color) = NULL;
 void(*R_SetClipRect)(const clipRect_t *clip) = NULL;
+void(*R_End2DGameLayer)(void) = NULL;
 void(*R_SetScale)(float scale) = NULL;
 void(*R_DrawChar)(int x, int y, int flags, int ch, qhandle_t font) = NULL;
 int(*R_DrawString)(int x, int y, int flags, size_t maxChars,
@@ -522,6 +523,8 @@ void(*R_DrawStretchSubPic)(float x, float y, float w, float h,
 	float s1, float t1, float s2, float t2, qhandle_t pic) = NULL;
 bool(*R_DrawModel2D)(float x, float y, float w, float h,
 	float fov_x, float fov_y, const entity_t *ent) = NULL;
+bool(*R_DrawModelScene2D)(float x, float y, float w, float h, float fov_x, float fov_y,
+	const entity_t *ents, int num_ents, int flags) = NULL;
 bool(*R_ModelBounds)(qhandle_t model, vec3_t mins, vec3_t maxs) = NULL;
 void(*R_TileClear)(int x, int y, int w, int h, qhandle_t pic) = NULL;
 void(*R_DrawFill8)(int x, int y, int w, int h, int c) = NULL;

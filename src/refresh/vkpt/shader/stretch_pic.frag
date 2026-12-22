@@ -26,6 +26,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #extension GL_EXT_nonuniform_qualifier    : enable
 
 layout(constant_id = 0) const uint spec_tone_mapping_hdr = 0;
+// 0: the 2D over the picture in light; 1: into UI_NUMBERS in the screen's numbers;
+// 2: UI_NUMBERS laid over the picture (etl_2d_gamma_order, draw.c; stretch_pic.vert)
+layout(constant_id = 1) const uint spec_ui_mode = 0;
+// 1: drawn with GL_DST_COLOR GL_ONE (R_2D_DST_COLOR, draw.c pipeline_dst_color):
+// the colour itself, not premultiplied; into UI_NUMBERS its grey as the alpha
+layout(constant_id = 2) const uint spec_dst_color = 0;
 
 #define GLOBAL_TEXTURES_DESC_SET_IDX 1
 #include "global_textures.h"
@@ -47,6 +53,9 @@ layout(set = 2, binding = 2, std140) uniform UBO {
 	// ... and the screen's gamma they go under (etl_coronas_gamma): + on the numbers,
 	// - on the light, 0 none
 	float numbers_gamma;
+	// the screen's gamma the 2D layer goes under (etl_2d_gamma_order, spec_ui_mode 2):
+	// + on the numbers, - on the light, 0 none
+	float layer_gamma;
 #endif
 };
 
@@ -72,9 +81,42 @@ numbers_view()
 }
 #endif
 
+#ifndef VKPT_D3D12
+/* THE 2D LAYER LAID OVER THE PICTURE AS GL1 LAYS IT (spec_ui_mode 2,
+   etl_2d_gamma_order). GL1 draws its 2D into the framebuffer's numbers - the
+   picture's numbers BEFORE the screen's gamma - and only then raises the whole
+   frame to 1 / r_gamma (tr_gamma.c R_ScreenGamma). Every 2D blend there is
+   n -> n x k + add, so the frame's whole 2D is one such step per pixel:
+   UI_NUMBERS holds it (alpha k, rgb add). The picture under it is taken back to
+   its numbers before the gamma, the 2D applied, the gamma put on again. Where
+   no 2D touched the pixel it is left as it is. */
+void
+ui_composite()
+{
+	const vec4 l = texelFetch(TEX_UI_NUMBERS, ivec2(gl_FragCoord.xy), 0);
+	if (l.a >= 0.99999 && max(l.r, max(l.g, l.b)) <= 1e-6)
+		discard;
+	const float g = abs(layer_gamma) > 0.0 ? abs(layer_gamma) : 1.0;
+	vec3 n = vec3(0);
+	if (numbers_source >= 0 && l.a > 0.0) {
+		const vec3 under = clamp(numbers_view(), vec3(0), vec3(1));
+		n = layer_gamma < 0.0 ? linear_to_srgb(pow(under, vec3(g))) : pow(linear_to_srgb(under), vec3(g));
+	}
+	n = clamp(n * l.a + l.rgb, vec3(0), vec3(1));
+	const vec3 shown = layer_gamma < 0.0 ? pow(srgb_to_linear(n), vec3(1.0 / g)) : srgb_to_linear(pow(n, vec3(1.0 / g)));
+	outColor = vec4(shown, 1.0);
+}
+#endif
+
 void
 main()
 {
+#ifndef VKPT_D3D12
+	if (spec_ui_mode == 2u) {
+		ui_composite();
+		return;
+	}
+#endif
 	vec4 c = color;
 	// a triangle's own mip level (bit 7, R_DrawModel2D's skins shrunk to an icon);
 	// taken here, where every pixel of the quad still runs
@@ -167,6 +209,17 @@ main()
 			c = vec4(1.0);
 		}
 
+		/* In the screen's numbers (spec_ui_mode 1): the texture's own numbers, as
+		   GL1 reads them (2D pictures are sRGB textures, decoded by the sampler);
+		   added in numbers, R_2D_ADD_NUMBERS is a plain add there. */
+		if (spec_ui_mode == 1u) {
+			t.rgb = linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1)));
+			if ((pic_flags & 768u) == 768u) {
+				outColor = vec4(clamp(c.rgb * t.rgb * (c.a * t.a), vec3(0), vec3(1)), 0.0);
+				return;
+			}
+		}
+
 		/* A video frame on an HDR screen: undo the piecewise sRGB decode the
 		   sampler did and apply the power curve an SDR monitor shows instead.
 		   The piecewise toe lifts near black 10-60x and with it the 8x8 block
@@ -183,7 +236,7 @@ main()
 		   more than the same numbers added as light. Two that overlap each add
 		   to the view as it was, a little less than the game's sum. With no
 		   view to read (HDR, the CRT, frame generation, D3D12) added in light. */
-		if ((pic_flags & 768u) == 768u) {
+		if (spec_ui_mode == 0u && (pic_flags & 768u) == 768u) {
 			const vec3 add = clamp(c.rgb * linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))) * (c.a * t.a), vec3(0), vec3(1));
 #ifndef VKPT_D3D12
 			if (spec_tone_mapping_hdr == 0 && numbers_source >= 0) {
@@ -213,6 +266,14 @@ main()
 		}
 
 		c *= t;
+		/* GL_DST_COLOR GL_ONE (etl_2d_stages): the blend makes it behind x (1 + this);
+		   in UI_NUMBERS the alpha - the share of the picture left - is scaled with
+		   it, by its grey (draw.c pipeline_dst_color) */
+		if (spec_dst_color != 0u) {
+			const vec3 k = max(c.rgb, vec3(0));
+			outColor = vec4(k, spec_ui_mode == 1u ? dot(k, vec3(0.2126, 0.7152, 0.0722)) : 0.0);
+			return;
+		}
 		// multiply (bit 9 alone): what is behind times this grey - black at alpha
 		// 1 - grey through the premultiplied blend (linear, as the blend is)
 		if ((pic_flags & 768u) == 512u) {

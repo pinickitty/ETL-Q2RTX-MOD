@@ -87,6 +87,11 @@ static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a ma
 static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
+static cvar_t *etl_hud_models;      // 1: the HUD's and menus' own 3D views (the player's head) drawn in the 2D layer
+static cvar_t *etl_show_2d;         // > 0: list the frame's 2D calls (shader, box, colour, view) once, then count down
+static cvar_t *etl_2d_depth_equal;  // 1: every depthFunc equal picture cut to the compass mask, not only the next one
+static cvar_t *etl_2d_stages;       // 1: a 2D shader's every stage drawn (blends, tcMods, rgbGen/alphaGen) - see ALL ITS STAGES
+static cvar_t *etl_limbo_view;      // 1: a small world view (the limbo menu's objective camera) drawn in its own box - see THE LIMBO CAMERA
 static cvar_t *etl_show_parts;      // > 0: list the main view's model entities (first person, or all with 2) once, then count down
 static cvar_t *etl_model_axes;      // A MODEL'S OWN AXES: 1 = squashed/scaled axes drawn as the game gave them; 0 = angles + one scale
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
@@ -105,6 +110,7 @@ typedef enum {
 #define ETL_MAX_JOINTS      32768   // a frame's bones, all bodies
 #define ETL_SKINNED_CACHE   1024
 #define ETL_PICS            1024    // ET's 2D shaders' pictures
+#define ETL_STAGED          64      // of them, those drawn stage by stage (etl_2d_stages)
 #define ETL_FX_SHADERS      1024    // shaders its effects drew with
 #define ETL_FX_PRELOAD_SPARE 256    // of them, not filled ahead of time (etl_fx_preload_new)
 #define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
@@ -163,8 +169,27 @@ static struct {
         int             flags;          // R_2D_ADDITIVE: its shader adds its light
         int             vertex;         // 1: its colour is the SetColor's, 2: its alpha (else tint's)
         float           tint[4];        // rgbGen / alphaGen const, else 1
+        bool            depth_equal;    // its stage's depthFunc equal (etl_2d_depth_equal)
+        int             staged;         // its stages in staged[] (etl_2d_stages), -1 none, -2 not looked at yet
     }                   pics[ETL_PICS];
     int                 numpics;
+    // a 2D shader drawn stage by stage (etl_2d_stages: ALL ITS STAGES)
+    struct {
+        int             num_stages;
+        struct {
+            qhandle_t   pic;            // 0: not drawn
+            int         flags;          // R_2D_*
+            bool        clamp;          // clampMap
+            bool        black;          // GL_ZERO GL_ONE_MINUS_SRC_ALPHA: black by its alpha
+            int         rgbgen, alphagen;
+            vec3_t      rgb_const;
+            float       alpha_const;
+            q3wave_t    rgb_wave, alpha_wave;
+            int         num_tcmods;
+            q3tcmod_t   tcmods[Q3S_MAX_TCMODS];
+        }               stages[Q3S_MAX_STAGES];
+    }                   staged[ETL_STAGED];
+    int                 numstaged;
     qhandle_t           white_pic;      // a 1x1 white picture, for fills drawn as triangles
     int                 draw2d_total, draw2d_skipped;   // etl_show
     int                 coronas_drawn;                  // etl_show (CORONAS)
@@ -243,6 +268,7 @@ static void etl_clear_models(void)
     etl.numfx = 0;
     etl.fx_preloaded = 0;
     etl.numpics = 0;
+    etl.numstaged = 0;
     etl_flare_pic = 0;
     etl_coronas_reset();
     etl.white_pic = 0;
@@ -2016,6 +2042,37 @@ static void etl_add_decals(void)
     }
 }
 
+/* THE LIMBO CAMERA INSIDE THE PLAYER'S OWN BODY (etl_limbo_view): the limbo view
+   of the objective list's first page (the map's description) has no camera of
+   its own - the game's camera stays where the player stands, inside their own
+   body (goldrush: view 2004 -668 -372, the body's origin 2000 -664 -392, its head
+   at -355), and in limbo the game draws that body (cg.renderingThirdPerson).
+   GL1 culls a model's back faces, and from inside a closed body every face is
+   one: it shows nothing of it. The path tracer's models have two sides - the
+   box showed the inside of the trousers and the webbing, dark brown with streaks.
+   true: e is a skeletal body (MDM) whose bones' box, 8 units wider all round,
+   holds the view's origin - left out of that view. */
+static bool etl_view_inside_body(const ete_scene_t *scene, const ete_entity_t *e, const ete_view_t *view)
+{
+    if (e->type != ETE_ENT_MODEL || e->model_type != ETE_MODEL_MDM || e->num_bones <= 0 || !scene->bones ||
+        e->first_bone < 0 || e->first_bone + e->num_bones > scene->num_bones)
+        return false;
+    vec3_t mins = { 1e9f, 1e9f, 1e9f }, maxs = { -1e9f, -1e9f, -1e9f };
+    for (int b = 0; b < e->num_bones; b++) {
+        const ete_bone_t *bone = &scene->bones[e->first_bone + b];
+        for (int i = 0; i < 3; i++) {
+            const float w = e->origin[i] + bone->origin[0] * e->axis[0][i] + bone->origin[1] * e->axis[1][i] +
+                            bone->origin[2] * e->axis[2][i];
+            mins[i] = min(mins[i], w);
+            maxs[i] = max(maxs[i], w);
+        }
+    }
+    for (int i = 0; i < 3; i++)
+        if (view->origin[i] < mins[i] - 8.0f || view->origin[i] > maxs[i] + 8.0f)
+            return false;
+    return true;
+}
+
 void CL_ETL_RenderView(void)
 {
     if (!CL_ETL_Active())
@@ -2065,6 +2122,43 @@ void CL_ETL_RenderView(void)
         cl.refdef.fov_x = V_CalcFov(cl.refdef.fov_y, cl.refdef.height, cl.refdef.width);
     }
 
+    /* THE LIMBO CAMERA (etl_limbo_view; review_day/fixes/console2, 2026-12-22). In
+       the limbo menu ET's main view IS the objective camera: cgame moves the
+       refdef to the objective's camera (cg_view.c CG_CalcViewValues: cgs.ccPortalPos,
+       looking at cgs.ccPortalEnt) and shrinks it to the panel's small box
+       (CG_CalcVrect: LIMBO_3D_X/Y/W/H, fov 60 widened as for the screen). GL1 draws
+       it there, in that box's viewport. Here the view was taken - its place, its
+       angles and its fov_y - but drawn over the WHOLE screen, fov_x widened to the
+       screen's: the box showed only the small middle-right part of a view much
+       wider than the game's (a dark wall on goldrush). 1 = a world view smaller
+       than half the screen keeps its own box and fov: the refdef's x, y, width and
+       height (Quake II RTX draws such a viewport through its projection, as the
+       player setup's model is drawn) and the view's fov_x / fov_y. The rest of the
+       screen is the menu's. 0 = the whole screen, as before. Live. */
+    const bool limbo_view = view && etl_limbo_view && etl_limbo_view->integer > 0 && !etl_full_view(view) &&
+        view->width > 0 && view->height > 0 && scene->screen_width > 0 && scene->screen_height > 0 &&
+        view->fov_x > 1 && view->fov_x < 179 && view->fov_y > 1 && view->fov_y < 179;
+    if (limbo_view) {
+        const float sx = (float)r_config.width / scene->screen_width;
+        const float sy = (float)r_config.height / scene->screen_height;
+        cl.refdef.x = Q_rint(view->x * sx);
+        cl.refdef.y = Q_rint(view->y * sy);
+        cl.refdef.width = Q_rint((view->x + view->width) * sx) - cl.refdef.x;
+        cl.refdef.height = Q_rint((view->y + view->height) * sy) - cl.refdef.y;
+        /* the path tracers' viewport (vkpt main.c, viewport_proj's [13]) counts y up
+           from the screen's bottom: measured here, ET's box at y 859 of 1080 came out
+           at the top of the screen. Its y given that way; Quake II's own player
+           setup view is left as it is. */
+        if (CL_PathTraced())
+            cl.refdef.y = r_config.height - cl.refdef.y - cl.refdef.height;
+        cl.refdef.fov_x = view->fov_x;
+        cl.refdef.fov_y = view->fov_y;
+        if (etl_show->integer > 1 && cls.realtime - etl.show_time >= 1000)
+            Com_Printf("ET: limbo view %d %d %d %d (ET's %d %d %d %d), fov %.1f %.1f\n", cl.refdef.x, cl.refdef.y,
+                       cl.refdef.width, cl.refdef.height, view->x, view->y, view->width, view->height,
+                       view->fov_x, view->fov_y);
+    }
+
     if (!etl_entities->integer)
         return;
 
@@ -2083,7 +2177,11 @@ void CL_ETL_RenderView(void)
                 etl_add_sprite(view, e);
             else if (e->type == ETE_ENT_RAIL_CORE && etl_effects->integer && etl_rails->integer)   // (TAPER: GL1 draws no strip, only its debug axis)
                 etl_add_rail(e);
-            else
+            else if (limbo_view && etl_view_inside_body(scene, e, view)) {
+                if (etl_show->integer > 1 && cls.realtime - etl.show_time >= 1000)
+                    Com_Printf("ET: limbo view inside %s at %.0f %.0f %.0f: left out\n", e->model_name ? e->model_name : "",
+                               e->origin[0], e->origin[1], e->origin[2]);
+            } else
                 etl_add_entity(scene, e, view->first_entity + i);
         }
         if (etl_effects->integer) {
@@ -2192,6 +2290,110 @@ static void etl_pic_color(int index, const float in[4], float out[4])
         out[k] = (vertex & (k < 3 ? 1 : 2)) ? in[k] : etl.pics[index].tint[k];
 }
 
+/* A 2D picture by its image name: a picture ET's renderer made in memory (its
+   fonts' glyph pages), else the image file. 0 none. name: the shader, for
+   etl_show's lines. */
+static qhandle_t etl_2d_image(const char *map, const char *name, int flags)
+{
+    char found[MAX_QPATH], path[MAX_QPATH + 1];
+    int width, height;
+    const unsigned char *rgba;
+    if (etl.api->image_pixels(map, &width, &height, &rgba)) {
+        const size_t size = (size_t)width * height * 4;
+        byte *pixels = Z_Malloc(size);
+        memcpy(pixels, rgba, size);
+        const qhandle_t pic = R_RegisterRawImage(va("**etl**/%s", map), width, height, pixels, IT_PIC,
+                                                 IF_SRGB | IF_NO_MIPMAPS);
+        if (!pic)
+            Z_Free(pixels);
+        if (etl_show->integer > 1)
+            Com_Printf("ET: 2D shader %s -> ET's %dx%d picture, pic %d\n", name, width, height, pic);
+        return pic;
+    }
+    if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
+        !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found))) {
+        if (etl_show->integer > 1)
+            Com_Printf("ET: 2D shader %s: no picture %s\n", name, map);
+        return 0;
+    }
+    Q_concat(path, sizeof(path), "/", found);
+    const qhandle_t pic = R_RegisterImage(path, IT_PIC, IF_SRGB, NULL);
+    if (etl_show->integer > 1)
+        Com_Printf("ET: 2D shader %s -> %s, pic %d%s\n", name, found, pic,
+                   flags & R_2D_ADDITIVE ? ", adds" : flags & R_2D_MULTIPLY ? ", multiplies" : "");
+    return pic;
+}
+
+/* ALL ITS STAGES (etl_2d_stages; review_day/fixes/console2, 2026-12-22). GL1 draws
+   a 2D picture with its shader's every stage, each blended over the last as the
+   stage says, its texture coordinates moved by its tcMods and its colour and
+   alpha by its rgbGen / alphaGen, on the clock of the 2D (tr_backend.c
+   RB_SetGL2D: ri.Milliseconds()). etl_pic draws only the first stage, still:
+   the console's background (console-16bit: clouds; clouds again x (1 + what is
+   there), GL_DST_COLOR GL_ONE; a lightning flash added; the colditz_mask vignette
+   blended over all) came out as the bright first layer alone, and the main
+   menu's (ui/assets/et_clouds), the end-of-match portraits and the logos the
+   same. A shader with more than one drawn stage, or one that moves (a tcMod, a
+   wave), is kept here stage by stage for etl_2d_stages 1. */
+static int etl_2d_staged(const q3shader_t *sh, const char *name)
+{
+    int drawn = 0;
+    bool moves = false;
+    for (int k = 0; k < sh->num_stages; k++) {
+        const q3stage_t *st = &sh->stages[k];
+        if (st->lightmap || !st->map[0])
+            continue;
+        drawn++;
+        moves |= st->num_tcmods > 0 || st->rgbgen == Q3RGB_WAVE || st->alphagen == Q3ALPHAGEN_WAVE;
+    }
+    if (drawn < 2 && !moves)
+        return -1;
+    if (etl.numstaged >= ETL_STAGED)
+        return -1;
+
+    const int si = etl.numstaged++;
+    int n = 0;
+    for (int k = 0; k < sh->num_stages && n < Q3S_MAX_STAGES; k++) {
+        const q3stage_t *st = &sh->stages[k];
+        if (st->lightmap || !st->map[0])
+            continue;
+        __typeof__(etl.staged[0].stages[0]) *o = &etl.staged[si].stages[n++];
+        memset(o, 0, sizeof(*o));
+        const int src = st->src_blend, dst = st->dst_blend;
+        if ((src == Q3BF_NONE && dst == Q3BF_NONE) || (src == Q3BF_ONE && dst == Q3BF_ZERO))
+            o->flags = R_2D_OPAQUE;                         // replaces what is there
+        else if (src == Q3BF_ONE && dst == Q3BF_ONE)
+            o->flags = R_2D_ADDITIVE | R_2D_OPAQUE;         // its colour added, alpha aside
+        else if (src == Q3BF_SRC_ALPHA && dst == Q3BF_ONE)
+            o->flags = R_2D_ADDITIVE;                       // its colour x alpha added
+        else if (src == Q3BF_DST_COLOR && dst == Q3BF_ONE)
+            o->flags = R_2D_DST_COLOR;                      // behind x (1 + colour)
+        else if ((src == Q3BF_DST_COLOR && dst == Q3BF_ZERO) || (src == Q3BF_ZERO && dst == Q3BF_SRC_COLOR))
+            o->flags = R_2D_MULTIPLY;                       // filter: behind x its grey
+        else if (src == Q3BF_ZERO && dst == Q3BF_ONE_MINUS_SRC_ALPHA)
+            o->black = true;                                // black over by its alpha
+        else if (st->blend == Q3BLEND_ADD)
+            o->flags = R_2D_ADDITIVE;
+        else if (st->blend == Q3BLEND_FILTER)
+            o->flags = R_2D_MULTIPLY;
+        // else blended by its alpha (GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA and the rest)
+        o->clamp = st->clamp;
+        o->rgbgen = st->rgbgen;
+        VectorCopy(st->rgb_const, o->rgb_const);
+        o->rgb_wave = st->rgb_wave;
+        o->alphagen = st->alphagen;
+        o->alpha_const = st->alpha_const;
+        o->alpha_wave = st->alpha_wave;
+        o->num_tcmods = min(st->num_tcmods, Q3S_MAX_TCMODS);
+        memcpy(o->tcmods, st->tcmods, sizeof(o->tcmods[0]) * o->num_tcmods);
+        o->pic = st->white ? -1 : etl_2d_image(st->map, name, o->flags);
+    }
+    etl.staged[si].num_stages = n;
+    if (etl_show->integer > 1 || (etl_show_2d && etl_show_2d->integer > 0))
+        Com_Printf("ET: 2D shader %s: %d stages, drawn stage by stage with etl_2d_stages\n", name, n);
+    return si;
+}
+
 // *index: the cache entry, for etl_pic_color; -1 (the SetColor as it is) when none
 static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_out)
 {
@@ -2214,10 +2416,12 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
     etl.pics[index].pic = 0;
     etl.pics[index].flags = 0;
     etl.pics[index].vertex = 3;
+    etl.pics[index].depth_equal = false;
+    etl.pics[index].staged = -2;            // looked at when first drawn with etl_2d_stages
     for (int k = 0; k < 4; k++)
         etl.pics[index].tint[k] = 1.0f;
 
-    char map[MAX_QPATH], found[MAX_QPATH], path[MAX_QPATH + 1];
+    char map[MAX_QPATH];
     const q3shader_t *sh = Q3Shader_Find(name);
     Q_strlcpy(map, name, sizeof(map));      // an implicit shader: its own picture
     if (sh) {
@@ -2229,6 +2433,7 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
             return 0;
         const q3stage_t *stage = &sh->stages[st];
         bool black, filter;
+        etl.pics[index].depth_equal = stage->depth_equal;
         const int blend = etl_stage_blend(stage, &black, &filter);
         if (blend == DECAL_ADD)
             *flags = etl.pics[index].flags = R_2D_ADDITIVE;
@@ -2251,34 +2456,7 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
             return etl.pics[index].pic = -1;
         Q_strlcpy(map, sh->stages[st].map, sizeof(map));
     }
-    // a picture ET's renderer made in memory: its fonts' glyph pages
-    int width, height;
-    const unsigned char *rgba;
-    if (etl.api->image_pixels(map, &width, &height, &rgba)) {
-        const size_t size = (size_t)width * height * 4;
-        byte *pixels = Z_Malloc(size);
-        memcpy(pixels, rgba, size);
-        etl.pics[index].pic = R_RegisterRawImage(va("**etl**/%s", map), width, height, pixels, IT_PIC,
-                                                 IF_SRGB | IF_NO_MIPMAPS);
-        if (!etl.pics[index].pic)
-            Z_Free(pixels);
-        if (etl_show->integer > 1)
-            Com_Printf("ET: 2D shader %s -> ET's %dx%d picture, pic %d\n", name, width, height, etl.pics[index].pic);
-        return etl.pics[index].pic;
-    }
-    if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
-        !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found))) {
-        if (etl_show->integer > 1)
-            Com_Printf("ET: 2D shader %s: no picture %s\n", name, map);
-        return 0;
-    }
-    Q_concat(path, sizeof(path), "/", found);
-    etl.pics[index].pic = R_RegisterImage(path, IT_PIC, IF_SRGB, NULL);
-    if (etl_show->integer > 1)
-        Com_Printf("ET: 2D shader %s -> %s, pic %d%s\n", name, found, etl.pics[index].pic,
-                   etl.pics[index].flags & R_2D_ADDITIVE ? ", adds" :
-                   etl.pics[index].flags & R_2D_MULTIPLY ? ", multiplies" : "");
-    return etl.pics[index].pic;
+    return etl.pics[index].pic = etl_2d_image(map, name, etl.pics[index].flags);
 }
 
 static uint32_t etl_pack_color(const float c[4])
@@ -2295,8 +2473,10 @@ static uint32_t etl_pack_color(const float c[4])
    kept instead (its inscribed circle), and the next picture is drawn as a
    fan of triangles over that circle, each corner's texture coordinates
    found from where it falls on the picture's quad. */
+#define ETL_MASK_SIDES_CUT  64     // the circle's sides, cutting a quad to it (etl_2d_depth_equal)
 static struct {
     bool    on;
+    bool    drawn;      // a mask was drawn this frame (etl_2d_depth_equal)
     float   cx, cy, r;
 } etl_mask;
 
@@ -2313,6 +2493,50 @@ static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color
         const float st1[3][2] = { { st[0][0], st[0][1] }, { st[2][0], st[2][1] }, { st[3][0], st[3][1] } };
         R_DrawTriangle2D(xy0, st0, c, pic, flags);
         R_DrawTriangle2D(xy1, st1, c, pic, flags);
+        return;
+    }
+
+    /* etl_2d_depth_equal: the quad cut to the circle - the part of it inside -
+       not the circle filled from it: an icon is smaller than the circle */
+    if (etl_2d_depth_equal && etl_2d_depth_equal->integer > 0) {
+        enum { MAXV = 4 + ETL_MASK_SIDES_CUT + 2 };
+        float poly[2][MAXV][4];     // x y s t
+        int n = 4, cur = 0;
+        for (int k = 0; k < 4; k++) {
+            poly[0][k][0] = p[k][0];
+            poly[0][k][1] = p[k][1];
+            poly[0][k][2] = st[k][0];
+            poly[0][k][3] = st[k][1];
+        }
+        for (int e = 0; e < ETL_MASK_SIDES_CUT && n >= 3; e++) {
+            const float a0 = e * (2.0f * M_PI / ETL_MASK_SIDES_CUT), a1 = (e + 1) * (2.0f * M_PI / ETL_MASK_SIDES_CUT);
+            const float ax = etl_mask.cx + etl_mask.r * cosf(a0), ay = etl_mask.cy + etl_mask.r * sinf(a0);
+            const float bx = etl_mask.cx + etl_mask.r * cosf(a1), by = etl_mask.cy + etl_mask.r * sinf(a1);
+            // inside: the centre's side of the edge
+            const float sc = (bx - ax) * (etl_mask.cy - ay) - (by - ay) * (etl_mask.cx - ax) > 0 ? 1.0f : -1.0f;
+            int m = 0;
+            for (int k = 0; k < n; k++) {
+                const float *u = poly[cur][k], *w = poly[cur][(k + 1) % n];
+                const float du = sc * ((bx - ax) * (u[1] - ay) - (by - ay) * (u[0] - ax));
+                const float dw = sc * ((bx - ax) * (w[1] - ay) - (by - ay) * (w[0] - ax));
+                if (du >= 0.0f && m < MAXV)
+                    memcpy(poly[cur ^ 1][m++], u, sizeof(poly[0][0]));
+                if ((du >= 0.0f) != (dw >= 0.0f) && m < MAXV) {
+                    const float f = du / (du - dw);
+                    for (int j = 0; j < 4; j++)
+                        poly[cur ^ 1][m][j] = u[j] + (w[j] - u[j]) * f;
+                    m++;
+                }
+            }
+            n = m;
+            cur ^= 1;
+        }
+        for (int k = 1; k + 1 < n; k++) {
+            const float *a = poly[cur][0], *b = poly[cur][k], *d = poly[cur][k + 1];
+            const float txy[3][2] = { { a[0], a[1] }, { b[0], b[1] }, { d[0], d[1] } };
+            const float tst[3][2] = { { a[2], a[3] }, { b[2], b[3] }, { d[2], d[3] } };
+            R_DrawTriangle2D(txy, tst, c, pic, flags);
+        }
         return;
     }
 
@@ -2346,6 +2570,309 @@ static void etl_quad2d(const float p[4][2], const float st[4][2], uint32_t color
     }
 }
 
+// a 1x1 white picture, for fills drawn as triangles
+static qhandle_t etl_white_pic(void)
+{
+    if (!etl.white_pic) {
+        byte *white = Z_Malloc(4);
+        memset(white, 255, 4);
+        etl.white_pic = R_RegisterRawImage("**etl_white**", 1, 1, white, IT_PIC, IF_NO_MIPMAPS);
+        if (!etl.white_pic)
+            Z_Free(white);
+    }
+    return etl.white_pic;
+}
+
+// the polygon in[n] (x y s t) cut to the side of coordinate axis = v that
+// keep_above says; the corners left in out (at most n + 1)
+static int etl_cut_poly(const float (*in)[4], int n, int axis, float v, bool keep_above, float (*out)[4])
+{
+    int m = 0;
+    for (int k = 0; k < n; k++) {
+        const float *a = in[k], *b = in[(k + 1) % n];
+        const float da = keep_above ? a[axis] - v : v - a[axis];
+        const float db = keep_above ? b[axis] - v : v - b[axis];
+        if (da >= 0.0f)
+            memcpy(out[m++], a, sizeof(out[0]));
+        if ((da >= 0.0f) != (db >= 0.0f)) {
+            const float f = da / (da - db);
+            for (int j = 0; j < 4; j++)
+                out[m][j] = a[j] + (b[j] - a[j]) * f;
+            m++;
+        }
+    }
+    return m;
+}
+
+/* One stage of a 2D picture, its corners p (our pixels) and st (the stage's
+   own, after its tcMods), as triangles. A clampMap stage: the quad cut where its
+   texture coordinates cross 0 and 1 (into at most 9 pieces), each piece's
+   corners clamped to 0..1 - exactly GL's clamp to the edge, as the coordinates
+   run straight across each piece. */
+static void etl_stage_quad(const float p[4][2], const float st[4][2], uint32_t color, qhandle_t pic, int flags, bool clamp)
+{
+    const uint32_t c[3] = { color, color, color };
+    float quad[4][4];
+    for (int k = 0; k < 4; k++) {
+        quad[k][0] = p[k][0];
+        quad[k][1] = p[k][1];
+        quad[k][2] = st[k][0];
+        quad[k][3] = st[k][1];
+    }
+    float sband[3][12][4], piece[12][4], tmp[12][4];
+    int ns[3];
+    if (!clamp) {
+        memcpy(sband[0], quad, sizeof(quad));
+        ns[0] = 4;
+        ns[1] = ns[2] = 0;
+    } else {
+        ns[0] = etl_cut_poly((const float (*)[4])quad, 4, 2, 0.0f, false, sband[0]);
+        int n = etl_cut_poly((const float (*)[4])quad, 4, 2, 0.0f, true, tmp);
+        ns[1] = n >= 3 ? etl_cut_poly((const float (*)[4])tmp, n, 2, 1.0f, false, sband[1]) : 0;
+        ns[2] = etl_cut_poly((const float (*)[4])quad, 4, 2, 1.0f, true, sband[2]);
+    }
+    for (int b = 0; b < 3; b++) {
+        if (ns[b] < 3)
+            continue;
+        for (int tb = 0; tb < (clamp ? 3 : 1); tb++) {
+            int n;
+            if (!clamp) {
+                memcpy(piece, sband[b], sizeof(float) * 4 * ns[b]);
+                n = ns[b];
+            } else if (tb == 0) {
+                n = etl_cut_poly((const float (*)[4])sband[b], ns[b], 3, 0.0f, false, piece);
+            } else if (tb == 1) {
+                n = etl_cut_poly((const float (*)[4])sband[b], ns[b], 3, 0.0f, true, tmp);
+                n = n >= 3 ? etl_cut_poly((const float (*)[4])tmp, n, 3, 1.0f, false, piece) : 0;
+            } else {
+                n = etl_cut_poly((const float (*)[4])sband[b], ns[b], 3, 1.0f, true, piece);
+            }
+            for (int k = 1; k + 1 < n; k++) {
+                const int idx[3] = { 0, k, k + 1 };
+                float xy[3][2], tst[3][2];
+                for (int v = 0; v < 3; v++) {
+                    xy[v][0] = piece[idx[v]][0];
+                    xy[v][1] = piece[idx[v]][1];
+                    tst[v][0] = clamp ? max(0.0f, min(1.0f, piece[idx[v]][2])) : piece[idx[v]][2];
+                    tst[v][1] = clamp ? max(0.0f, min(1.0f, piece[idx[v]][3])) : piece[idx[v]][3];
+                }
+                R_DrawTriangle2D(xy, tst, c, pic, flags);
+            }
+        }
+    }
+}
+
+/* A 2D picture drawn with all its shader's stages (etl_2d_stages, ALL ITS
+   STAGES above), as GL1 draws a stretch pic (tr_shade.c RB_StageIteratorGeneric
+   on the 2D's four corners): each stage's colour and alpha (rgbGen / alphaGen:
+   identity 1, const, wave clamped to 0..1, vertex the SetColor's), its texture
+   coordinates through its tcMods in order (scroll - only the fraction kept -,
+   scale, rotate, stretch, transform, turb on the corners' screen places), and
+   its blend. false: not such a picture, drawn the usual way. */
+static bool etl_draw_staged(const ete_draw2d_t *d, int index, float sx, float sy)
+{
+    if (!etl_2d_stages || etl_2d_stages->integer <= 0 || !R_DrawTriangle2D || index < 0 || d->kind != ETE_2D_PIC)
+        return false;
+    if (etl.pics[index].staged == -2) {
+        const q3shader_t *sh = Q3Shader_Find(etl.pics[index].name);
+        etl.pics[index].staged = sh ? etl_2d_staged(sh, etl.pics[index].name) : -1;
+    }
+    if (etl.pics[index].staged < 0)
+        return false;
+
+    const float time = cls.realtime * 0.001f;   // the 2D's clock: GL1's ri.Milliseconds()
+    const float ex[4] = { d->x, d->x + d->w, d->x + d->w, d->x };
+    const float ey[4] = { d->y, d->y, d->y + d->h, d->y + d->h };
+    float p[4][2];
+    for (int k = 0; k < 4; k++) {
+        p[k][0] = ex[k] * sx;
+        p[k][1] = ey[k] * sy;
+    }
+    const __typeof__(etl.staged[0]) *S = &etl.staged[etl.pics[index].staged];
+    for (int i = 0; i < S->num_stages; i++) {
+        const __typeof__(S->stages[0]) *o = &S->stages[i];
+        qhandle_t pic = o->pic;
+        if (pic < 0)
+            pic = etl_white_pic();
+        if (pic <= 0)
+            continue;
+
+        float c[4] = { 1, 1, 1, 1 };
+        switch (o->rgbgen) {
+        case Q3RGB_CONST:
+            VectorCopy(o->rgb_const, c);
+            break;
+        case Q3RGB_WAVE:
+            c[0] = c[1] = c[2] = max(0.0f, min(1.0f, Q3Shader_EvalWave(&o->rgb_wave, time)));
+            break;
+        case Q3RGB_LIGHTING:
+            VectorCopy(d->color, c);
+            break;
+        case Q3RGB_ONE_MINUS_LIGHTING:
+            for (int k = 0; k < 3; k++)
+                c[k] = 1.0f - d->color[k];
+            break;
+        default:
+            break;
+        }
+        switch (o->alphagen) {
+        case Q3ALPHAGEN_CONST:
+            c[3] = o->alpha_const;
+            break;
+        case Q3ALPHAGEN_WAVE:
+            c[3] = max(0.0f, min(1.0f, Q3Shader_EvalWave(&o->alpha_wave, time)));
+            break;
+        case Q3ALPHAGEN_VERTEX:
+            c[3] = d->color[3];
+            break;
+        case Q3ALPHAGEN_ONE_MINUS_VERTEX:
+            c[3] = 1.0f - d->color[3];
+            break;
+        case Q3ALPHAGEN_DEFAULT:
+            if (o->rgbgen == Q3RGB_LIGHTING)
+                c[3] = d->color[3];
+            break;
+        default:
+            break;
+        }
+        if (o->black)
+            VectorClear(c);
+        if (o->flags & R_2D_OPAQUE)
+            c[3] = 1.0f;
+
+        float st[4][2] = { { d->s1, d->t1 }, { d->s2, d->t1 }, { d->s2, d->t2 }, { d->s1, d->t2 } };
+        for (int m = 0; m < o->num_tcmods; m++) {
+            const q3tcmod_t *tm = &o->tcmods[m];
+            float mat[6] = { 1, 0, 0, 1, 0, 0 };    // s' = s m0 + t m2 + m4, t' = s m1 + t m3 + m5
+            switch (tm->type) {
+            case Q3TCMOD_SCROLL: {
+                float os = tm->v[0] * time, ot = tm->v[1] * time;
+                os -= floorf(os);
+                ot -= floorf(ot);
+                mat[4] = os;
+                mat[5] = ot;
+                break;
+            }
+            case Q3TCMOD_SCALE:
+                mat[0] = tm->v[0];
+                mat[3] = tm->v[1];
+                break;
+            case Q3TCMOD_ROTATE: {
+                const float a = DEG2RAD(-tm->v[0] * time), sn = sinf(a), cs = cosf(a);
+                mat[0] = cs; mat[2] = -sn; mat[4] = 0.5f - 0.5f * cs + 0.5f * sn;
+                mat[1] = sn; mat[3] = cs;  mat[5] = 0.5f - 0.5f * sn - 0.5f * cs;
+                break;
+            }
+            case Q3TCMOD_STRETCH: {
+                const float w = Q3Shader_EvalWave(&tm->wave, time);
+                const float s = fabsf(w) > 1e-6f ? 1.0f / w : 1.0f;
+                mat[0] = mat[3] = s;
+                mat[4] = mat[5] = 0.5f - 0.5f * s;
+                break;
+            }
+            case Q3TCMOD_TRANSFORM:
+                memcpy(mat, tm->v, sizeof(mat));
+                break;
+            case Q3TCMOD_TURB: {
+                const float now = tm->wave.phase + time * tm->wave.freq;
+                for (int k = 0; k < 4; k++) {
+                    st[k][0] += sinf((ex[k] * (1.0f / 128) * 0.125f + now) * 2.0f * M_PI) * tm->wave.amp;
+                    st[k][1] += sinf((ey[k] * (1.0f / 128) * 0.125f + now) * 2.0f * M_PI) * tm->wave.amp;
+                }
+                continue;
+            }
+            default:
+                continue;
+            }
+            for (int k = 0; k < 4; k++) {
+                const float s = st[k][0], t = st[k][1];
+                st[k][0] = s * mat[0] + t * mat[2] + mat[4];
+                st[k][1] = s * mat[1] + t * mat[3] + mat[5];
+            }
+        }
+        etl_stage_quad(p, (const float (*)[2])st, etl_pack_color(c), pic, o->flags, o->clamp);
+    }
+    return true;
+}
+
+/* THE HUD'S OWN 3D VIEWS (etl_hud_models; review_day/fixes/hud2d, 2026-12-22). ET
+   draws the player's head at the HUD's bottom left (cg_draw_hud.c
+   CG_DrawPlayerStatusHead -> cg_limbopanel.c CG_DrawPlayerHead) as a 3D scene of its
+   own: a view with no world (RDF_NOWORLDMODEL), fov 8 x 10, over the HUD's box, with
+   the hud head model (character->hudhead, its skin, its talking/pain animation), the
+   helmet on its tag_mouth and the rank on the helmet. The capture has those views
+   and their models (etl_main_view passes them over), but nothing drew them: the
+   HUD had no head. 1 = each such view's MD3/MDC models drawn, at the point of the 2D
+   where the game rendered the view, by the renderer's model-in-2D as one scene
+   (R_DrawModelScene2D: transformed, lit with ET's no-world light and resolved on
+   the CPU as a depth buffer would; the view's camera as its own). A model drawn
+   with a shader of its own (the rank's icon) is left out. 0 = not drawn, as
+   before. Live. */
+static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, float sx, float sy)
+{
+    if (!R_DrawModel2D || !(v->rdflags & ETE_RDF_NOWORLDMODEL) || v->width <= 0 || v->height <= 0)
+        return;
+    /* ONE SCENE (review_day/fixes/combo): GL1 draws the view's models with one depth
+       buffer, so the helmet's inner liner is hidden by the face in front of it. Each
+       model drawn on its own (R_DrawModel2D: sorted alone, the helmet after the head
+       and wholly over it) laid that liner over the face. All of the view's models go
+       to R_DrawModelScene2D together, which resolves what hides what as a depth
+       buffer would, lit with ET's own light for a view with no world. */
+    entity_t ents[16];
+    int num = 0;
+    for (int k = 0; k < v->num_entities && num < q_countof(ents); k++) {
+        const int idx = v->first_entity + k;
+        if (idx < 0 || idx >= scene->num_entities)
+            break;
+        const ete_entity_t *e = &scene->entities[idx];
+        if (e->type != ETE_ENT_MODEL || e->custom_shader > 0 ||
+            (e->model_type != ETE_MODEL_MD3 && e->model_type != ETE_MODEL_MDC))
+            continue;
+        const qhandle_t h = etl_model(e);
+        if (!h)
+            continue;
+        entity_t *ent = &ents[num++];
+        vec3_t d;
+        memset(ent, 0, sizeof(*ent));
+        ent->model = h;
+        // in the view's own camera: ahead +X, left +Y, up +Z (ET's axis rows)
+        VectorSubtract(e->origin, v->origin, d);
+        for (int i = 0; i < 3; i++)
+            ent->origin[i] = DotProduct(d, v->axis[i]);
+        VectorCopy(ent->origin, ent->oldorigin);
+        ent->has_axis = true;
+        for (int r = 0; r < 3; r++)
+            for (int i = 0; i < 3; i++)
+                ent->axis[r][i] = DotProduct(e->axis[r], v->axis[i]);
+        ent->scale = 1.0f;
+        ent->frame = e->frame;
+        ent->oldframe = e->old_frame;
+        ent->backlerp = e->backlerp;
+        ent->alpha = 1.0f;
+        if (e->renderfx & ETE_RF_MINLIGHT)
+            ent->flags |= RF_MINLIGHT;
+        if (etl_show->integer > 1)
+            Com_Printf("ET: hud view %d %d %d %d fov %.1f %.1f: %s frame %d old %d lerp %.2f origin %.1f %.1f %.1f fwd %.2f %.2f %.2f rfx %#x\n",
+                       v->x, v->y, v->width, v->height, v->fov_x, v->fov_y, e->model_name ? e->model_name : "",
+                       e->frame, e->old_frame, e->backlerp, ent->origin[0], ent->origin[1], ent->origin[2],
+                       ent->axis[0][0], ent->axis[0][1], ent->axis[0][2], e->renderfx);
+    }
+    if (!num)
+        return;
+    // cut to the view's box, as GL1's viewport cuts it (the head's neck runs below it)
+    const clipRect_t box = { (int)floorf(v->x * sx), (int)ceilf((v->x + v->width) * sx),
+                             (int)floorf(v->y * sy), (int)ceilf((v->y + v->height) * sy) };
+    R_ClearColor();
+    R_SetClipRect(&box);
+    if (R_DrawModelScene2D)
+        R_DrawModelScene2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y,
+                           ents, num, MODEL2D_SCENE_ET_LIGHT);
+    else
+        for (int k = 0; k < num; k++)
+            R_DrawModel2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y, &ents[k]);
+    R_SetClipRect(NULL);
+}
+
 static void etl_set_color(const float c[4])
 {
     color_t color;
@@ -2369,21 +2896,43 @@ bool CL_ETL_Draw2D(void)
     R_SetScale(1.0f);
     R_SetAlphaScale(1.0f);
     etl_mask.on = false;
+    etl_mask.drawn = false;
+    int hud_view = 0;   // etl_hud_models: the views drawn so far
+    const bool hud_models = etl_hud_models && etl_hud_models->integer > 0 && scene->views;
     for (int i = 0; i < scene->num_draw2d; i++) {
         const ete_draw2d_t *d = &scene->draw2d[i];
+        for (; hud_models && hud_view < d->view && hud_view < scene->num_views; hud_view++)
+            etl_draw_hud_view(scene, &scene->views[hud_view], sx, sy);
         int flags, index;
         const qhandle_t pic = etl_pic(d->shader, d->shader_name, &flags, &index);
         float col[4], col2[4];
         etl_pic_color(index, d->color, col);
         etl_pic_color(index, d->color2, col2);
-        const bool mask = etl_mask.on;
+        /* THE COMPASS'S ICONS CUT TO ITS CIRCLE TOO (etl_2d_depth_equal; review_day/fixes/
+           hud2d, 2026-12-22). GL1 draws the mask (alphaFunc GE128, opaque) into the
+           depth buffer, and every picture whose shader says depthFunc equal shows only
+           where the mask wrote: the map (levelshots/<map>_cc_automap) and every icon
+           drawn on it - legacy.shader's gfx/limbo/cm_* (dynamite, constructions, flags,
+           the tank), ui/assets/mp_* (team mates, ammo and health) - for the rest of the
+           frame. Only the picture right after the mask was cut here; an icon near the
+           compass's edge (the 72-unit dynamite of an objective) showed whole, over and
+           outside the ring - an extra icon on the compass. 1 = a depthFunc equal
+           picture is cut to the last mask drawn this frame (none drawn: as before).
+           0 = only the next picture, as before. Live. */
+        const bool mask = etl_mask.on || (etl_mask.drawn && index >= 0 && etl.pics[index].depth_equal &&
+                                          etl_2d_depth_equal && etl_2d_depth_equal->integer > 0);
 
         etl.draw2d_total++;
+        if (etl_show_2d && etl_show_2d->integer > 0)
+            Com_Printf("ET: 2D %d kind %d view %d %s flags %d pic %d box %.1f %.1f %.1f %.1f st %.3f %.3f %.3f %.3f rgba %.2f %.2f %.2f %.2f\n",
+                       i, d->kind, d->view, d->shader_name ? d->shader_name : "", flags, pic, d->x, d->y, d->w, d->h,
+                       d->s1, d->t1, d->s2, d->t2, col[0], col[1], col[2], col[3]);
         etl_mask.on = false;
         // the compass map's round mask: kept for the next picture
         if (d->kind == ETE_2D_PIC && R_DrawTriangle2D && d->shader_name &&
             !Q_stricmp(d->shader_name, "levelshots/automap_mask")) {
             etl_mask.on = true;
+            etl_mask.drawn = true;
             etl_mask.cx = (d->x + d->w * 0.5f) * sx;
             etl_mask.cy = (d->y + d->h * 0.5f) * sy;
             etl_mask.r = min(d->w * sx, d->h * sy) * 0.5f;
@@ -2393,6 +2942,9 @@ bool CL_ETL_Draw2D(void)
             etl.draw2d_skipped++;
             continue;
         }
+        // its shader's every stage (etl_2d_stages: ALL ITS STAGES), not under the compass's mask
+        if (!mask && etl_draw_staged(d, index, sx, sy))
+            continue;
         if (d->kind == ETE_2D_POLYS) {
             // a fan, each corner its own colour
             if (!R_DrawTriangle2D || pic < 0 || d->num_verts < 3 ||
@@ -2494,7 +3046,18 @@ bool CL_ETL_Draw2D(void)
         }
         R_DrawStretchSubPic(d->x * sx, d->y * sy, d->w * sx, d->h * sy, d->s1, d->t1, d->s2, d->t2, pic);
     }
+    for (; hud_models && hud_view < scene->num_views; hud_view++)
+        etl_draw_hud_view(scene, &scene->views[hud_view], sx, sy);
+    if (etl_show_2d && etl_show_2d->integer > 0) {
+        for (int v = 0; v < scene->num_views; v++)
+            Com_Printf("ET: 2D view %d: %d %d %d %d rdflags %d, %d entities\n", v, scene->views[v].x, scene->views[v].y,
+                       scene->views[v].width, scene->views[v].height, scene->views[v].rdflags, scene->views[v].num_entities);
+        Cvar_SetInteger(etl_show_2d, etl_show_2d->integer - 1, FROM_CODE);
+    }
     R_ClearColor();
+    // what follows (Quake II RTX's menu, console, overlays) is not ET's 2D
+    if (R_End2DGameLayer)
+        R_End2DGameLayer();
     return true;
 }
 
@@ -2808,6 +3371,11 @@ void CL_ETL_Init(void)
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
+    etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
+    etl_show_2d = Cvar_Get("etl_show_2d", "0", 0);
+    etl_2d_depth_equal = Cvar_Get("etl_2d_depth_equal", "0", 0);
+    etl_2d_stages = Cvar_Get("etl_2d_stages", "0", 0);
+    etl_limbo_view = Cvar_Get("etl_limbo_view", "0", 0);
     etl_restart_keep = Cvar_Get("etl_restart_keep", "1", 0);
     etl_coronas = Cvar_Get("etl_coronas", "0.8", 0);
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);

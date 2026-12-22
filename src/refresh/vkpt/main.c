@@ -5445,6 +5445,55 @@ model_light_is_fixture(const entity_t *entity)
 	return true;
 }
 
+/* THE VIEW WEAPON'S BOX (pt_view_weapon_over_world; review_day/fixes/mgset2). The
+   eye's ray whose first hit is the world is traced again against the gun alone -
+   ET's GL1 draws the gun over the world - but only where it can find it: inside
+   the box of every view weapon part (both of its frames, as the mesh is drawn
+   between them, put where the instance puts it: create_entity_matrix, the hand
+   mirrored as the instance is), 2 units larger each way. A part with no frame
+   bounds makes the box "everywhere" (kind 2). */
+static void
+view_weapon_box_add(EntityUploadInfo *upload_info, const entity_t *entity, const model_t *model)
+{
+	if (upload_info->view_weapon_box_kind == 2)
+		return;
+	if (!model->frames || model->numframes <= 0)
+	{
+		upload_info->view_weapon_box_kind = 2;
+		return;
+	}
+	int frame = entity->frame, oldframe = entity->oldframe;
+	if (frame < 0 || frame >= model->numframes) frame = 0;
+	if (oldframe < 0 || oldframe >= model->numframes) oldframe = 0;
+	vec3_t mins, maxs;
+	for (int a = 0; a < 3; a++)
+	{
+		mins[a] = min(model->frames[frame].bounds[0][a], model->frames[oldframe].bounds[0][a]);
+		maxs[a] = max(model->frames[frame].bounds[1][a], model->frames[oldframe].bounds[1][a]);
+	}
+	float m[16];
+	create_entity_matrix(m, (entity_t*)entity, true);
+	vec3_t lo, hi;	// this part's box in the world
+	for (int c = 0; c < 8; c++)
+	{
+		const vec3_t p = { (c & 1) ? maxs[0] : mins[0], (c & 2) ? maxs[1] : mins[1], (c & 4) ? maxs[2] : mins[2] };
+		for (int a = 0; a < 3; a++)
+		{
+			const float w = m[a] * p[0] + m[4 + a] * p[1] + m[8 + a] * p[2] + m[12 + a];
+			lo[a] = (c == 0) ? w : min(lo[a], w);
+			hi[a] = (c == 0) ? w : max(hi[a], w);
+		}
+	}
+	float *box_lo = upload_info->view_weapon_box[0], *box_hi = upload_info->view_weapon_box[1];
+	for (int a = 0; a < 3; a++)
+	{
+		const bool first = upload_info->view_weapon_box_kind == 0;
+		box_lo[a] = first ? lo[a] - 2.f : min(box_lo[a], lo[a] - 2.f);
+		box_hi[a] = first ? hi[a] + 2.f : max(box_hi[a], hi[a] + 2.f);
+	}
+	upload_info->view_weapon_box_kind = 1;
+}
+
 static void
 prepare_entities(EntityUploadInfo* upload_info)
 {
@@ -5626,6 +5675,7 @@ prepare_entities(EntityUploadInfo* upload_info)
 	upload_info->viewer_weapon_prim_offset = num_instanced_prim;
 
 	upload_info->weapon_left_handed = false;
+	upload_info->view_weapon_box_kind = 0;
 
 	/* A MASKED MESH ON THE GUN IN HAND (pt_weapon_masked). The gun's instance
 	   was forced opaque, so no mask on it was ever asked: a Doom 3 machine gun's
@@ -5648,6 +5698,7 @@ prepare_entities(EntityUploadInfo* upload_info)
 
 		if (entity->flags & RF_LEFTHAND)
 			upload_info->weapon_left_handed = true;
+		view_weapon_box_add(upload_info, entity, model);
 	}
 	upload_info->weapon_masked = weapon_masked && pt_weapon_masked->integer;
 
@@ -8893,6 +8944,11 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 		Vector4Set(ubo->fs_blend_color, 0.f, 0.f, 0.f, 0.f);
 
 	ubo->weapon_left_handed = upload_info.weapon_left_handed;
+	// pt_view_weapon_over_world: the view weapon's box, w = its kind (view_weapon_box_add)
+	VectorCopy(upload_info.view_weapon_box[0], ubo->view_weapon_box_min);
+	VectorCopy(upload_info.view_weapon_box[1], ubo->view_weapon_box_max);
+	ubo->view_weapon_box_min[3] = (float)upload_info.view_weapon_box_kind;
+	ubo->view_weapon_box_max[3] = 0.f;
 
 	vkpt_physical_sky_update_ubo(ubo, &sun_light, render_world);
 	vkpt_q3_sky_upload(ubo, fd->shader_time);
@@ -13965,6 +14021,7 @@ void R_RegisterFunctionsRTX()
 	R_SetAlphaScale = R_SetAlphaScale_RTX;
 	R_SetColor = R_SetColor_RTX;
 	R_SetClipRect = R_SetClipRect_RTX;
+	R_End2DGameLayer = R_End2DGameLayer_RTX;
 	R_SetScale = R_SetScale_RTX;
 	R_DrawChar = R_DrawChar_RTX;
 	R_DrawString = R_DrawString_RTX;
@@ -13974,6 +14031,7 @@ void R_RegisterFunctionsRTX()
 	R_DrawTriangle2D = R_DrawTriangle2D_RTX;
 	R_DrawStretchSubPic = R_DrawStretchSubPic_RTX;
 	R_DrawModel2D = R_DrawModel2D_RTX;
+	R_DrawModelScene2D = R_DrawModelScene2D_RTX;
 	R_ModelBounds = R_ModelBounds_RTX;
 	R_TileClear = R_TileClear_RTX;
 	R_DrawFill8 = R_DrawFill8_RTX;

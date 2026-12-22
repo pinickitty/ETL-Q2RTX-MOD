@@ -888,6 +888,10 @@ extern void    (*R_SetAlpha)(float clpha);
 extern void    (*R_SetAlphaScale)(float alpha);
 extern void    (*R_SetColor)(uint32_t color);
 extern void    (*R_SetClipRect)(const clipRect_t *clip);
+// the 2D queued so far this frame is the game's own (Enemy Territory's: client etl.c),
+// laid under its screen gamma with etl_2d_gamma_order; what is queued after it (the
+// engine's own menus and console) is not. NULL where the renderer has none.
+extern void    (*R_End2DGameLayer)(void);
 float   R_ClampScale(cvar_t *var);
 extern void    (*R_SetScale)(float scale);
 extern void    (*R_DrawChar)(int x, int y, int flags, int ch, qhandle_t font);
@@ -908,6 +912,12 @@ extern void    (*R_DrawRotatedPic)(float cx, float cy, float w, float h, float a
 // Territory's coronas); its colour is numbers too. vkpt only, and only over a
 // 3D view it can read back: elsewhere added in light, as R_2D_ADDITIVE
 #define R_2D_ADD_NUMBERS    4
+// GL_DST_COLOR GL_ONE: what is behind times one plus its colour (Enemy
+// Territory's console and menu clouds over clouds, etl_2d_stages). vkpt only,
+// SDR; dropped where the renderer has no such blend
+#define R_2D_DST_COLOR      8
+// its picture's alpha ignored: an opaque stage, or a GL_ONE GL_ONE add (etl_2d_stages)
+#define R_2D_OPAQUE         16
 extern void    (*R_DrawTriangle2D)(const float xy[3][2], const float st[3][2], const uint32_t color[3], qhandle_t pic, int flags);
 // part of a pic - texture coordinates s1,t1 to s2,t2 (0..1 across the whole
 // image) - stretched over x, y, w, h; floats, so a 640x480 layout scaled to
@@ -925,6 +935,14 @@ extern void    (*R_DrawStretchSubPic)(float x, float y, float w, float h,
 // software).
 extern bool    (*R_DrawModel2D)(float x, float y, float w, float h,
                                 float fov_x, float fov_y, const entity_t *ent);
+// several models as ONE scene in the 2D layer (Enemy Territory's HUD head: the head,
+// its helmet, the rank): as R_DrawModel2D, but what hides what is resolved across
+// all of them as a depth buffer would (vkpt draw.c). flags: MODEL2D_SCENE_ET_LIGHT =
+// Enemy Territory's light for a scene with no world (an entity's RF_MINLIGHT adds
+// its minimum). false: none of them could be drawn. NULL where the renderer has none.
+#define MODEL2D_SCENE_ET_LIGHT  1
+extern bool    (*R_DrawModelScene2D)(float x, float y, float w, float h, float fov_x, float fov_y,
+                                     const entity_t *ents, int num_ents, int flags);
 // the box frame 0 of a model fits in, for framing it in R_DrawModel2D; false
 // for a model it can't measure. NULL with R_DrawModel2D.
 extern bool    (*R_ModelBounds)(qhandle_t model, vec3_t mins, vec3_t maxs);

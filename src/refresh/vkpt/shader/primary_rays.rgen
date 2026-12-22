@@ -1466,6 +1466,34 @@ author_readback(Triangle triangle, vec3 bary, vec3 position, vec3 flat_normal, v
 	}
 }
 
+/* THE GLOW OF A SEE-THROUGH PART OF THE VIEW WEAPON, at a hit of the gun-only ray
+   of VIEW WEAPON OVER THE WORLD (main, pt_view_weapon_over_world 1): a muzzle
+   flash card (ET's f_machinegun: animMap, blendfunc GL_ONE GL_ONE, kind
+   TRANSPARENT at alpha 0) the game adds over the gun and the world with its depth
+   hack. Only what get_material makes its emissive (a program's glow, else the
+   emissive map, times the triangle's emissive factor and its light's level), at
+   the map's top mip: the card's colour and coverage are not drawn, as for a card
+   that is the eye's first hit (main: alpha 0, "only light added over what is
+   behind it"). */
+vec3
+view_weapon_card_glow(Triangle t, vec3 bary, vec3 direction)
+{
+	if (t.emissive_factor <= 0.0)
+		return vec3(0);
+	const MaterialInfo minfo = get_material_info(t.material_id);
+	vec2 uv = t.tex_coords * bary;
+	perturb_tex_coord(t.material_id, t.texture_flags, global_ubo.time, uv);
+	q3_env_setup(t, bary, direction, false);
+	q3_vertex_alpha = q3_corner_vertex_alpha(dot(t.custom_w, bary));
+	q3_corner_light = q3_corner_pane_light(dot(t.custom_w, bary));
+	vec3 albedo, glow;
+	float alpha;
+	if (!q3_program_material(t.material_id, t.positions * bary, uv, vec2(0), vec2(0), 0.0,
+		normalize(t.normals * bary), direction, minfo.base_texture, false, albedo, glow, alpha))
+		glow = sample_emissive_texture(t.material_id, minfo, uv, vec2(0), vec2(0), 0.0);
+	return glow * t.emissive_factor * d3_light_level(t.texture_flags, t.material_id);
+}
+
 void
 main()
 {
@@ -1592,6 +1620,10 @@ main()
 	}
 
 	uint decal_tint = 0xffffffffu;   // skip_multiply_decals: none
+	// VIEW WEAPON OVER THE WORLD (below): the glow of the gun's see-through parts
+	// it met (half floats), added at the end; and where the effects stop (< 0: the hit)
+	uvec2 view_weapon_glow = uvec2(0);
+	float effects_t_max = -1.0;
 	{
 		int cull_mask = PRIMARY_RAY_CULL_MASK;
 		
@@ -1621,19 +1653,20 @@ main()
 		   insides filling the view. A weapon hit nearer than the plane (along
 		   the view, as the game's projection measures it) is passed over and the
 		   ray traced on behind it; only pixels whose first hit is such a hit pay. */
+		/* the game's plane comes nearer with a wide view (GL1 tr_main.c
+		   R_SetupProjection: past 90 degrees across, r_znear / ((fov_x - 90)
+		   * 0.09 + 1); 3 -> 1.22 at 16:9's 106.3) - client/etl.c's coronas
+		   take the same. P[0][0] = 1 / tan(fov_x / 2) (matrix.c). Also the
+		   plane of VIEW WEAPON OVER THE WORLD below. */
+		float znear = global_ubo.pt_view_weapon_znear;
+		if (znear > 0.0 && global_ubo.P[0][0] > 0.0)
+		{
+			const float fov_x = degrees(2.0 * atan(1.0 / global_ubo.P[0][0]));
+			if (fov_x > 90.0)
+				znear /= (fov_x - 90.0) * 0.09 + 1.0;
+		}
 		if (global_ubo.pt_view_weapon_znear > 0.0)
 		{
-			/* the game's plane comes nearer with a wide view (GL1 tr_main.c
-			   R_SetupProjection: past 90 degrees across, r_znear / ((fov_x - 90)
-			   * 0.09 + 1); 3 -> 1.22 at 16:9's 106.3) - client/etl.c's coronas
-			   take the same. P[0][0] = 1 / tan(fov_x / 2) (matrix.c). */
-			float znear = global_ubo.pt_view_weapon_znear;
-			if (global_ubo.P[0][0] > 0.0)
-			{
-				const float fov_x = degrees(2.0 * atan(1.0 / global_ubo.P[0][0]));
-				if (fov_x > 90.0)
-					znear /= (fov_x - 90.0) * 0.09 + 1.0;
-			}
 			const float along = abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz)));
 			Ray past = ray;
 			for (int i = 0; i < 4 && found_intersection(ray_payload_geometry); i++)
@@ -1643,6 +1676,82 @@ main()
 					break;
 				past.t_min = ray_payload_geometry.hit_distance + 0.01;
 				trace_geometry_ray(past, true, cull_mask);
+			}
+		}
+
+		/* VIEW WEAPON OVER THE WORLD (pt_view_weapon_over_world, global_ubo.h): GL1
+		   draws ET's first-person models over everything (RF_DEPTHHACK). A first hit
+		   that is not the gun: the gun alone traced beyond it, kept if found - only
+		   where the ray, past that hit, still crosses the view weapon's box
+		   (view_weapon_box_min/max, vkpt main.c view_weapon_box_add) and only over
+		   that stretch: no view weapon, or a first hit beyond the box, and the
+		   pixel pays nothing (review_day/fixes/mgset2: everywhere, the extra ray
+		   cost 0.1-0.4 ms of PRIMARY_RAYS at 1920x1200; the box leaves the pixels
+		   round the gun). */
+		if (global_ubo.pt_view_weapon_over_world != 0 && global_ubo.view_weapon_box_min.w > 0.0
+			&& found_intersection(ray_payload_geometry)
+			&& (get_hit_material_id(ray_payload_geometry) & MATERIAL_FLAG_WEAPON) == 0)
+		{
+			const RayPayloadGeometry world_hit = ray_payload_geometry;
+			float t_in = world_hit.hit_distance, t_out = ray.t_max;
+			if (global_ubo.view_weapon_box_min.w < 1.5)
+			{
+				// the slabs; a direction along an axis is nudged off it (no 0 / 0)
+				const vec3 d = mix(vec3(1e-8), ray.direction, greaterThan(abs(ray.direction), vec3(1e-8)));
+				const vec3 a = (global_ubo.view_weapon_box_min.xyz - ray.origin) / d;
+				const vec3 b = (global_ubo.view_weapon_box_max.xyz - ray.origin) / d;
+				const vec3 near_t = min(a, b), far_t = max(a, b);
+				t_in = max(t_in, max(max(near_t.x, near_t.y), near_t.z));
+				t_out = min(t_out, min(min(far_t.x, far_t.y), far_t.z));
+			}
+			if (t_out > t_in)
+			{
+				const float along = abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz)));
+				Ray gun = ray;
+				gun.t_min = t_in;
+				gun.t_max = t_out;
+				bool found_gun = false;
+				/* Only the gun's solid surfaces are taken as the pixel's surface: its
+				   muzzle flash (v_mg42_flash, a see-through card 60-80 units under
+				   the eye when the gun is set) taken as one showed what is behind
+				   it - the void under the map, the sky's colour - as a pale blue
+				   disc round the muzzle while firing (mgset2/crops/fire_*).
+				   A see-through part of the gun met before its solid surface (or
+				   with none behind) is the game's added flame instead: its glow
+				   (view_weapon_card_glow) is added over the pixel - the gun, or the
+				   world where no gun is behind it - at the end, as GL1 adds the
+				   depth-hacked card over both (review_day/fixes/flame).
+				   pt_view_weapon_over_world 2 = passed over, as before (A/B). */
+				vec3 glow = vec3(0);
+				for (int i = 0; i < 6; i++)
+				{
+					trace_geometry_ray(gun, true, AS_FLAG_VIEWER_WEAPON);
+					if (!found_intersection(ray_payload_geometry))
+						break;
+					const uint m = get_hit_material_id(ray_payload_geometry);
+					const uint kind = m & MATERIAL_KIND_MASK;
+					const bool own = (m & MATERIAL_FLAG_WEAPON) != 0 && (m & MATERIAL_FLAG_PLAYER_BEAM) == 0
+						&& ray_payload_geometry.hit_distance * along >= znear;
+					if (own && (kind == MATERIAL_KIND_REGULAR || kind == MATERIAL_KIND_CHROME || kind == MATERIAL_KIND_CHROME_MODEL))
+					{
+						found_gun = true;
+						break;
+					}
+					if (own && kind == MATERIAL_KIND_TRANSPARENT && global_ubo.pt_view_weapon_over_world < 1.5)
+						glow += view_weapon_card_glow(get_hit_triangle(ray_payload_geometry),
+							get_hit_barycentric(ray_payload_geometry), ray.direction);
+					gun.t_min = ray_payload_geometry.hit_distance + 0.01;
+				}
+				if (any(greaterThan(glow, vec3(0))))
+					view_weapon_glow = uvec2(packHalf2x16(glow.rg), packHalf2x16(vec2(glow.b, 0.0)));
+				/* The effects (particles, sparks, smoke) only up to the world's hit
+				   where the gun is shown over it: those between that hit and the gun
+				   - the set gun's own sparks and smoke under the floor - lay over the
+				   gun's tip; GL1's depth-hacked gun hides them. */
+				if (found_gun && global_ubo.pt_view_weapon_over_world < 1.5)
+					effects_t_max = world_hit.hit_distance;
+				if (!found_gun)
+					ray_payload_geometry = world_hit;
 			}
 		}
 
@@ -1671,11 +1780,15 @@ main()
 		// RF_DEPTHHACK crunches the weapon's depth range so the gun always wins,
 		// and that is what the rerelease shows.
 		//
-		// Do it for the beam ALONE rather than giving the weapon global priority,
-		// which would also punch the gun through walls - something this renderer
-		// deliberately does not do. Only pixels whose nearest hit is already a
-		// beam segment pay for the extra ray and the second triangle fetch, and
-		// the viewer-weapon BLAS holds one model. Monster beams carry the same
+		// Here for the beam ALONE. Giving the weapon global priority - as GL1's
+		// depth hack does, which also shows the gun through a wall it is pushed
+		// into - is pt_view_weapon_over_world (VIEW WEAPON OVER THE WORLD above,
+		// off by default; Enemy Territory's set MG42 / Browning lie under the
+		// floor and need it). Your own beam is in the gun's BLAS and flagged as
+		// the gun, so that block leaves a first hit on it to this one, on or off.
+		// Only pixels whose nearest hit is already a beam segment pay
+		// for the extra ray and the second triangle fetch, and the viewer-weapon
+		// BLAS holds one model. Monster beams carry the same
 		// flag, which is consistent: nothing belongs in front of your barrel.
 		if ((get_hit_triangle(ray_payload_geometry).material_id & MATERIAL_FLAG_PLAYER_BEAM) != 0)
 		{
@@ -1794,11 +1907,16 @@ main()
 	const bool particle_layer = global_ubo.pt_dlss_particle_layer != 0;
 	vec4 effects = vec4(0);
 	vec4 overlay = vec4(0);
+	// (VIEW WEAPON OVER THE WORLD: the gun shown over the world's hit takes no
+	// effects from between the two - effects_t_max, above)
+	Ray fx_ray = ray;
+	if (effects_t_max >= 0.0)
+		fx_ray.t_max = min(fx_ray.t_max, effects_t_max);
 	if (trace_overlay)
 	{
 		if (!particle_layer || secondField == 0u)
 		{
-			effects = trace_effects_ray(ray, /* skip_procedural = */ false, /* reflection_ray = */ false);
+			effects = trace_effects_ray(fx_ray, /* skip_procedural = */ false, /* reflection_ray = */ false);
 			// the darkening decals' multiply (pt_decal_filter), on the albedo below
 			// (skip_multiply_decals' flags kept in the top byte)
 			if (ray_payload_effects.decal_filter != 0xffffffffu)
@@ -1814,7 +1932,7 @@ main()
 			effects = vec4(0);
 			if (secondField == 0u)
 			{
-				store_particle_motion(ipos, ray, overlay);
+				store_particle_motion(ipos, fx_ray, overlay);
 				store_particle_layer(ipos, overlay);
 			}
 		}
@@ -1824,7 +1942,7 @@ main()
 		if (spec_flow_mode == 0u)
 		{
 			bool volume_behind;
-			const vec4 volume = flow_volume_alone(ray, get_rng(RNG_FLOW_JITTER), effects_alpha, volume_behind);
+			const vec4 volume = flow_volume_alone(fx_ray, get_rng(RNG_FLOW_JITTER), effects_alpha, volume_behind);
 			if (particle_layer)
 			{
 				effects = volume;
@@ -1836,7 +1954,7 @@ main()
 		}
 	}
 	if (spec_flow_mode != 0u)
-		flow_split_hand_off(ipos, trace_overlay, ray.t_max, particle_layer ? overlay : effects);
+		flow_split_hand_off(ipos, trace_overlay, fx_ray.t_max, particle_layer ? overlay : effects);
 
 	// the sky portal's view (above): the ray from here on is the portal's
 	if (sky_portal)
@@ -2685,6 +2803,9 @@ main()
 
 	// Start the transparency accumulation from the primary surface emissive component, with zero alpha
 	vec4 transparent = vec4(primary_emissive * throughput, 0);
+	// ... and the glow of the gun's see-through parts over it (VIEW WEAPON OVER THE WORLD)
+	if (view_weapon_glow.x != 0u || view_weapon_glow.y != 0u)
+		transparent.rgb += vec3(unpackHalf2x16(view_weapon_glow.x), unpackHalf2x16(view_weapon_glow.y).x) * throughput;
 
 	// pt_dlss_bt_guide 1: emissive is part of the surface, not a transparency - the same
 	// term, kept apart from the effects so DLSS-RR's colour-before-transparency guide has it.

@@ -120,6 +120,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	IMG_DO(AUTHOR_MASK,               72, R16_UINT,            r16ui,   IMG_WIDTH,           IMG_HEIGHT     ) \
 	IMG_DO(PT_REFLECT_FLOW_TARGET,    73, R32G32B32A32_SFLOAT, rgba32f, IMG_WIDTH,           IMG_HEIGHT     ) \
 	IMG_DO(PT_FLOW_FILTER,            74, R32G32_UINT,         rg32ui,  IMG_WIDTH,           IMG_HEIGHT     ) \
+	IMG_DO(UI_NUMBERS,                75, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_UNSCALED,  IMG_HEIGHT_UNSCALED) \
 
 
 /* PT_PRIMARY_DIST: THE DISTANCE TO THE FIRST HIT, KEPT WHERE reflect_refract CANNOT
@@ -192,7 +193,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    RESOLUTION FILTER): premultiplied rgb and alpha as halves, alpha's sign bit
    "the volume is in front of the pixel's effects". Field pixels, as PT_RAY_LENGTH;
    written and read only inside the flow pass's dispatches. */
-#define NUM_IMAGES_BASE     75
+/* UI_NUMBERS: THE 2D LAYER IN THE SCREEN'S NUMBERS (etl_2d_gamma_order, draw.c): what
+   the frame's 2D does to the picture under it, as GL1 blends it in its framebuffer's
+   numbers before the screen's gamma - rgb what it adds, alpha what is left of the
+   picture under it (premultiplied; cleared to 0 0 0 1). Drawn and read only by the
+   2D layer's passes (stretch_pic.vert/.frag, spec_ui_mode 1 and 2). */
+#define NUM_IMAGES_BASE     76
 
 #define LIST_IMAGES_A_B \
 	IMG_DO(PT_VISBUF_PRIM_A,          NUM_IMAGES_BASE + 0,  R32G32_UINT,         rg32ui,  IMG_WIDTH_MGPU,      IMG_HEIGHT     ) \

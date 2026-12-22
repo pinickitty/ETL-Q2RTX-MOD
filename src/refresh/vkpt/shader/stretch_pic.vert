@@ -29,6 +29,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "utils.glsl"
 
+/* THE 2D LAYER UNDER THE SCREEN'S GAMMA (etl_2d_gamma_order, draw.c): 0 = the 2D
+   drawn over the picture in light, as always; 1 = drawn into UI_NUMBERS in the
+   screen's numbers, as GL1 blends it (the colours as given, not raised to 2.4);
+   2 = the pass that lays UI_NUMBERS over the picture: one quad over the screen. */
+layout(constant_id = 1) const uint spec_ui_mode = 0;
+
 out gl_PerVertex {
 	vec4 gl_Position;
 };
@@ -81,6 +87,18 @@ vec2 positions[4] = vec2[](
 void
 main()
 {
+	if (spec_ui_mode == 2u) {
+		const vec2 corner = positions[gl_VertexIndex];
+		gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+		color       = vec4(1.0);
+		tex_id      = ~0u;
+		tex_coord   = corner;
+		tex_rect    = vec4(0.0);
+		pic_flags   = 0u;
+		base_id     = ~0u;
+		return;
+	}
+
 	StretchPic sp = stretch_pics[gl_InstanceIndex];
 	// a TRIANGLE (bit 26, STRETCH_PIC_FLAG_TRIANGLE - R_DrawModel2D's): the strip's
 	// last corner folds onto (1,1), so its second triangle has no area and the
@@ -97,7 +115,8 @@ main()
 
 	// added in the display numbers (bits 24 and 25 both, R_2D_ADD_NUMBERS):
 	// its colour and alpha stay numbers, as GL1 multiplies them
-	if (sp.tex_handle == ~0u || (sp.tex_handle & (3u << 24)) != (3u << 24))
+	// (in the screen's numbers, spec_ui_mode 1, every colour stays numbers)
+	if (spec_ui_mode == 0u && (sp.tex_handle == ~0u || (sp.tex_handle & (3u << 24)) != (3u << 24)))
 		color = pow(color, vec4(2.4));
 
 	tex_coord     = vec2(sp.s, sp.t) + corner.x * vec2(sp.w_s, sp.uv_skew_t) + corner.y * vec2(sp.uv_skew_s, sp.h_t);

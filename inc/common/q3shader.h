@@ -173,6 +173,10 @@ typedef struct {
     // write depth, etlegacy tr_shader.c): a blended one is sorted "seeThrough" by the
     // game and gets its fog pass (vkpt q3stages.c THE GAME'S FOG PASS)
     bool        depth_write;
+    // depthFunc equal: drawn only where the depth is what it writes - Enemy Territory's
+    // compass map and its icons, inside the circle levelshots/automap_mask wrote
+    // (client etl.c etl_2d_depth_equal)
+    bool        depth_equal;
 } q3stage_t;
 
 // deformVertexes that move a surface over time, as RB_DeformTessGeometry does

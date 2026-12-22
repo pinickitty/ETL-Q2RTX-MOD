@@ -782,6 +782,11 @@ typedef struct EntityUploadInfo
 	uint32_t blood_prim_offset;
 	uint32_t blood_prim_count;
 	bool weapon_left_handed;
+	// the view weapon's box in the world (pt_view_weapon_over_world: primary_rays.rgen
+	// traces the gun again only where the eye's ray crosses it): 0 = no view weapon,
+	// 1 = view_weapon_box holds every RF_WEAPONMODEL entity, 2 = one has no bounds (trace everywhere)
+	int view_weapon_box_kind;
+	vec3_t view_weapon_box[2];
 	// a mesh of the gun in hand is cut out by a mask (a Doom 3 gun's display):
 	// its instance takes the masked hit (vkpt_pt_append_dynamic_instances)
 	bool weapon_masked;
@@ -1881,6 +1886,7 @@ static inline void end_perf_marker(VkCommandBuffer command_buffer, int index)
 #define END_PERF_MARKER(command_buffer, name)    end_perf_marker(command_buffer, name)
 
 void R_SetClipRect_RTX(const clipRect_t *clip);
+void R_End2DGameLayer_RTX(void);
 void R_ClearColor_RTX(void);
 void R_SetAlpha_RTX(float alpha);
 void R_SetAlphaScale_RTX(float alpha);
@@ -1894,6 +1900,8 @@ void R_DrawStretchSubPic_RTX(float x, float y, float w, float h,
 	float s1, float t1, float s2, float t2, qhandle_t pic);
 bool R_DrawModel2D_RTX(float x, float y, float w, float h,
 	float fov_x, float fov_y, const entity_t *ent);
+bool R_DrawModelScene2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y,
+	const entity_t *ents, int num_ents, int flags);
 bool R_ModelBounds_RTX(qhandle_t model, vec3_t mins, vec3_t maxs);
 void R_DrawPic_RTX(int x, int y, qhandle_t pic);
 void R_TileClear_RTX(int x, int y, int w, int h, qhandle_t pic);
