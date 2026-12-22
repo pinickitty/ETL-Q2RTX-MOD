@@ -949,6 +949,14 @@ extern bool    (*R_DrawModel2D)(float x, float y, float w, float h,
 // nearest one, cut to the pixel (review_day/fixes/head13).
 #define MODEL2D_SCENE_BLEND     2
 #define MODEL2D_SCENE_EXACT     4
+// MODEL2D_SCENE_ALPHA_TEST: an RF_TRANSLUCENT entity (with MODEL2D_SCENE_BLEND:
+// a model drawn with a customShader, its picture as ent->skin) kept where the
+// picture's alpha is at least 128 and left out elsewhere (a stage's alphaFunc
+// GE128), not blended. MODEL2D_SCENE_GL1_MIP: every triangle's texture read at
+// the mip level GL1 takes with ET's defaults (GL_LINEAR_MIPMAP_NEAREST, no
+// anisotropy). (review_day/fixes/rank14)
+#define MODEL2D_SCENE_ALPHA_TEST    8
+#define MODEL2D_SCENE_GL1_MIP       16
 extern bool    (*R_DrawModelScene2D)(float x, float y, float w, float h, float fov_x, float fov_y,
                                      const entity_t *ents, int num_ents, int flags);
 // the box frame 0 of a model fits in, for framing it in R_DrawModel2D; false

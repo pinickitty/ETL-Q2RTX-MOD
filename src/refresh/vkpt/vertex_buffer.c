@@ -1244,6 +1244,15 @@ static cvar_t* cvar_pt_light_list_cache;
    its own cluster's list. A list of 8 or fewer has none: the samplers already
    take the whole of it. 0 = off, the old sampling exactly. */
 static cvar_t* cvar_pt_light_pin;
+/* ... AND THE PLAYER'S OWN FLASH FIRST (pt_light_pin_carried; 2026-12-22,
+   review_day/fixes/flash14). A light the player carries (dlight_t.carried: Doom
+   3's gun flashes and flashlight, Enemy Territory's muzzle flash with
+   etl_dlights_carried) takes a cluster's first pin whatever the map's lamps
+   score. Unpinned it is one entry in a long list (a draw looks at one stratum
+   of 8): on goldrush ~0.5% of the floor's pixels at the set MG42 picked it,
+   each sample clipped, so its light came out the same at x1 and x100. 0 = by
+   its score, as before. */
+static cvar_t* cvar_pt_light_pin_carried;
 
 static int light_pins_wanted(void)
 {
@@ -1441,7 +1450,9 @@ lcache_build_pins(const bsp_mesh_t* bsp_mesh, int num_model_lights, const light_
 			const light_poly_t* l = lights + n;
 			if (l->type != DYNLIGHT_SPHERE && l->type != DYNLIGHT_SPOT)
 				continue;
-			const float score = light_pin_score(l, box);
+			float score = light_pin_score(l, box);
+			if (score > 0.f && l->window[0] > 0.5f && cvar_pt_light_pin_carried && cvar_pt_light_pin_carried->integer > 0)
+				score = 1e30f;	// the player's own (pt_light_pin_carried)
 			if (!(score > 0.f))
 				continue;
 			int pos = n_best;
@@ -3862,6 +3873,7 @@ vkpt_vertex_buffer_init_cvars(void)
 	// THE LIGHT LISTS ARE KEPT; 0 = written whole every frame, as before (issue #31)
 	cvar_pt_light_list_cache   = Cvar_Get("pt_light_list_cache",   "1", 0);
 	cvar_pt_light_pin          = Cvar_Get("pt_light_pin",          "4", 0);   // LIGHT PINS
+	cvar_pt_light_pin_carried  = Cvar_Get("pt_light_pin_carried",  "0", 0);   // ... AND THE PLAYER'S OWN FLASH FIRST
 }
 
 VkResult

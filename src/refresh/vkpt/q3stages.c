@@ -3283,6 +3283,9 @@ static void q3_flash_upload(QVKUniformBuffer_t *ubo)
             VectorCopy(dl->origin, ubo->q3_flash[k * 2]);
             ubo->q3_flash[k * 2][3] = max(dl->radius, 1.f);
             VectorScale(dl->color, dl->intensity / 25.f, ubo->q3_flash[k * 2 + 1]);
+            // its reach (dlight_t.reach; > 0 only: an Enemy Territory dlight with
+            // etl_dlights_linear), for the leave to fall off as the light does
+            ubo->q3_flash[k * 2 + 1][3] = max(dl->reach, 0.f);
         }
         /* (to check it without firing a gun: pt_q3_bake_fill_flash "x y z intensity"
            stands for a white light there in the last place of the eight - only the

@@ -323,13 +323,21 @@ float q3_flash_leave(vec3 on, vec3 normal)
 	for (int fl = 0; fl < 8; fl++)
 	{
 		vec3 fc = global_ubo.q3_flash[fl * 2 + 1].rgb;
+		const float freach = global_ubo.q3_flash[fl * 2 + 1].w;	// > 0: falls off to nothing there (q3stages.c)
 		float fpeak = max(fc.r, max(fc.g, fc.b));
 		if (fpeak <= 0.0)
 			break;
 		vec4 fp = global_ubo.q3_flash[fl * 2];
 		vec3 to = fp.xyz - on;
 		float d2 = max(dot(to, to), fp.w * fp.w);
-		leave += 2.0 * fpeak * fp.w * fp.w / d2 * max(dot(normal, to) * inversesqrt(d2), 0.25);
+		float lv = 2.0 * fpeak * fp.w * fp.w / d2 * max(dot(normal, to) * inversesqrt(d2), 0.25);
+		// (a light with a reach, as light_sampling.h sphere_light_reach has it)
+		if (freach > 0.0)
+		{
+			const float x = sqrt(d2) / freach;
+			lv *= x < 1.0 ? 6.75 * x * x * (1.0 - x) : 0.0;
+		}
+		leave += lv;
 	}
 	return leave;
 }

@@ -63,7 +63,7 @@ layout(location = 0) in vec4 color;
 layout(location = 1) in flat uint tex_id;
 layout(location = 2) in vec2 tex_coord;
 layout(location = 3) in flat vec4 tex_rect;
-layout(location = 4) in flat uint pic_flags;  // bit 0: video frame; bit 1: ignore alpha; bit 2: nearest; bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive; bit 9: multiply; 8 and 9: added in display numbers
+layout(location = 4) in flat uint pic_flags;  // bit 0: video frame (a triangle: alpha test GE128); bit 1: ignore alpha; bit 2: nearest (a triangle: GL1's mip); bit 3: red as grey; bit 4: layer over base_id; bits 5-6: its glow view; bit 7: a triangle; bit 8: additive; bit 9: multiply; 8 and 9: added in display numbers
 layout(location = 5) in flat uint base_id;    // bit 4's base texture
 
 layout(location = 0) out vec4 outColor;
@@ -118,6 +118,11 @@ main()
 	}
 #endif
 	vec4 c = color;
+	/* A TRIANGLE (bit 7, R_DrawModel2D's) never carries a video frame, the map
+	   view's nearest texel: those bits mean for it (draw.c STRETCH_PIC_FLAG_TRI_*;
+	   review_day/fixes/rank14) bit 0 an alpha test, bit 2 GL1's mip choice */
+	const bool tri = (pic_flags & 128u) != 0u;
+	const uint quad_flags = tri ? (pic_flags & ~5u) : pic_flags;
 	// a triangle's own mip level (bit 7, R_DrawModel2D's skins shrunk to an icon);
 	// taken here, where every pixel of the quad still runs
 	const vec2 tc_dx = dFdx(tex_coord), tc_dy = dFdy(tex_coord);
@@ -158,19 +163,43 @@ main()
 		vec2 half_texel = 0.5 / tex_size;
 		vec2 tc = clamp(tex_coord, tex_rect.xy + half_texel, tex_rect.zw - half_texel);
 		// 'mat author's map view: each texel a sharp square (sampled at its centre)
-		if ((pic_flags & 4u) != 0u)
+		if ((quad_flags & 4u) != 0u)
 			tc = (min(floor(clamp(tex_coord, vec2(0), vec2(1)) * tex_size), tex_size - 1) + 0.5) / tex_size;
 		// a triangle: the skin as the model wraps it - no rectangle to keep to
-		vec4 t = ((pic_flags & 128u) != 0u)
-			? global_textureGrad(tex_id, tex_coord, tc_dx, tc_dy)
-			: global_textureLod(tex_id, tc, 0);
+		vec4 t;
+		if (tri && (pic_flags & 4u) != 0u) {
+			/* GL1'S MIP (STRETCH_PIC_FLAG_TRI_GL1_MIP; review_day/fixes/rank14): ET's
+			   defaults, r_textureMode GL_LINEAR_MIPMAP_NEAREST without anisotropy -
+			   the level from the footprint's LONGER side (GL's rho), the nearest
+			   level, bilinear in it. The anisotropic sampler takes the level from
+			   the shorter side: a strip seen edge-on (the Allied chin strap) kept
+			   its brown middle where GL1 reads a small mip, mostly the black
+			   around it. No anisotropy on an explicit level (global_textureLod). A
+			   2x picture (q2rtx_et_2x.pkz) has one level more: chosen by the
+			   footprint, the same texel size is read as GL1 reads from the
+			   original, and its own level 0 where GL1 magnifies. */
+			const float rho = max(length(tc_dx * tex_size), length(tc_dy * tex_size));
+			t = global_textureLod(tex_id, tex_coord, max(floor(log2(max(rho, 1e-8)) + 0.5), 0.0));
+		} else if (tri)
+			t = global_textureGrad(tex_id, tex_coord, tc_dx, tc_dy);
+		else
+			t = global_textureLod(tex_id, tc, 0);
+		/* ALPHA TEST (STRETCH_PIC_FLAG_TRI_ALPHA_TEST; review_day/fixes/rank14): a
+		   Quake III stage's alphaFunc GE128 - the rank on the HUD head's helmet
+		   (models/players/temperate/common/arank<n> / xrank<n>): kept whole where
+		   the picture's alpha is at least 128 / 255, nothing elsewhere */
+		if (tri && (pic_flags & 1u) != 0u) {
+			if (t.a < 128.0 / 255.0)
+				discard;
+			t.a = 1.0;
+		}
 		const float stored_alpha = t.a;     // a painted emissive map's brightness (the glow view)
 
 		// 'mat print' showing a map as stored, whatever its alpha holds
 		if ((pic_flags & 2u) != 0u)
 			t.a = 1.0;
 		// a roughness or metallic map as the path tracer reads it: red only
-		if ((pic_flags & 8u) != 0u)
+		if ((quad_flags & 8u) != 0u)
 			t.rgb = t.rrr;
 
 		/* 'mat author's map view: the map as a layer over the base texture, at
@@ -181,7 +210,7 @@ main()
 		if ((pic_flags & 16u) != 0u) {
 			vec2 base_size = vec2(max(global_textureSize(base_id, 0), ivec2(1)));
 			vec2 base_tc = clamp(tex_coord, tex_rect.xy + 0.5 / base_size, tex_rect.zw - 0.5 / base_size);
-			if ((pic_flags & 4u) != 0u)
+			if ((quad_flags & 4u) != 0u)
 				base_tc = (min(floor(clamp(tex_coord, vec2(0), vec2(1)) * base_size), base_size - 1) + 0.5) / base_size;
 			vec3 b = global_textureLod(base_id, base_tc, 0).rgb;
 			const uint glow = (pic_flags >> 5) & 3u;
@@ -224,7 +253,7 @@ main()
 		   sampler did and apply the power curve an SDR monitor shows instead.
 		   The piecewise toe lifts near black 10-60x and with it the 8x8 block
 		   grid of every dark Theora frame - see ui_hdr_video_gamma in draw.c. */
-		if (spec_tone_mapping_hdr != 0 && (pic_flags & 1u) != 0u && ui_hdr_video_gamma > 0)
+		if (spec_tone_mapping_hdr != 0 && (quad_flags & 1u) != 0u && ui_hdr_video_gamma > 0)
 			t.rgb = pow(linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))), vec3(ui_hdr_video_gamma));
 
 		/* Added in the display numbers (bits 8 and 9 both, R_2D_ADD_NUMBERS):
@@ -286,7 +315,7 @@ main()
 		   decoded with a plain power - the same match tone_mapping_hdr.glsl gives the
 		   world (tm_hdr_sdr_gamma). Without it dark panels, the console and shadowed
 		   HUD art come out lifted. A video frame already had its own curve above. */
-		bool video_curve = (pic_flags & 1u) != 0u && ui_hdr_video_gamma > 0;
+		bool video_curve = (quad_flags & 1u) != 0u && ui_hdr_video_gamma > 0;
 		if (ui_hdr_gamma > 0 && !video_curve)
 			c.rgb = pow(linear_to_srgb(clamp(c.rgb, vec3(0), vec3(1))), vec3(ui_hdr_gamma));
 		c.rgb *= ui_hdr_nits / 80;

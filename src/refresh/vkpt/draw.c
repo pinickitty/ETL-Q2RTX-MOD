@@ -27,6 +27,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "vkpt.h"
 #include "material.h"
+#include "texture_mips.h"
 #include "shader/global_textures.h"
 
 enum {
@@ -67,6 +68,13 @@ enum {
 // as numbers, stretch_pic.frag reads the 3D view under it (numbers_source below)
 // and writes the light that takes it to its numbers plus the pic's
 #define STRETCH_PIC_FLAG_ADD_NUMBERS (STRETCH_PIC_FLAG_ADDITIVE | STRETCH_PIC_FLAG_MULTIPLY)
+/* A TRIANGLE's own (review_day/fixes/rank14): a triangle is never a video frame nor
+   the map view's nearest texel, so those bits mean for it: kept only where the
+   texture's alpha is at least 128 / 255 (a Quake III stage's alphaFunc GE128);
+   read at the mip level GL1 takes (GL_LINEAR_MIPMAP_NEAREST, no anisotropy).
+   stretch_pic.frag - keep in sync. */
+#define STRETCH_PIC_FLAG_TRI_ALPHA_TEST STRETCH_PIC_FLAG_VIDEO
+#define STRETCH_PIC_FLAG_TRI_GL1_MIP    STRETCH_PIC_FLAG_NEAREST
 
 static drawStatic_t draw = {
 	.scale = 1.0f,
@@ -2272,7 +2280,7 @@ R_ModelBounds_RTX(qhandle_t handle, vec3_t mins, vec3_t maxs)
 
 static int
 model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, const entity_t *ent,
-                int light, int num_tris, bool blend_ok, bool two_sided_ok)
+                int light, int num_tris, bool blend_ok, bool two_sided_ok, int scene_flags)
 {
 	const model_t *model = MOD_ForHandle(ent->model);
 	if (!model || model->type != MOD_ALIAS || !model->meshes || model->iqmData || model->numframes < 1)
@@ -2335,9 +2343,10 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 		const pbr_material_t *mat = model2d_material(ent, model, mesh);
 
 		if (cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 1)
-			Com_Printf("model2d mesh %d of %s: material %s kind %#x mask %s base %s\n", m, model->name,
+			Com_Printf("model2d mesh %d of %s: material %s kind %#x mask %s base %s (%d mip levels)\n", m, model->name,
 			           mat ? mat->name : "(none)", mat ? (unsigned)(mat->flags & MATERIAL_KIND_MASK) : 0u,
-			           mat && mat->image_mask ? mat->image_mask->name : "-", mat && mat->image_base ? mat->image_base->name : "-");
+			           mat && mat->image_mask ? mat->image_mask->name : "-", mat && mat->image_base ? mat->image_base->name : "-",
+			           mat && mat->image_base ? vkpt_image_num_miplevels(mat->image_base) : 0);
 		if (!mat || !mat->image_base || mesh->numverts > MODEL2D_MAX_VERTS)
 			continue;
 		/* A SEE-THROUGH SKIN (MODEL2D_SCENE_BLEND; review_day/fixes/head13): ET
@@ -2392,11 +2401,11 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 					lit[k] = ambient_c[k] + directed_c[k] * max(nl, 0.f);
 			}
 			/* the blood skin: rgbGen identity. The rank's customShader (RF_TRANSLUCENT;
-			   gfx/hud/ranks/xrank<n>) says rgbGen vertex, and an MD3 has no vertex
-			   colours: GL1 takes what an earlier batch left in its vertex colours.
-			   head13 drew it at 1 (identity), 7-12% brighter than stock and flat;
-			   lit as the helmet it lies on, as rgbGen lightingDiffuse would
-			   (review_day/fixes/head14). */
+			   models/players/temperate/common/arank<n> / xrank<n>, legacy_models_
+			   players.shader: polygonoffset, alphaFunc GE128, rgbGen lightingDiffuse)
+			   lit as the helmet it lies on, as lightingDiffuse is (review_day/fixes/
+			   head14; head13 drew it at 1, 7-12% brighter than stock and flat). Its
+			   entity has no RF_MINLIGHT in ET (CG_DrawPlayerHead), so no minimum. */
 			if (blended && !(ent->flags & RF_TRANSLUCENT))
 				lit[0] = lit[1] = lit[2] = 1.f;
 			model2d_color[v] = MakeColor((int)(tint.u8[0] * lit[0]), (int)(tint.u8[1] * lit[1]),
@@ -2409,6 +2418,17 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 		   both sides; culled here, the strap was a dotted line (combo, head13). Its
 		   far side kept with MODEL2D_SCENE_EXACT (two_sided_ok). */
 		const bool two_sided = two_sided_ok && (mat->flags & MATERIAL_FLAG_DOUBLE_SIDED);
+		/* THE RANK AS ITS SHADER SAYS (MODEL2D_SCENE_ALPHA_TEST; review_day/fixes/
+		   rank14): alphaFunc GE128, not blended - still drawn as a blended one in the
+		   order (it hides nothing: the helmet under its cut-out parts stays), but
+		   kept whole or not at all per pixel, as stock's hard-edged chevrons.
+		   MODEL2D_SCENE_GL1_MIP: every texture read at the level GL1 picks
+		   (stretch_pic.frag). */
+		uint32_t tri_flags = 0;
+		if (blended && (ent->flags & RF_TRANSLUCENT) && (scene_flags & MODEL2D_SCENE_ALPHA_TEST))
+			tri_flags |= STRETCH_PIC_FLAG_TRI_ALPHA_TEST;
+		if (scene_flags & MODEL2D_SCENE_GL1_MIP)
+			tri_flags |= STRETCH_PIC_FLAG_TRI_GL1_MIP;
 		int num_away = 0, first_tri = num_tris;
 		for (int i = 0; i + 2 < mesh->numindices && num_tris < MODEL2D_MAX_TRIS; i += 3) {
 			const int i0 = mesh->indices[i], i1 = mesh->indices[i + 1], i2 = mesh->indices[i + 2];
@@ -2447,7 +2467,7 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 			}
 			// the skin's colour alone: an alpha channel on a Quake III skin is more
 			// often a shine mask than a hole
-			tri->tex_handle = (uint32_t)tex | STRETCH_PIC_FLAG_TRIANGLE | (blended ? 0 : STRETCH_PIC_FLAG_OPAQUE);
+			tri->tex_handle = (uint32_t)tex | STRETCH_PIC_FLAG_TRIANGLE | (blended ? 0 : STRETCH_PIC_FLAG_OPAQUE) | tri_flags;
 			tri->blend = blended;
 			tri->id = ((uint32_t)m << 16) | (uint32_t)(i / 3);
 			tri->depth = a[0] + b[0] + c[0];
@@ -2481,7 +2501,7 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 		const model_t *model = MOD_ForHandle(ent->model);
 		return model && model->type == MOD_ALIAS && model->meshes && !model->iqmData && model->numframes >= 1;
 	}
-	const int num_tris = model2d_collect(x, y, w, h, fov_x, fov_y, ent, MODEL2D_LIGHT_Q3, 0, false, false);
+	const int num_tris = model2d_collect(x, y, w, h, fov_x, fov_y, ent, MODEL2D_LIGHT_Q3, 0, false, false, 0);
 	if (num_tris < 0)
 		return false;
 	qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
@@ -3340,7 +3360,7 @@ R_DrawModelScene2D_RTX(float x, float y, float w, float h, float fov_x, float fo
 	bool any = false;
 	for (int e = 0; e < num_ents; e++) {
 		const int n = model2d_collect(x, y, w, h, fov_x, fov_y, ents + e, light, num_tris,
-		                              (flags & MODEL2D_SCENE_BLEND) != 0, (flags & MODEL2D_SCENE_EXACT) != 0);
+		                              (flags & MODEL2D_SCENE_BLEND) != 0, (flags & MODEL2D_SCENE_EXACT) != 0, flags);
 		if (n < 0)
 			continue;
 		any = true;

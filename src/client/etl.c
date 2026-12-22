@@ -91,6 +91,8 @@ static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over
 static cvar_t *etl_hud_models;      // 1: the HUD's and menus' own 3D views (the player's head) drawn in the 2D layer
 static cvar_t *etl_hud_models_blend;  // 1: their blended layers too: the blood skin under 60 HP, the rank on the helmet
 static cvar_t *etl_hud_models_exact;  // 1: their pixels where triangles pass through each other as a depth buffer leaves them
+static cvar_t *etl_hud_models_rank;   // 1: the rank on the helmet as its shader says: mip levels, alphaFunc GE128 (not blended)
+static cvar_t *etl_hud_models_filter; // 1: their textures read at the mip level GL1 takes (nearest level, no anisotropy)
 static cvar_t *etl_show_2d;         // > 0: list the frame's 2D calls (shader, box, colour, view) once, then count down
 static cvar_t *etl_2d_depth_equal;  // 1: every depthFunc equal picture cut to the compass mask, not only the next one
 static cvar_t *etl_2d_stages;       // 1: a 2D shader's every stage drawn (blends, tcMods, rgbGen/alphaGen) - see ALL ITS STAGES
@@ -101,6 +103,11 @@ static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_a
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
 static cvar_t *etl_coronas_numbers; // ... added in the picture's display numbers, this strength (1 the game's); 0 in light - see CORONAS
 static cvar_t *etl_dlights;         // its dynamic lights (muzzle flashes, explosions): intensity per unit of radius, 0 none
+static cvar_t *etl_dlights_hold;     // (debug) >0: the last frame's dlights kept on for this many ms after they go (measuring) - see FLASH LIGHT
+static cvar_t *etl_dlights_carried;  // >0: a dlight this close to the eye is the player's own (no shadow of his gun or body) - see FLASH LIGHT
+static cvar_t *etl_dlights_unbury;   // >0: a dlight inside solid put this far over the top it is under - see FLASH LIGHT
+static cvar_t *etl_dlights_own_dist; // >0: the player's own flash (etl_dlights_carried) no farther than this from the eye - see FLASH LIGHT
+static cvar_t *etl_dlights_linear;   // >0: a dlight as GL1 lays it (its light falls off linearly to its radius), this many times GL1's - see FLASH LIGHT
 static cvar_t *etl_dlights_directed; // ... a light from a way (a thunder's flash) as the game lays it on every surface, this strength (1 the game's); 0 a ball light - see LIGHTNING
 
 typedef enum {
@@ -2107,6 +2114,121 @@ static bool etl_view_inside_body(const ete_scene_t *scene, const ete_entity_t *e
     return true;
 }
 
+/* FLASH LIGHT (2026-12-22, review_day/fixes/flash14). The set (prone) MG42's and
+   Browning's muzzle light lit the floor round the gun hardly at all, where GL1
+   turns it orange (goldrush box luma idle 48 -> 70 on a flash frame), and
+   etl_dlights x13 added ~3 levels (haze13 cause B). Measured with the light held
+   on every frame (etl_dlights_hold), pt_dlss 0, flt_enable 0, the lightmap rules
+   off (pt_q3_bake_fill 0, pt_q3_maxlight 0), floor beside the gun: no light
+   42.9, the light as it was 42.8, lifted 43.9, lifted x13 44.5, x100 44.2. Not
+   the history (the light was there every frame), not the list's frame (same
+   frame), not an intensity clamp as such - three things:
+
+   - IT IS IN NO LIST. cgame puts it at the first-person flash tag, which prone
+     lies 4 units INSIDE the floor brush (its pull out of solid starts in the
+     floor too); vkpt's add_dlights files a light by its leaf's cluster, and a
+     point in solid has none (-1): dropped. The carried MG42's lies 108 units
+     from the eye, 6 units behind the face of the wall it is fired at 100 units
+     away - a face our collision does not have (its wall is 12 units further) -
+     so it lights only the far side. GL1 lights a face by its distance to the
+     light either side.
+       etl_dlights_carried > 0: a light within this distance of the eye is the
+     player's own (carried: no shadow of his gun or body, as Doom 3's flashes;
+     pinned with pt_light_pin_carried). etl_dlights_own_dist > 0: the own light
+     no farther than this from the eye, on its line. etl_dlights_unbury > 0:
+     where the line from the eye to the own light meets a surface, the light is
+     put this far off it along its normal (over the floor; on the eye's side if
+     that is in solid); any other light in solid is traced up (48 at most) and
+     put this far over the top it is under.
+   - IT IS SELDOM DRAWN. Lifted, it is one entry in a long light list (a draw
+     looks at one stratum of 8): ~0.5% of the floor's pixels picked it, each
+     sample clipped, so its light came out the same at x1 and x100 - that is
+     the "cap". pt_light_pin_carried 1 (vkpt) pins the carried light in every
+     cluster: held, rules off, x1 linear floor 43 -> 51, x2 -> 57.
+   - IT IS A SMALL BALL, NOT GL1'S LIGHT. GL1 adds 255 x intensity at the middle,
+     less toward the radius (320), nothing beyond; a ball of 10 with 1/d^2 and an
+     angle term gives the floor beside the muzzle almost nothing.
+     etl_dlights_linear > 0: every ET dlight as GL1 lays it, this many times
+     (a sphere light with a reach: light_sampling.h sphere_light_reach x 1/d^2 is
+     linear in d), its leave under the lightmap ceiling falling off the same way
+     (q3stages.c q3_flash .w, q3_compose.glsl q3_flash_leave).
+
+   All 0 = as before. Live. */
+static struct {
+    int     num, time;
+    vec3_t  origin[16];
+    float   value[16], radius[16];
+    vec3_t  color[16];
+} etl_held;
+
+static void etl_add_dlight(const float *origin, float value, float radius, const float *color, bool record)
+{
+    vec3_t lo;
+    VectorCopy(origin, lo);
+    if (record && etl_held.num < 16) {
+        VectorCopy(origin, etl_held.origin[etl_held.num]);
+        etl_held.value[etl_held.num] = value;
+        etl_held.radius[etl_held.num] = radius;
+        VectorCopy(color, etl_held.color[etl_held.num]);
+        etl_held.num++;
+        etl_held.time = cls.realtime;
+    }
+    // the player's own flash (FLASH LIGHT): no farther than etl_dlights_own_dist
+    // on its line from the eye, and off the first surface that line meets
+    const bool own = etl_dlights_carried->value > 0 && Distance(lo, cl.refdef.vieworg) < etl_dlights_carried->value;
+    if (own && etl_dlights_own_dist->value > 0) {
+        vec3_t dir;
+        VectorSubtract(lo, cl.refdef.vieworg, dir);
+        const float len = VectorNormalize(dir);
+        if (len > etl_dlights_own_dist->value)
+            VectorMA(cl.refdef.vieworg, etl_dlights_own_dist->value, dir, lo);
+    }
+    if (etl_dlights_unbury->value > 0 && own && cl.bsp) {
+        trace_t tr;
+        CM_BoxTrace(&tr, cl.refdef.vieworg, lo, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+        if (!tr.startsolid && tr.fraction < 1) {
+            // off the surface along its normal (over a floor, out from a wall);
+            // where that is in solid (a corner) on the eye's side of it instead
+            vec3_t at;
+            VectorMA(tr.endpos, min(etl_dlights_unbury->value, 32.f), tr.plane.normal, at);
+            if (!(CM_PointContents(at, cl.bsp->nodes) & MASK_SOLID))
+                VectorCopy(at, lo);
+            else
+                LerpVector(cl.refdef.vieworg, tr.endpos, 0.9f, lo);
+        }
+    }
+    if (etl_dlights_unbury->value > 0 && cl.bsp && (CM_PointContents(lo, cl.bsp->nodes) & MASK_SOLID)) {
+        vec3_t start, end;
+        trace_t tr;
+        VectorCopy(lo, start); start[2] += 48;
+        VectorCopy(lo, end);
+        CM_BoxTrace(&tr, start, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+        if (!tr.startsolid && tr.fraction < 1)
+            lo[2] = min(tr.endpos[2] + min(etl_dlights_unbury->value, 32.f), start[2]);
+    }
+    if (etl_dlights_linear->value > 0 && radius > 0) {
+        /* GL1's dlight adds to the lightmap's light: at its middle 255 x its
+           intensity (in the lightmap's 0..255), less toward its radius, nothing
+           beyond. A sphere light with a reach R (dlight_t.reach, shader
+           light_sampling.h sphere_light_reach: 6.75 x^2 (1 - x), x = d / R) times
+           its own 1/d^2 is S 6.75 (1 - d/R) / R^2: linear, as GL1's. So S = P R^2 / 6.75
+           for a peak P, in the sun's units (pt_q3_sun_scale) as the map's lamps
+           are (dynamiclights.c: the grid lamps), radiance x 25 over the ball's
+           pi r^2 (V_AddLight: a ball of 10). */
+        float sun = Cvar_VariableValue("pt_q3_sun_scale");
+        if (sun <= 0.0f)
+            sun = 0.05f;
+        const float peak = 255.0f * (value / radius) * etl_dlights_linear->value;
+        const float strength = peak * radius * radius / 6.75f;
+        V_AddLight(lo, strength * sun * 25.0f / ((float)M_PI * 10.0f * 10.0f), color[0], color[1], color[2]);
+        V_SetLightReach(radius);
+    } else
+        V_AddLight(lo, value * etl_dlights->value, color[0], color[1], color[2]);
+    if (own)
+        V_SetLightCarried();
+    etl.lights_total++;
+}
+
 void CL_ETL_RenderView(void)
 {
     if (!CL_ETL_Active())
@@ -2230,6 +2352,7 @@ void CL_ETL_RenderView(void)
         // its dynamic lights as ours, as GL1 takes them (a radius and an
         // intensity): a sphere light as bright as its radius says, as Doom 3's
         // muzzle flashes are (doom3.c d3_muzzle_light)
+        int added = 0;
         for (int i = 0; etl_dlights->value > 0 && i < view->num_lights; i++) {
             if (view->first_light + i >= scene->num_lights)
                 break;
@@ -2239,9 +2362,16 @@ void CL_ETL_RenderView(void)
             // (a light from a way is laid on every surface instead: LIGHTNING)
             if ((l->flags & ETE_DLIGHT_DIRECTED) && etl_dlights_directed->value > 0)
                 continue;
-            V_AddLight(l->origin, l->radius * l->intensity * etl_dlights->value, l->color[0], l->color[1], l->color[2]);
-            etl.lights_total++;
+            if (added == 0)
+                etl_held.num = 0;
+            added++;
+            etl_add_dlight(l->origin, l->radius * l->intensity, l->radius, l->color, true);
         }
+        // (debug, etl_dlights_hold) the last lights again, while none come
+        if (!added && etl_dlights_hold->integer > 0 && etl_dlights->value > 0 &&
+            cls.realtime - etl_held.time < etl_dlights_hold->integer)
+            for (int i = 0; i < etl_held.num; i++)
+                etl_add_dlight(etl_held.origin[i], etl_held.value[i], etl_held.radius[i], etl_held.color[i], false);
         etl.quads_total += etl.num_quads;
         etl.frames++;
         if (etl_fxlog->integer > 0) {
@@ -2920,22 +3050,29 @@ static bool etl_draw_staged(const ete_draw2d_t *d, int index, float sx, float sy
     return true;
 }
 
-/* A HUD MODEL'S OWN SHADER AS ITS SKIN (etl_hud_models_blend; review_day/fixes/head14).
-   The rank on the HUD head's helmet is drawn with customShader gfx/hud/ranks/xrank<n>
-   ("nomipmaps", one stage: its picture blended, rgbGen vertex). head13 took the
-   picture as a 2D pic (etl_pic: IT_PIC), and a pic is read through the pics'
-   sampler - NEAREST with pt_bilerp_pics 0 - so the chevrons, a 64 x 64 picture
-   shrunk to some 15 pixels, came out with a hard dark outline and a sharp centre
-   line where stock's are soft (review of head13). GL1 reads a "nomipmaps" picture
-   bilinear from its full size: so here the stage's picture is registered as a
-   model's skin (IT_SKIN: the models' filtered sampler) without mip levels
-   (IF_NO_MIPMAPS), as stock reads it. The image's path is looked up once per
-   shader name; the image is registered each time (a hash lookup), so a new map's
-   registration keeps it. 0: no picture. */
-static qhandle_t etl_hud_model_skin(int shader, const char *name)
+/* A HUD MODEL'S OWN SHADER AS ITS SKIN (etl_hud_models_blend; review_day/fixes/head14,
+   rank14). The rank on the HUD head's helmet is the rank model drawn with
+   customShader models/players/temperate/common/arank<n> (Allied, picture
+   rank<n>.tga) or xrank<n> (Axis, xrank<n>.tga) - cg_limbopanel.c CG_DrawPlayerHead,
+   rankicons[rank][team][1]; legacy_models_players.shader: polygonoffset, one
+   stage: map, alphaFunc GE128, rgbGen lightingDiffuse. (gfx/hud/ranks/xrank<n>,
+   "nomipmaps", blended, rgbGen vertex, is the 2D icon's - [0] - and head14 took
+   the head's from it by mistake.) head13 drew the picture as a 2D pic (IT_PIC,
+   NEAREST with pt_bilerp_pics 0): a hard dark outline. head14 registered it as a
+   model's skin (IT_SKIN: the models' filtered sampler) WITHOUT mip levels and
+   blended it. With mips (etl_hud_models_rank 1, review_day/fixes/rank14) it is
+   read as GL1 reads the stage, and *alpha_test says the stage has alphaFunc
+   GE128 (drawn so, MODEL2D_SCENE_ALPHA_TEST). An image is found by name and type
+   only: whoever registers rank<n>.tga first in a map (this, or a player's rank in
+   the world, which has mips) sets whether it has mip levels - so etl_hud_models_rank
+   is meant to be set before the map loads (et.cfg). The image's path is looked up
+   once per shader name; the image is registered each time (a hash lookup), so a
+   new map's registration keeps it. 0: no picture. */
+static qhandle_t etl_hud_model_skin(int shader, const char *name, bool mips, bool *alpha_test)
 {
-    static struct { char name[MAX_QPATH]; char path[MAX_QPATH + 1]; } known[16];
+    static struct { char name[MAX_QPATH]; char path[MAX_QPATH + 1]; bool alpha_ge128; } known[16];
     static int num_known;
+    *alpha_test = false;
     if (shader <= 0 || !name || !*name)
         return 0;
     int k;
@@ -2944,6 +3081,7 @@ static qhandle_t etl_hud_model_skin(int shader, const char *name)
             break;
     if (k == num_known) {
         char map[MAX_QPATH], found[MAX_QPATH];
+        bool ge128 = false;
         const q3shader_t *sh = Q3Shader_Find(name);
         Q_strlcpy(map, name, sizeof(map));      // an implicit shader: its own picture
         if (sh) {
@@ -2954,6 +3092,7 @@ static qhandle_t etl_hud_model_skin(int shader, const char *name)
             if (st < 0)
                 return 0;
             Q_strlcpy(map, sh->stages[st].map, sizeof(map));
+            ge128 = sh->stages[st].alpha_test && sh->stages[st].alpha_func == Q3ALPHA_GE128;
         }
         if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
             !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found)))
@@ -2961,10 +3100,12 @@ static qhandle_t etl_hud_model_skin(int shader, const char *name)
         k = num_known < q_countof(known) ? num_known++ : q_countof(known) - 1;
         Q_strlcpy(known[k].name, name, sizeof(known[k].name));
         Q_concat(known[k].path, sizeof(known[k].path), "/", found);
+        known[k].alpha_ge128 = ge128;
         if (etl_show->integer > 1)
-            Com_Printf("ET: hud model shader %s -> skin %s (bilinear, no mips)\n", name, found);
+            Com_Printf("ET: hud model shader %s -> skin %s%s\n", name, found, ge128 ? " (alphaFunc GE128)" : "");
     }
-    return R_RegisterImage(known[k].path, IT_SKIN, IF_SRGB | IF_NO_MIPMAPS, NULL);
+    *alpha_test = known[k].alpha_ge128;
+    return R_RegisterImage(known[k].path, IT_SKIN, IF_SRGB | (mips ? 0 : IF_NO_MIPMAPS), NULL);
 }
 
 /* THE HUD'S OWN 3D VIEWS (etl_hud_models; review_day/fixes/hud2d, 2026-12-22). ET
@@ -2993,22 +3134,38 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
     /* ITS BLENDED LAYERS (etl_hud_models_blend; review_day/fixes/head13): under 60 HP
        ET draws the head again with a blood skin (cg_draw_hud.c painshader:
        damagedskins/blood01-04, blendfunc blend), and with a rank the helmet carries
-       its chevrons (the rank model with customShader gfx/hud/ranks/xrank<n>,
-       blendfunc blend, rgbGen vertex). Both were left out: a hurt head had no blood,
-       a ranked one a bare helmet. 1 = both drawn blended over what they lie on
-       (MODEL2D_SCENE_BLEND; the rank's picture as the model's skin, RF_TRANSLUCENT).
-       0 = left out, as before. Live.
+       its chevrons (the rank model with customShader models/players/temperate/
+       common/arank<n> or xrank<n>: polygonoffset, alphaFunc GE128, rgbGen
+       lightingDiffuse - see etl_hud_model_skin). Both were left out: a hurt head
+       had no blood, a ranked one a bare helmet. 1 = both drawn over what they lie
+       on (MODEL2D_SCENE_BLEND; the rank's picture as the model's skin,
+       RF_TRANSLUCENT: hides nothing, blended). 0 = left out, as before. Live.
        EXACT (etl_hud_models_exact): the pixels where two of its triangles pass
        through each other (the "look up" idle tips the forehead into the brim)
        finished as a depth buffer leaves them (MODEL2D_SCENE_EXACT), and a
        two-sided skin's far side kept (the Allied chin strap, "cull disable": it was
        dotted; review_day/fixes/head14). 0 = the triangles' order alone, as
        before: a stepped edge there. Live.
-       The rank's picture is now a skin read bilinear without mips, as stock's
-       "nomipmaps" shader is, and lit as the helmet (head14; it was a NEAREST 2D pic
-       at full light: hard-edged and 7-12% bright). CPU: etl_hud_models_cache (in
-       the renderer, draw.c) keeps the resolved order between frames. */
+       The rank's picture is a skin lit as the helmet (lightingDiffuse; head14: it
+       was a NEAREST 2D pic at full light, hard-edged and 7-12% bright), without
+       mip levels and blended. RANK AS ITS SHADER (etl_hud_models_rank 1;
+       review_day/fixes/rank14): with its mip levels, and kept where its alpha is
+       at least 128, not blended (MODEL2D_SCENE_ALPHA_TEST) - stock's chevrons.
+       FILTER (etl_hud_models_filter; rank14): 1 = every texture of the view read
+       at the mip level GL1 takes with ET's defaults (r_textureMode
+       GL_LINEAR_MIPMAP_NEAREST, no anisotropy: MODEL2D_SCENE_GL1_MIP). The
+       path tracer's sampler is anisotropic: it took the level from a strip's
+       short side, and the Allied chin strap (a band seen edge-on, a narrow brown
+       line in a black field of the helmet's inside.tga) stayed light brown where
+       GL1's level, from the long side, is mostly that black. 0 = as before.
+       Live. (Not followed: ET's default r_picmip 1, which loads stock's model
+       pictures at half size - its softer chevrons and face.) CPU:
+       etl_hud_models_cache (in the renderer, draw.c) keeps the resolved order
+       between frames. */
     const bool blend = etl_hud_models_blend && etl_hud_models_blend->integer > 0;
+    const bool rank_shader = etl_hud_models_rank && etl_hud_models_rank->integer > 0;
+    const int filter = etl_hud_models_filter ? etl_hud_models_filter->integer : 0;
+    int scene_flags = 0;
     entity_t ents[16];
     int num = 0;
     for (int k = 0; k < v->num_entities && num < q_countof(ents); k++) {
@@ -3021,9 +3178,12 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
             continue;
         qhandle_t over = 0;
         if (e->custom_shader > 0) {
-            over = etl_hud_model_skin(e->custom_shader, e->shader_name);
+            bool alpha_test;
+            over = etl_hud_model_skin(e->custom_shader, e->shader_name, rank_shader, &alpha_test);
             if (over <= 0)
                 continue;
+            if (rank_shader && alpha_test)
+                scene_flags |= MODEL2D_SCENE_ALPHA_TEST;
         }
         const qhandle_t h = etl_model(e);
         if (!h)
@@ -3068,7 +3228,8 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
     if (R_DrawModelScene2D)
         R_DrawModelScene2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y,
                            ents, num, MODEL2D_SCENE_ET_LIGHT | (blend ? MODEL2D_SCENE_BLEND : 0) |
-                           (etl_hud_models_exact && etl_hud_models_exact->integer > 0 ? MODEL2D_SCENE_EXACT : 0));
+                           (etl_hud_models_exact && etl_hud_models_exact->integer > 0 ? MODEL2D_SCENE_EXACT : 0) |
+                           scene_flags | (filter > 0 ? MODEL2D_SCENE_GL1_MIP : 0));
     else
         for (int k = 0; k < num; k++)
             R_DrawModel2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y, &ents[k]);
@@ -3563,10 +3724,17 @@ void CL_ETL_Init(void)
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
+    etl_dlights_hold = Cvar_Get("etl_dlights_hold", "0", 0);
+    etl_dlights_carried = Cvar_Get("etl_dlights_carried", "0", 0);
+    etl_dlights_unbury = Cvar_Get("etl_dlights_unbury", "0", 0);
+    etl_dlights_linear = Cvar_Get("etl_dlights_linear", "0", 0);
+    etl_dlights_own_dist = Cvar_Get("etl_dlights_own_dist", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
     etl_hud_models_blend = Cvar_Get("etl_hud_models_blend", "0", 0);
     etl_hud_models_exact = Cvar_Get("etl_hud_models_exact", "0", 0);
+    etl_hud_models_rank = Cvar_Get("etl_hud_models_rank", "0", 0);
+    etl_hud_models_filter = Cvar_Get("etl_hud_models_filter", "0", 0);
     etl_show_2d = Cvar_Get("etl_show_2d", "0", 0);
     etl_2d_depth_equal = Cvar_Get("etl_2d_depth_equal", "0", 0);
     etl_2d_stages = Cvar_Get("etl_2d_stages", "0", 0);
