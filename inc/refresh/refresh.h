@@ -941,6 +941,14 @@ extern bool    (*R_DrawModel2D)(float x, float y, float w, float h,
 // Enemy Territory's light for a scene with no world (an entity's RF_MINLIGHT adds
 // its minimum). false: none of them could be drawn. NULL where the renderer has none.
 #define MODEL2D_SCENE_ET_LIGHT  1
+// MODEL2D_SCENE_BLEND: a skin the path tracer takes for see-through (a blended
+// shader: ET's blood skin under 60 HP) drawn alpha-blended over what it lies on,
+// hidden where something nearer covers it; without it such a skin is left out.
+// MODEL2D_SCENE_EXACT: every pixel where the drawing order still leaves a
+// farther triangle on top (triangles through each other) drawn again with its
+// nearest one, cut to the pixel (review_day/fixes/head13).
+#define MODEL2D_SCENE_BLEND     2
+#define MODEL2D_SCENE_EXACT     4
 extern bool    (*R_DrawModelScene2D)(float x, float y, float w, float h, float fov_x, float fov_y,
                                      const entity_t *ents, int num_ents, int flags);
 // the box frame 0 of a model fits in, for framing it in R_DrawModel2D; false

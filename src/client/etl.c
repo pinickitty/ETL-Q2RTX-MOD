@@ -79,6 +79,7 @@ static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on E
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
+static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
@@ -88,6 +89,8 @@ static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at
 static cvar_t *etl_sound;           // 1: ET's own sound, its mixer on its own audio device (read at start)
 static cvar_t *etl_draw2d;          // 1: ET's own 2D (HUD, menus, console) over the image in place of ours
 static cvar_t *etl_hud_models;      // 1: the HUD's and menus' own 3D views (the player's head) drawn in the 2D layer
+static cvar_t *etl_hud_models_blend;  // 1: their blended layers too: the blood skin under 60 HP, the rank on the helmet
+static cvar_t *etl_hud_models_exact;  // 1: their pixels where triangles pass through each other as a depth buffer leaves them
 static cvar_t *etl_show_2d;         // > 0: list the frame's 2D calls (shader, box, colour, view) once, then count down
 static cvar_t *etl_2d_depth_equal;  // 1: every depthFunc equal picture cut to the compass mask, not only the next one
 static cvar_t *etl_2d_stages;       // 1: a 2D shader's every stage drawn (blends, tcMods, rgbGen/alphaGen) - see ALL ITS STAGES
@@ -109,7 +112,8 @@ typedef enum {
 #define ETL_MODEL_CACHE     4096    // ET model handles
 #define ETL_MAX_JOINTS      32768   // a frame's bones, all bodies
 #define ETL_SKINNED_CACHE   1024
-#define ETL_PICS            1024    // ET's 2D shaders' pictures
+#define ETL_PICS            4096    // ET's 2D shaders' pictures
+#define ETL_PICS_PRELOAD_SPARE 256  // of them, not filled ahead of time (etl_2d_preload_new)
 #define ETL_STAGED          64      // of them, those drawn stage by stage (etl_2d_stages)
 #define ETL_FX_SHADERS      1024    // shaders its effects drew with
 #define ETL_FX_PRELOAD_SPARE 256    // of them, not filled ahead of time (etl_fx_preload_new)
@@ -128,6 +132,7 @@ static struct {
     int                 script_next;    // etl_script items done
     int                 world_serial;
     int                 fx_preloaded;   // ET's shader handles below this were looked at (etl_fx_preload_new)
+    int                 pics_preloaded; // ... and for their 2D pictures (etl_2d_preload_new)
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
     int                 models[ETL_MODEL_CACHE];
@@ -222,6 +227,27 @@ static float etl_joints[ETL_MAX_JOINTS][12];
 static r_quad_t etl_quads[ETL_MAX_QUADS];
 static short etl_quad_fx[ETL_MAX_QUADS];     // etl_fxlog: each quad's etl.fx
 static qhandle_t etl_flare_pic;       // gfx/misc/flare5.tga, the coronas' picture (CORONAS); -1 not found
+
+/* the coronas' picture, registered once a map. Also called first thing by
+   etl_2d_preload_new: ET's flareShader names the same file, and the renderer
+   finds an image again by name and type alone, so the 2D picture registered
+   first would leave the coronas without IF_BILERP (nearest: in blocks) */
+static void etl_flare_register(void)
+{
+    if (etl_flare_pic)
+        return;
+    char found[MAX_QPATH], path[MAX_QPATH + 1];
+    etl_flare_pic = -1;
+    if (Q3Shader_ResolveImage("gfx/misc/flare5.tga", found, sizeof(found))) {
+        Q_concat(path, sizeof(path), "/", found);
+        // smoothed, as GL1 samples it: a 2D picture is read nearest by
+        // default (pt_bilerp_pics 0), and a halo blown up to hundreds of
+        // pixels came out in blocks
+        etl_flare_pic = R_RegisterImage(path, IT_PIC, IF_SRGB | IF_BILERP, NULL);
+        if (!etl_flare_pic)
+            etl_flare_pic = -1;
+    }
+}
 static void etl_coronas_reset(void);
 static int etl_num_axes_seen;          // etl_show: models met with their own axes (etl_axes_note)
 
@@ -267,6 +293,7 @@ static void etl_clear_models(void)
     etl_num_axes_seen = 0;
     etl.numfx = 0;
     etl.fx_preloaded = 0;
+    etl.pics_preloaded = 0;
     etl.numpics = 0;
     etl.numstaged = 0;
     etl_flare_pic = 0;
@@ -694,6 +721,7 @@ static void etl_run_script(void)
 
 static bool etl_has_input(void);
 static void etl_release_keys(void);
+static void etl_2d_preload_new(void);
 
 /* ET's game went to another map by itself (the next one of its campaign or
    rotation, one picked in its menus): ours follows, and the engine is left
@@ -753,6 +781,10 @@ void CL_ETL_Frame(void)
         return;
     }
     etl_follow_world();
+    // the 2D pictures of shaders ET registered in this frame, before our frame
+    // starts (R_BeginFrame makes their textures): on the GPU when first drawn
+    if (CL_ETL_Active())
+        etl_2d_preload_new();
 }
 
 /*
@@ -1622,6 +1654,8 @@ static void etl_fx_preload_new(void)
     etl.fx_preloaded = count;
 }
 
+static void etl_2d_preload_new(void);
+
 static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
 {
     if (etl.num_quads >= ETL_MAX_QUADS) {
@@ -2085,8 +2119,10 @@ void CL_ETL_RenderView(void)
         etl.world_serial = scene->world_serial;
         etl_clear_models();
     }
-    if (scene)
+    if (scene) {
         etl_fx_preload_new();
+        etl_2d_preload_new();
+    }
 
     // a local client can start in the limbo menu, which draws only its small
     // camera: closed (it is opened again by toggling) once it has been all
@@ -2459,6 +2495,95 @@ static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_ou
     return etl.pics[index].pic = etl_2d_image(map, name, etl.pics[index].flags);
 }
 
+/* 2D PICTURES AHEAD OF TIME (etl_2d_preload 1; review_day/fixes/magenta,
+   2026-12-22). A 2D picture used to be loaded the first time ET drew with its
+   shader (etl_pic -> etl_2d_image). That is mid-frame, after the frame's start
+   (R_BeginFrame: vkpt_textures_end_registration and the descriptor update), so
+   in that frame its descriptor is still the invalid texture: a MAGENTA square
+   for exactly one frame the first time on each map an icon is shown - the kill
+   skull, a weapon's icon at the first switch, the name tag, the compass's
+   icons, the team flag (fixes/play13 FOUND 1: goldrush gr_22/gr_23, oasis
+   oa_post_19). GL1 uploads in trap_R_RegisterShader(NoMip), which ET's game
+   and menus call at their start (CG_RegisterGraphics, the HUD's and limbo's
+   assets) - so here every shader ET has registered that is not the world's
+   or a model's (textures/, models/: materials, loaded with the map) gets its
+   picture as soon as ET has it: its first stage's, as etl_pic picks it, and
+   each drawn stage's (etl_2d_stages: the same images, found again by name when
+   the picture is first drawn - the stage table itself is left for then). An
+   effect's shader (sprites/, gfx/misc, ...) is taken as well: ET draws some of
+   them as 2D too (the compass's sprites/escort, sprites/construct); its
+   picture is a second, IT_PIC image of the same file. Room is kept in
+   etl.pics for shaders first drawn later. Run right after ET's frame
+   (CL_ETL_Frame), before ours starts, so the pictures' textures are made at
+   that frame's start; again at the 3D view and the 2D (after a new world
+   emptied the table: the images are found again, already there). The cost
+   is on etl_show's line. 0: as before (on first draw). The renderer's etl_2d_wait_gpu is the net
+   under it: a picture still not on the GPU is left out for its one frame. */
+static bool etl_2d_preload_name(const char *name)
+{
+    static const char *const skip[] = { "textures/", "models/", "*", NULL };
+    if (!name || !*name || !Q_stricmp(name, "white"))
+        return false;
+    for (int i = 0; skip[i]; i++)
+        if (!Q_strncasecmp(name, skip[i], strlen(skip[i])))
+            return false;
+    return true;
+}
+
+static void etl_2d_preload_new(void)
+{
+    if (!etl_2d_preload || !etl_2d_preload->integer || !etl.api->asset_count || !etl.api->asset_name)
+        return;
+    // ET's game is on a map ours is still to load: what was registered now
+    // would be freed at the end of that load (IMG_FreeUnused) - after it
+    if (etl.following[0])
+        return;
+    const int count = etl.api->asset_count(ETE_ASSET_SHADER);
+    if (etl.pics_preloaded < 1)
+        etl.pics_preloaded = 1;        // 0 is the renderer's default
+    if (count <= etl.pics_preloaded)
+        return;
+    int looked = 0, pics = 0, stages = 0;
+    const int before = etl.numpics;
+    const uint64_t t0 = Sys_Microseconds();
+    etl_flare_register();
+    int h;
+    for (h = etl.pics_preloaded; h < count && etl.numpics < ETL_PICS - ETL_PICS_PRELOAD_SPARE; h++) {
+        const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
+        if (!etl_2d_preload_name(name))
+            continue;
+        looked++;
+        int flags, index;
+        if (etl_pic(h, name, &flags, &index) > 0)
+            pics++;
+        // the other drawn stages' pictures (etl_2d_staged finds them again by name)
+        const q3shader_t *sh = Q3Shader_Find(name);
+        if (!sh)
+            continue;
+        int drawn = 0;
+        for (int k = 0; k < sh->num_stages; k++)
+            drawn += !sh->stages[k].lightmap && sh->stages[k].map[0];
+        if (drawn < 2)
+            continue;
+        for (int k = 0, first = 1; k < sh->num_stages; k++) {
+            const q3stage_t *st = &sh->stages[k];
+            if (st->lightmap || !st->map[0])
+                continue;
+            if (first) {        // the one etl_pic took
+                first = 0;
+                continue;
+            }
+            if (!st->white && etl_2d_image(st->map, name, 0) > 0)
+                stages++;
+        }
+    }
+    if (etl_show->integer)
+        Com_Printf("ET: 2D pictures ahead of time: shaders %d..%d, %d looked at, %d new, %d with a picture, "
+                   "%d more stages, %.1f ms%s\n", etl.pics_preloaded, count - 1, looked, etl.numpics - before, pics,
+                   stages, (Sys_Microseconds() - t0) / 1000.0, h < count ? " (table full)" : "");
+    etl.pics_preloaded = count;     // a full table: the rest first drawn later, as before
+}
+
 static uint32_t etl_pack_color(const float c[4])
 {
     color_t color;
@@ -2795,6 +2920,53 @@ static bool etl_draw_staged(const ete_draw2d_t *d, int index, float sx, float sy
     return true;
 }
 
+/* A HUD MODEL'S OWN SHADER AS ITS SKIN (etl_hud_models_blend; review_day/fixes/head14).
+   The rank on the HUD head's helmet is drawn with customShader gfx/hud/ranks/xrank<n>
+   ("nomipmaps", one stage: its picture blended, rgbGen vertex). head13 took the
+   picture as a 2D pic (etl_pic: IT_PIC), and a pic is read through the pics'
+   sampler - NEAREST with pt_bilerp_pics 0 - so the chevrons, a 64 x 64 picture
+   shrunk to some 15 pixels, came out with a hard dark outline and a sharp centre
+   line where stock's are soft (review of head13). GL1 reads a "nomipmaps" picture
+   bilinear from its full size: so here the stage's picture is registered as a
+   model's skin (IT_SKIN: the models' filtered sampler) without mip levels
+   (IF_NO_MIPMAPS), as stock reads it. The image's path is looked up once per
+   shader name; the image is registered each time (a hash lookup), so a new map's
+   registration keeps it. 0: no picture. */
+static qhandle_t etl_hud_model_skin(int shader, const char *name)
+{
+    static struct { char name[MAX_QPATH]; char path[MAX_QPATH + 1]; } known[16];
+    static int num_known;
+    if (shader <= 0 || !name || !*name)
+        return 0;
+    int k;
+    for (k = 0; k < num_known; k++)
+        if (!Q_stricmp(known[k].name, name))
+            break;
+    if (k == num_known) {
+        char map[MAX_QPATH], found[MAX_QPATH];
+        const q3shader_t *sh = Q3Shader_Find(name);
+        Q_strlcpy(map, name, sizeof(map));      // an implicit shader: its own picture
+        if (sh) {
+            int st = -1;
+            for (int i = 0; st < 0 && i < sh->num_stages; i++)
+                if (!sh->stages[i].lightmap && sh->stages[i].map[0] && !sh->stages[i].white)
+                    st = i;
+            if (st < 0)
+                return 0;
+            Q_strlcpy(map, sh->stages[st].map, sizeof(map));
+        }
+        if (!Q3Shader_ResolveImage(map, found, sizeof(found)) &&
+            !Q3Shader_ResolveImage(va("%s.tga", map), found, sizeof(found)))
+            return 0;
+        k = num_known < q_countof(known) ? num_known++ : q_countof(known) - 1;
+        Q_strlcpy(known[k].name, name, sizeof(known[k].name));
+        Q_concat(known[k].path, sizeof(known[k].path), "/", found);
+        if (etl_show->integer > 1)
+            Com_Printf("ET: hud model shader %s -> skin %s (bilinear, no mips)\n", name, found);
+    }
+    return R_RegisterImage(known[k].path, IT_SKIN, IF_SRGB | IF_NO_MIPMAPS, NULL);
+}
+
 /* THE HUD'S OWN 3D VIEWS (etl_hud_models; review_day/fixes/hud2d, 2026-12-22). ET
    draws the player's head at the HUD's bottom left (cg_draw_hud.c
    CG_DrawPlayerStatusHead -> cg_limbopanel.c CG_DrawPlayerHead) as a 3D scene of its
@@ -2818,6 +2990,25 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
        and wholly over it) laid that liner over the face. All of the view's models go
        to R_DrawModelScene2D together, which resolves what hides what as a depth
        buffer would, lit with ET's own light for a view with no world. */
+    /* ITS BLENDED LAYERS (etl_hud_models_blend; review_day/fixes/head13): under 60 HP
+       ET draws the head again with a blood skin (cg_draw_hud.c painshader:
+       damagedskins/blood01-04, blendfunc blend), and with a rank the helmet carries
+       its chevrons (the rank model with customShader gfx/hud/ranks/xrank<n>,
+       blendfunc blend, rgbGen vertex). Both were left out: a hurt head had no blood,
+       a ranked one a bare helmet. 1 = both drawn blended over what they lie on
+       (MODEL2D_SCENE_BLEND; the rank's picture as the model's skin, RF_TRANSLUCENT).
+       0 = left out, as before. Live.
+       EXACT (etl_hud_models_exact): the pixels where two of its triangles pass
+       through each other (the "look up" idle tips the forehead into the brim)
+       finished as a depth buffer leaves them (MODEL2D_SCENE_EXACT), and a
+       two-sided skin's far side kept (the Allied chin strap, "cull disable": it was
+       dotted; review_day/fixes/head14). 0 = the triangles' order alone, as
+       before: a stepped edge there. Live.
+       The rank's picture is now a skin read bilinear without mips, as stock's
+       "nomipmaps" shader is, and lit as the helmet (head14; it was a NEAREST 2D pic
+       at full light: hard-edged and 7-12% bright). CPU: etl_hud_models_cache (in
+       the renderer, draw.c) keeps the resolved order between frames. */
+    const bool blend = etl_hud_models_blend && etl_hud_models_blend->integer > 0;
     entity_t ents[16];
     int num = 0;
     for (int k = 0; k < v->num_entities && num < q_countof(ents); k++) {
@@ -2825,9 +3016,15 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
         if (idx < 0 || idx >= scene->num_entities)
             break;
         const ete_entity_t *e = &scene->entities[idx];
-        if (e->type != ETE_ENT_MODEL || e->custom_shader > 0 ||
+        if (e->type != ETE_ENT_MODEL || (e->custom_shader > 0 && !blend) ||
             (e->model_type != ETE_MODEL_MD3 && e->model_type != ETE_MODEL_MDC))
             continue;
+        qhandle_t over = 0;
+        if (e->custom_shader > 0) {
+            over = etl_hud_model_skin(e->custom_shader, e->shader_name);
+            if (over <= 0)
+                continue;
+        }
         const qhandle_t h = etl_model(e);
         if (!h)
             continue;
@@ -2835,6 +3032,10 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
         vec3_t d;
         memset(ent, 0, sizeof(*ent));
         ent->model = h;
+        if (over > 0) {
+            ent->skin = over;
+            ent->flags |= RF_TRANSLUCENT;
+        }
         // in the view's own camera: ahead +X, left +Y, up +Z (ET's axis rows)
         VectorSubtract(e->origin, v->origin, d);
         for (int i = 0; i < 3; i++)
@@ -2866,7 +3067,8 @@ static void etl_draw_hud_view(const ete_scene_t *scene, const ete_view_t *v, flo
     R_SetClipRect(&box);
     if (R_DrawModelScene2D)
         R_DrawModelScene2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y,
-                           ents, num, MODEL2D_SCENE_ET_LIGHT);
+                           ents, num, MODEL2D_SCENE_ET_LIGHT | (blend ? MODEL2D_SCENE_BLEND : 0) |
+                           (etl_hud_models_exact && etl_hud_models_exact->integer > 0 ? MODEL2D_SCENE_EXACT : 0));
     else
         for (int k = 0; k < num; k++)
             R_DrawModel2D(v->x * sx, v->y * sy, v->width * sx, v->height * sy, v->fov_x, v->fov_y, &ents[k]);
@@ -2889,6 +3091,8 @@ bool CL_ETL_Draw2D(void)
     const ete_scene_t *scene = etl.api->scene();
     if (!scene || scene->screen_width <= 0 || scene->screen_height <= 0)
         return true;
+
+    etl_2d_preload_new();
 
     const float sx = (float)r_config.width / scene->screen_width;
     const float sy = (float)r_config.height / scene->screen_height;
@@ -3122,19 +3326,7 @@ void CL_ETL_DrawCoronas(void)
     if (cl.refdef.fov_x <= 0 || cl.refdef.fov_x >= 179 || cl.refdef.fov_y <= 0 || cl.refdef.fov_y >= 179)
         return;
 
-    if (!etl_flare_pic) {
-        char found[MAX_QPATH], path[MAX_QPATH + 1];
-        etl_flare_pic = -1;
-        if (Q3Shader_ResolveImage("gfx/misc/flare5.tga", found, sizeof(found))) {
-            Q_concat(path, sizeof(path), "/", found);
-            // smoothed, as GL1 samples it: a 2D picture is read nearest by
-            // default (pt_bilerp_pics 0), and a halo blown up to hundreds of
-            // pixels came out in blocks
-            etl_flare_pic = R_RegisterImage(path, IT_PIC, IF_SRGB | IF_BILERP, NULL);
-            if (!etl_flare_pic)
-                etl_flare_pic = -1;
-        }
-    }
+    etl_flare_register();
     if (etl_flare_pic <= 0)
         return;
 
@@ -3368,10 +3560,13 @@ void CL_ETL_Init(void)
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
+    etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
+    etl_hud_models_blend = Cvar_Get("etl_hud_models_blend", "0", 0);
+    etl_hud_models_exact = Cvar_Get("etl_hud_models_exact", "0", 0);
     etl_show_2d = Cvar_Get("etl_show_2d", "0", 0);
     etl_2d_depth_equal = Cvar_Get("etl_2d_depth_equal", "0", 0);
     etl_2d_stages = Cvar_Get("etl_2d_stages", "0", 0);

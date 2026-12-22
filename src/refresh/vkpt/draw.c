@@ -20,6 +20,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "shared/shared.h"
 #include "refresh/refresh.h"
 #include "client/client.h"
+#include "system/system.h"
 #include "refresh/images.h"
 
 #include <assert.h>
@@ -230,10 +231,51 @@ static cvar_t *cvar_etl_coronas_gamma;
    as always (review_day/fixes/combo: under the gamma the ESC menu came out 25%
    brighter than everywhere else). */
 static cvar_t *cvar_etl_2d_gamma_order;
+/* etl_hud_models_stats (review_day/fixes/head13): 1 = one line per
+   R_DrawModelScene2D call - triangles collected and drawn, the sample grid, the
+   order pairs noted and the time taken (collect, resolve, emit, microseconds).
+   0 = none. Only a report; the picture is the same. */
+static cvar_t *cvar_etl_hud_models_stats;
+/* etl_hud_models_cache (review_day/fixes/head14): > 0 = R_DrawModelScene2D keeps
+   what it resolved - the drawing order and the exact patches - and uses it again
+   while the scene is the same (its models, skins, box and flags, the same
+   triangles facing the camera) and no corner of a triangle has moved more than
+   this many pixels since it was resolved; the triangles drawn are always this
+   frame's. 0 = resolved every frame, as before. */
+static cvar_t *cvar_etl_hud_models_cache;
+
+/* A 2D PICTURE NOT ON THE GPU YET (etl_2d_wait_gpu 1; review_day/fixes/magenta,
+   2026-12-22). A picture registered during a frame - after its R_BeginFrame
+   made the frame's textures (vkpt_textures_end_registration) - has no image
+   view until the next frame's start, and its descriptor is the invalid
+   texture: a pic or a 2D triangle drawn with it that frame is a MAGENTA box
+   (Enemy Territory's icons the first time they are shown on a map, client
+   etl.c etl_2d_preload_new). 1 = such a picture is left out for that one
+   frame, as transparency.c's quads already are (vkpt_texture_on_gpu, which
+   D3D12 answers through its hook). 2 = the same, and a console line for
+   each picture left out. 0 = as before. Live. */
+static cvar_t *cvar_etl_2d_wait_gpu;
+
+static inline bool pic_waits_for_gpu(uint32_t tex_handle)
+{
+	if (!cvar_etl_2d_wait_gpu || cvar_etl_2d_wait_gpu->integer <= 0)
+		return false;
+	const uint32_t index = tex_handle & ((1u << 24) - 1);
+	if (index == 0 || index >= MAX_RIMAGES || !r_images[index].registration_sequence)
+		return false;   // not a picture (drawn white, as before)
+	if (vkpt_texture_on_gpu(&r_images[index]))
+		return false;
+	if (cvar_etl_2d_wait_gpu->integer > 1)
+		Com_Printf("2D: %s not on the GPU yet, left out this frame\n", r_images[index].name);
+	return true;
+}
 
 void
 vkpt_draw_init_cvars(void)
 {
+	cvar_etl_hud_models_stats = Cvar_Get("etl_hud_models_stats", "0", 0);
+	cvar_etl_hud_models_cache = Cvar_Get("etl_hud_models_cache", "0", 0);
+	cvar_etl_2d_wait_gpu = Cvar_Get("etl_2d_wait_gpu", "0", 0);
 	cvar_ui_hdr_video_gamma = Cvar_Get("ui_hdr_video_gamma", "2.2", CVAR_ARCHIVE);
 	cvar_etl_coronas_gamma = Cvar_Get("etl_coronas_gamma", "0", 0);
 	cvar_etl_2d_gamma_order = Cvar_Get("etl_2d_gamma_order", "0", 0);
@@ -531,6 +573,8 @@ static inline void enqueue_stretch_pic(
 		return;
 	}
 	assert(tex_handle);
+	if (pic_waits_for_gpu((uint32_t)tex_handle))
+		return;
 	StretchPic_t *sp = stretch_pic_queue + num_stretch_pics++;
 
 	if (clip_enable)
@@ -1999,6 +2043,8 @@ typedef struct {
 	uint32_t    tex_handle;
 	float       depth;          // how far ahead of the icon's camera
 	float       iz[3];          // 1 / the corners' depth (R_DrawModelScene2D's visibility)
+	bool        blend;          // a blended skin's (MODEL2D_SCENE_BLEND): hides nothing
+	uint32_t    id;             // entity << 24 | mesh << 16 | triangle (etl_hud_models_cache)
 } model2d_tri_t;
 
 static model2d_tri_t    model2d_tris[MODEL2D_MAX_TRIS];
@@ -2027,8 +2073,18 @@ static void enqueue_triangle(const model2d_tri_t *tri)
 	int a = 0, b = 1, c = 2;
 	const float cross = (tri->x[1] - tri->x[0]) * (tri->y[2] - tri->y[0])
 	                  - (tri->y[1] - tri->y[0]) * (tri->x[2] - tri->x[0]);
-	if (cross == 0.f || num_stretch_pics >= MAX_STRETCH_PICS)
+	if (cross == 0.f || pic_waits_for_gpu(tri->tex_handle))
 		return;
+	/* NO ROOM LEFT: dropped. Said once (review of head13: a hurt, ranked HUD head
+	   queues up to ~1300 triangles of the 2D queue's 16384, shared with all other 2D) */
+	if (num_stretch_pics >= MAX_STRETCH_PICS) {
+		static bool warned;
+		if (!warned) {
+			warned = true;
+			Com_WPrintf("2D queue full (%d): triangles dropped (said once)\n", MAX_STRETCH_PICS);
+		}
+		return;
+	}
 	if (cross < 0.f) {
 		b = 2;
 		c = 1;
@@ -2070,6 +2126,13 @@ static void enqueue_triangle(const model2d_tri_t *tri)
 static void enqueue_triangle_clipped(const model2d_tri_t *tri)
 {
 	enum { MAXV = 9, NA = 8 };  // x y s t r g b a
+	/* wholly inside: as it is (the same triangle the cut below would give; most of
+	   a HUD head's - review_day/fixes/head14: the emit's time) */
+	if (min(tri->x[0], min(tri->x[1], tri->x[2])) >= clip_rect.left && max(tri->x[0], max(tri->x[1], tri->x[2])) <= clip_rect.right &&
+	    min(tri->y[0], min(tri->y[1], tri->y[2])) >= clip_rect.top && max(tri->y[0], max(tri->y[1], tri->y[2])) <= clip_rect.bottom) {
+		enqueue_triangle(tri);
+		return;
+	}
 	float poly[2][MAXV][NA];
 	int n = 3, cur = 0;
 	for (int k = 0; k < 3; k++) {
@@ -2209,7 +2272,7 @@ R_ModelBounds_RTX(qhandle_t handle, vec3_t mins, vec3_t maxs)
 
 static int
 model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, const entity_t *ent,
-                int light, int num_tris)
+                int light, int num_tris, bool blend_ok, bool two_sided_ok)
 {
 	const model_t *model = MOD_ForHandle(ent->model);
 	if (!model || model->type != MOD_ALIAS || !model->meshes || model->iqmData || model->numframes < 1)
@@ -2271,11 +2334,24 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 		const maliasmesh_t *mesh = model->meshes + m;
 		const pbr_material_t *mat = model2d_material(ent, model, mesh);
 
+		if (cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 1)
+			Com_Printf("model2d mesh %d of %s: material %s kind %#x mask %s base %s\n", m, model->name,
+			           mat ? mat->name : "(none)", mat ? (unsigned)(mat->flags & MATERIAL_KIND_MASK) : 0u,
+			           mat && mat->image_mask ? mat->image_mask->name : "-", mat && mat->image_base ? mat->image_base->name : "-");
 		if (!mat || !mat->image_base || mesh->numverts > MODEL2D_MAX_VERTS)
 			continue;
+		/* A SEE-THROUGH SKIN (MODEL2D_SCENE_BLEND; review_day/fixes/head13): ET
+		   draws the HUD head a second time under 60 HP with a blood skin
+		   (models/players/hud/damagedskins/bloodNN: polygonOffset, blendfunc
+		   blend, rgbGen identity; its eyes and teeth gfx/misc/head_open, alpha 0
+		   under alphaFunc GE128 - INVISIBLE here). Left out, the hurt head had no
+		   blood at all. With it: drawn in its own colours, unlit, blended by its
+		   alpha over the face it lies on. */
+		const bool blended = blend_ok && ((MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT) && !mat->q3_additive)
+		                                  || (ent->flags & RF_TRANSLUCENT));
 		// nothing drawn of it, or only light added over what is behind
 		if (MAT_IsKind(mat->flags, MATERIAL_KIND_INVISIBLE) || MAT_IsKind(mat->flags, MATERIAL_KIND_SKY)
-			|| MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT))
+			|| (MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT) && !blended))
 			continue;
 		const int tex = (int)(mat->image_base - r_images);
 		if (tex <= 0 || tex >= MAX_RIMAGES || !r_images[tex].registration_sequence)
@@ -2315,10 +2391,25 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 				for (int k = 0; k < 3; k++)
 					lit[k] = ambient_c[k] + directed_c[k] * max(nl, 0.f);
 			}
+			/* the blood skin: rgbGen identity. The rank's customShader (RF_TRANSLUCENT;
+			   gfx/hud/ranks/xrank<n>) says rgbGen vertex, and an MD3 has no vertex
+			   colours: GL1 takes what an earlier batch left in its vertex colours.
+			   head13 drew it at 1 (identity), 7-12% brighter than stock and flat;
+			   lit as the helmet it lies on, as rgbGen lightingDiffuse would
+			   (review_day/fixes/head14). */
+			if (blended && !(ent->flags & RF_TRANSLUCENT))
+				lit[0] = lit[1] = lit[2] = 1.f;
 			model2d_color[v] = MakeColor((int)(tint.u8[0] * lit[0]), (int)(tint.u8[1] * lit[1]),
 			                             (int)(tint.u8[2] * lit[2]), (int)alpha);
 		}
 
+		/* TWO-SIDED ("cull disable"; review_day/fixes/head14): the Allied helmet's chin
+		   strap (models/players/temperate/allied/strap: cull disable) is a thin band
+		   that turns round the jaw, half of it facing away from the camera. GL1 draws
+		   both sides; culled here, the strap was a dotted line (combo, head13). Its
+		   far side kept with MODEL2D_SCENE_EXACT (two_sided_ok). */
+		const bool two_sided = two_sided_ok && (mat->flags & MATERIAL_FLAG_DOUBLE_SIDED);
+		int num_away = 0, first_tri = num_tris;
 		for (int i = 0; i + 2 < mesh->numindices && num_tris < MODEL2D_MAX_TRIS; i += 3) {
 			const int i0 = mesh->indices[i], i1 = mesh->indices[i + 1], i2 = mesh->indices[i + 2];
 			if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= mesh->numverts || i1 >= mesh->numverts || i2 >= mesh->numverts)
@@ -2338,8 +2429,11 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 			VectorAdd(vn, model2d_norm[i2], vn);
 			if (DotProduct(fn, vn) < 0.f)
 				VectorInverse(fn);
-			if (DotProduct(fn, a) >= 0.f)
-				continue;
+			if (DotProduct(fn, a) >= 0.f) {
+				num_away++;
+				if (!two_sided)
+					continue;
+			}
 
 			model2d_tri_t *tri = model2d_tris + num_tris;
 			const int idx[3] = { i0, i1, i2 };
@@ -2353,11 +2447,17 @@ model2d_collect(float x, float y, float w, float h, float fov_x, float fov_y, co
 			}
 			// the skin's colour alone: an alpha channel on a Quake III skin is more
 			// often a shine mask than a hole
-			tri->tex_handle = (uint32_t)tex | STRETCH_PIC_FLAG_TRIANGLE | STRETCH_PIC_FLAG_OPAQUE;
+			tri->tex_handle = (uint32_t)tex | STRETCH_PIC_FLAG_TRIANGLE | (blended ? 0 : STRETCH_PIC_FLAG_OPAQUE);
+			tri->blend = blended;
+			tri->id = ((uint32_t)m << 16) | (uint32_t)(i / 3);
 			tri->depth = a[0] + b[0] + c[0];
 			model2d_order[num_tris] = num_tris;
 			num_tris++;
 		}
+		if (cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 1)
+			Com_Printf("model2d mesh %d of %s: %d triangles in, %d facing away (%s)%s\n", m, model->name,
+			           num_tris - first_tri, num_away, two_sided ? "kept: two-sided" : "culled",
+			           (mat->flags & MATERIAL_FLAG_DOUBLE_SIDED) ? ", material two-sided" : "");
 	}
 	return num_tris;
 }
@@ -2381,7 +2481,7 @@ R_DrawModel2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y, 
 		const model_t *model = MOD_ForHandle(ent->model);
 		return model && model->type == MOD_ALIAS && model->meshes && !model->iqmData && model->numframes >= 1;
 	}
-	const int num_tris = model2d_collect(x, y, w, h, fov_x, fov_y, ent, MODEL2D_LIGHT_Q3, 0);
+	const int num_tris = model2d_collect(x, y, w, h, fov_x, fov_y, ent, MODEL2D_LIGHT_Q3, 0, false, false);
 	if (num_tris < 0)
 		return false;
 	qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
@@ -2425,6 +2525,42 @@ static int      model2d_succ_start[MODEL2D_MAX_TRIS + 1], model2d_succ[MODEL2D_M
 static int      model2d_indeg[MODEL2D_MAX_TRIS], model2d_rank[MODEL2D_MAX_TRIS], model2d_stamp[MODEL2D_MAX_TRIS];
 static int      model2d_heap[MODEL2D_MAX_TRIS], model2d_sorted[MODEL2D_MAX_TRIS];
 static bool     model2d_shown[MODEL2D_MAX_TRIS], model2d_done[MODEL2D_MAX_TRIS];
+// MODEL2D_SCENE_EXACT: the triangle the drawing order leaves on top of each sample,
+// and the runs of samples where that is not the nearest one (one row, one triangle)
+#define MODEL2D_MAX_PATCHES     2048
+#define MODEL2D_MAX_OVERS       4096
+typedef struct { int tri, row, i0, i1; } model2d_run_t;
+static int      model2d_paint[MODEL2D_VIS_MAX * MODEL2D_VIS_MAX];
+static model2d_run_t model2d_patch[MODEL2D_MAX_PATCHES];
+static int      model2d_num_patches, model2d_patch_px;
+static bool     model2d_patches_full;
+/* ...and over each patch the blended triangles shown there (review of head13: a
+   patch drawn after the blood skin wiped it on its pixels): per sample up to two
+   blended triangles lying on its nearest one, and the runs to draw them again in */
+static int      model2d_blend_top[2][MODEL2D_VIS_MAX * MODEL2D_VIS_MAX];
+static model2d_run_t model2d_over[MODEL2D_MAX_OVERS];
+static int      model2d_num_overs;
+/* a triangle met by another both ways round (they pass through each other) or one
+   whose order pair the drawing order broke: only where such a one lies can the
+   order leave a farther triangle on top (model2d_resolve) */
+static uint8_t  model2d_conflict[MODEL2D_MAX_TRIS], model2d_stampdir[MODEL2D_MAX_TRIS];
+static int      model2d_place[MODEL2D_MAX_TRIS];
+/* TWINS (review_day/fixes/head14): ET's blood skin is the head drawn again - every
+   blended triangle of it lies exactly on an opaque one of the face (the same
+   corners). Such a one is not resolved at all: it is drawn right after its twin
+   (all that its twin hides was drawn before the twin, all that hides the twin comes
+   after it), shown where its twin is, and over its twin's patches. Its raster and
+   its order pairs were a third of a hurt head's resolve. */
+#define MODEL2D_TWIN_HASH       8192
+static int      model2d_twin[MODEL2D_MAX_TRIS];       // a blended one's opaque twin, -1 none
+static int      model2d_twin_of[MODEL2D_MAX_TRIS];    // an opaque one's blended twin, -1 none
+static int      model2d_twin_hash[MODEL2D_TWIN_HASH];
+static int      model2d_num_twins;
+static int      model2d_paint_box[4];       // the samples painted: i0 j0 i1 j1 (stats)
+#define MODEL2D_MAX_RECTS       256
+static int      model2d_rect[MODEL2D_MAX_RECTS][4];
+static uint8_t  model2d_mask[MODEL2D_VIS_MAX * MODEL2D_VIS_MAX];
+static bool     model2d_keep_hidden;        // etl_hud_models_cache: hidden ones drawn too
 
 typedef struct {
 	int     x0, y0, nx, ny;     // the samples: pixel x0 + i * step, y0 + j * step
@@ -2434,6 +2570,67 @@ typedef struct {
 
 static int model2d_num_edges;
 static bool model2d_edges_full;
+static bool model2d_exact;      // MODEL2D_SCENE_EXACT for this scene
+static bool model2d_has_blend;  // a blended triangle in it
+static uint64_t model2d_us[5];  // etl_hud_models_stats 3: clear, raster, order, paint, runs
+
+/* THE ROW'S SAMPLES INSIDE, AS ONE SPAN (review_day/fixes/head14). The loops of
+   MODEL2D_SCENE_EXACT (the raster, the blended ones', the paint) take each row of a
+   triangle as the span [lo, hi] between its edges - each edge's crossing of the row
+   a straight line in the row number, set up once per triangle - with no test per
+   sample: that test's branch, mispredicted where a row enters and leaves the
+   triangle, and the per-row divisions and end tests that replaced it in head13,
+   were most of the resolve's time (bench/: 334 of 374 us for a HUD head's 660
+   triangles, then 42 ns a row). The same spans in all three loops, so they agree
+   to the sample. */
+typedef struct {
+	float           u[3], v[3];     // an edge's crossing: i = u + v j
+	float           fb[3], fc[3];   // an edge along the row: inside where fb j + fc >= -1e-6
+	signed char     side[3];        // +1 the span starts there, -1 it ends there, 0 along the row
+} model2d_rows_t;
+
+static inline int model2d_floor(float x) { const int i = (int)x; return i - (x < (float)i); }
+static inline int model2d_ceil(float x)  { const int i = (int)x; return i + (x > (float)i); }
+
+// w0 = a0 i st + b0 j st + c0, w1 likewise, w2 = 1 - w0 - w1; inside where all >= -1e-6
+static inline void
+model2d_rows_setup(model2d_rows_t *r, float a0, float b0, float c0, float a1, float b1, float c1, float st)
+{
+	const float A[3] = { a0 * st, a1 * st, -(a0 + a1) * st };
+	const float Bj[3] = { b0 * st, b1 * st, -(b0 + b1) * st };
+	const float Bc[3] = { c0, c1, 1.f - c0 - c1 };
+	for (int k = 0; k < 3; k++) {
+		r->side[k] = A[k] > 1e-12f ? 1 : A[k] < -1e-12f ? -1 : 0;
+		if (r->side[k]) {
+			r->u[k] = (-1e-6f - Bc[k]) / A[k];
+			r->v[k] = -Bj[k] / A[k];
+		} else {
+			r->fb[k] = Bj[k];
+			r->fc[k] = Bc[k];
+		}
+	}
+}
+
+// [*lo, *hi] (the bounding box's on entry) narrowed to row j's span; false: none
+static inline bool
+model2d_rows_span(const model2d_rows_t *r, int j, int *lo, int *hi)
+{
+	float l = (float)*lo, h = (float)*hi;
+	const float fj = (float)j;
+	for (int k = 0; k < 3; k++) {
+		if (r->side[k] > 0)
+			l = max(l, r->u[k] + r->v[k] * fj);
+		else if (r->side[k] < 0)
+			h = min(h, r->u[k] + r->v[k] * fj);
+		else if (r->fb[k] * fj + r->fc[k] < -1e-6f)
+			return false;
+	}
+	if (!(l <= h))
+		return false;
+	*lo = model2d_ceil(l);
+	*hi = model2d_floor(h);
+	return *lo <= *hi;
+}
 
 /* Triangle t over the samples (pixel centres, edges included, either winding),
    in one pass: where it is nearer than the sample's nearest so far it becomes
@@ -2465,24 +2662,131 @@ model2d_raster(const model2d_grid_t *g, int t)
 	const float a0 = (py[1] - py[2]) * inv, b0 = (px[2] - px[1]) * inv, c0 = (px[1] * py[2] - py[1] * px[2]) * inv;
 	const float a1 = (py[2] - py[0]) * inv, b1 = (px[0] - px[2]) * inv, c1 = (px[2] * py[0] - py[2] * px[0]) * inv;
 	const float dz1 = tri->iz[1] - tri->iz[0], dz2 = tri->iz[2] - tri->iz[0];
+	const bool exact = model2d_exact;
+	model2d_rows_t rows;
+	if (exact)
+		model2d_rows_setup(&rows, a0, b0, c0, a1, b1, c1, st);
 	for (int j = j0; j <= j1; j++) {
 		const float sy = j * st;
-		float sx = i0 * st;
+		int r0 = i0, r1 = i1;
+		// (MODEL2D_SCENE_EXACT: the row's span, no test per sample; without it as before)
+		if (exact && !model2d_rows_span(&rows, j, &r0, &r1))
+			continue;
+		float sx = r0 * st;
 		float w0 = a0 * sx + b0 * sy + c0, w1 = a1 * sx + b1 * sy + c1;
 		const float dw0 = a0 * st, dw1 = a1 * st;
 		int *vis = model2d_vis + j * g->nx;
 		float *visz = model2d_visz + j * g->nx;
-		for (int i = i0; i <= i1; i++, w0 += dw0, w1 += dw1) {
-			const float w2 = 1.f - w0 - w1;
-			if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f)
-				continue;
-			// iz = w0 iz0 + w1 iz1 + w2 iz2
-			const float iz = tri->iz[0] + w1 * dz1 + w2 * dz2;
+		int last_other = -1;
+		bool last_nearer = false;
+		// iz = w0 iz0 + w1 iz1 + w2 iz2, a step along the row added to it
+		float iz = tri->iz[0] + w1 * dz1 + (1.f - w0 - w1) * dz2;
+		const float diz = dw1 * dz1 - (dw0 + dw1) * dz2;
+		for (int i = r0; i <= r1; i++, w0 += dw0, w1 += dw1, iz += diz) {
+			if (!exact) {
+				const float w2 = 1.f - w0 - w1;
+				if (w0 < -1e-6f || w1 < -1e-6f || w2 < -1e-6f)
+					continue;
+				iz = tri->iz[0] + w1 * dz1 + w2 * dz2;      // as before
+			}
 			const int other = vis[i];
-			if (other < 0 || iz >= visz[i]) {
+			if (other < 0) {
+				vis[i] = t;
+				visz[i] = iz;
+				continue;
+			}
+			const bool nearer = iz >= visz[i];
+			if (nearer) {
 				vis[i] = t;
 				visz[i] = iz;
 			}
+			// the sample before in this row said the same: nothing new (head14)
+			if (other == last_other && nearer == last_nearer)
+				continue;
+			last_other = other;
+			last_nearer = nearer;
+			if (model2d_stamp[other] == t + 1) {
+				// noted at another sample the other way round: through each other
+				if (model2d_stampdir[other] != nearer)
+					model2d_conflict[t] = model2d_conflict[other] = 1;
+				continue;
+			}
+			model2d_stamp[other] = t + 1;
+			model2d_stampdir[other] = nearer;
+			if (model2d_num_edges >= MODEL2D_MAX_EDGES) {
+				model2d_edges_full = true;
+				continue;
+			}
+			// the farther first
+			model2d_edge_from[model2d_num_edges] = nearer ? other : t;
+			model2d_edge_to[model2d_num_edges] = nearer ? t : other;
+			model2d_num_edges++;
+		}
+	}
+}
+
+/* A blended triangle (MODEL2D_SCENE_BLEND) over the samples the opaque ones left:
+   it hides nothing, so it changes no sample's nearest. Where it lies on or in front
+   of that nearest triangle (a blood skin on the face it was drawn from: the same
+   corners, so the same depth - ET gives it polygonOffset) it is drawn after it,
+   and shown; where something nearer covers it (the helmet's brim over the
+   forehead), before that. One order per pair, as model2d_raster. */
+static void
+model2d_raster_blend(const model2d_grid_t *g, int t)
+{
+	const model2d_tri_t *tri = model2d_tris + t;
+	float px[3], py[3];
+	for (int k = 0; k < 3; k++) {
+		px[k] = tri->x[k] / g->unit - g->x0 - 0.5f;
+		py[k] = tri->y[k] / g->unit - g->y0 - 0.5f;
+	}
+	const float area = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+	if (fabsf(area) < 1e-8f)
+		return;
+	const float inv = 1.f / area, st = (float)g->step;
+	int i0 = (int)ceilf(min(px[0], min(px[1], px[2])) / st), i1 = (int)floorf(max(px[0], max(px[1], px[2])) / st);
+	int j0 = (int)ceilf(min(py[0], min(py[1], py[2])) / st), j1 = (int)floorf(max(py[0], max(py[1], py[2])) / st);
+	i0 = max(i0, 0); j0 = max(j0, 0);
+	i1 = min(i1, g->nx - 1); j1 = min(j1, g->ny - 1);
+	const float a0 = (py[1] - py[2]) * inv, b0 = (px[2] - px[1]) * inv, c0 = (px[1] * py[2] - py[1] * px[2]) * inv;
+	const float a1 = (py[2] - py[0]) * inv, b1 = (px[0] - px[2]) * inv, c1 = (px[2] * py[0] - py[2] * px[0]) * inv;
+	const float dz1 = tri->iz[1] - tri->iz[0], dz2 = tri->iz[2] - tri->iz[0];
+	const bool exact = model2d_exact;
+	model2d_rows_t rows;
+	model2d_rows_setup(&rows, a0, b0, c0, a1, b1, c1, st);
+	for (int j = j0; j <= j1; j++) {
+		const float sy = j * st;
+		int r0 = i0, r1 = i1;
+		if (!model2d_rows_span(&rows, j, &r0, &r1))
+			continue;
+		const float sx = r0 * st;
+		float w0 = a0 * sx + b0 * sy + c0, w1 = a1 * sx + b1 * sy + c1;
+		const float dw0 = a0 * st, dw1 = a1 * st;
+		const int *vis = model2d_vis + j * g->nx;
+		const float *visz = model2d_visz + j * g->nx;
+		int *top0 = model2d_blend_top[0] + j * g->nx, *top1 = model2d_blend_top[1] + j * g->nx;
+		int last_other = -1;
+		bool last_front = false;
+		for (int i = r0; i <= r1; i++, w0 += dw0, w1 += dw1) {
+			const float w2 = 1.f - w0 - w1;
+			const int other = vis[i];
+			const float iz = tri->iz[0] + w1 * dz1 + w2 * dz2;
+			// on it or in front (1/z within 0.1%: the same surface)
+			const bool front = other < 0 || iz >= visz[i] * 0.999f;
+			if (front) {
+				model2d_shown[t] = true;
+				if (exact && other >= 0) {
+					if (top0[i] < 0)
+						top0[i] = t;
+					else if (top1[i] < 0)
+						top1[i] = t;
+				}
+			}
+			// the sample before in this row said the same: nothing new (head14)
+			if (other == last_other && front == last_front)
+				continue;
+			last_other = other;
+			last_front = front;
 			if (other < 0 || model2d_stamp[other] == t + 1)
 				continue;
 			model2d_stamp[other] = t + 1;
@@ -2490,12 +2794,62 @@ model2d_raster(const model2d_grid_t *g, int t)
 				model2d_edges_full = true;
 				continue;
 			}
-			// the farther first
-			const bool nearer = vis[i] == t;
-			model2d_edge_from[model2d_num_edges] = nearer ? other : t;
-			model2d_edge_to[model2d_num_edges] = nearer ? t : other;
+			model2d_edge_from[model2d_num_edges] = front ? other : t;
+			model2d_edge_to[model2d_num_edges] = front ? t : other;
 			model2d_num_edges++;
 		}
+	}
+}
+
+// the samples triangle t's bounding box holds: i0 j0 i1 j1 (empty: i0 > i1 or j0 > j1)
+static void
+model2d_tri_box(const model2d_grid_t *g, int t, int r[4])
+{
+	const model2d_tri_t *tri = model2d_tris + t;
+	float lo_x = 1e30f, hi_x = -1e30f, lo_y = 1e30f, hi_y = -1e30f;
+	for (int k = 0; k < 3; k++) {
+		const float px = tri->x[k] / g->unit - g->x0 - 0.5f, py = tri->y[k] / g->unit - g->y0 - 0.5f;
+		lo_x = min(lo_x, px); hi_x = max(hi_x, px);
+		lo_y = min(lo_y, py); hi_y = max(hi_y, py);
+	}
+	r[0] = max((int)ceilf(lo_x), 0);
+	r[1] = max((int)ceilf(lo_y), 0);
+	r[2] = min((int)floorf(hi_x), g->nx - 1);
+	r[3] = min((int)floorf(hi_y), g->ny - 1);
+}
+
+/* MODEL2D_SCENE_EXACT: triangle t painted over the samples it covers, in the
+   drawing order - what the 2D queue will show at each pixel centre */
+static void
+model2d_raster_paint(const model2d_grid_t *g, int t, const int box[4])
+{
+	const model2d_tri_t *tri = model2d_tris + t;
+	float px[3], py[3];
+	for (int k = 0; k < 3; k++) {
+		px[k] = tri->x[k] / g->unit - g->x0 - 0.5f;
+		py[k] = tri->y[k] / g->unit - g->y0 - 0.5f;
+	}
+	const float area = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+	if (fabsf(area) < 1e-8f)
+		return;
+	const float inv = 1.f / area;
+	int i0 = (int)ceilf(min(px[0], min(px[1], px[2]))), i1 = (int)floorf(max(px[0], max(px[1], px[2])));
+	int j0 = (int)ceilf(min(py[0], min(py[1], py[2]))), j1 = (int)floorf(max(py[0], max(py[1], py[2])));
+	i0 = max(i0, box[0]); j0 = max(j0, box[1]);
+	i1 = min(i1, box[2]); j1 = min(j1, box[3]);
+	if (i0 > i1 || j0 > j1)
+		return;
+	const float a0 = (py[1] - py[2]) * inv, b0 = (px[2] - px[1]) * inv, c0 = (px[1] * py[2] - py[1] * px[2]) * inv;
+	const float a1 = (py[2] - py[0]) * inv, b1 = (px[0] - px[2]) * inv, c1 = (px[2] * py[0] - py[2] * px[0]) * inv;
+	model2d_rows_t rows;
+	model2d_rows_setup(&rows, a0, b0, c0, a1, b1, c1, 1.f);
+	for (int j = j0; j <= j1; j++) {
+		int r0 = i0, r1 = i1;
+		if (!model2d_rows_span(&rows, j, &r0, &r1))
+			continue;
+		int *paint = model2d_paint + j * g->nx;
+		for (int i = r0; i <= r1; i++)
+			paint[i] = t;
 	}
 }
 
@@ -2535,6 +2889,47 @@ model2d_heap_pop(int *n)
 	return top;
 }
 
+static inline uint32_t model2d_tri_hash(const model2d_tri_t *tri)
+{
+	uint32_t a, b;
+	memcpy(&a, &tri->x[0], 4);
+	memcpy(&b, &tri->y[0], 4);
+	return (a * 2654435761u ^ b * 2246822519u) >> 19;     // 13 bits
+}
+
+static void
+model2d_find_twins(int num_tris)
+{
+	model2d_num_twins = 0;
+	for (int k = 0; k < MODEL2D_TWIN_HASH; k++)
+		model2d_twin_hash[k] = -1;
+	for (int t = 0; t < num_tris; t++) {
+		model2d_twin[t] = model2d_twin_of[t] = -1;
+		if (model2d_tris[t].blend)
+			continue;
+		uint32_t h = model2d_tri_hash(model2d_tris + t);
+		while (model2d_twin_hash[h] >= 0)
+			h = (h + 1) & (MODEL2D_TWIN_HASH - 1);
+		model2d_twin_hash[h] = t;
+	}
+	for (int t = 0; t < num_tris; t++) {
+		const model2d_tri_t *tri = model2d_tris + t;
+		if (!tri->blend)
+			continue;
+		for (uint32_t h = model2d_tri_hash(tri); model2d_twin_hash[h] >= 0; h = (h + 1) & (MODEL2D_TWIN_HASH - 1)) {
+			const int o = model2d_twin_hash[h];
+			const model2d_tri_t *ot = model2d_tris + o;
+			if (model2d_twin_of[o] < 0 && !memcmp(ot->x, tri->x, sizeof(tri->x)) && !memcmp(ot->y, tri->y, sizeof(tri->y)) &&
+			    !memcmp(ot->iz, tri->iz, sizeof(tri->iz))) {
+				model2d_twin[t] = o;
+				model2d_twin_of[o] = t;
+				model2d_num_twins++;
+				break;
+			}
+		}
+	}
+}
+
 /* model2d_order[0..num_tris) in painter's order on entry; on return its first
    *count entries are the triangles to draw, in an order that leaves every
    sample's nearest triangle on top */
@@ -2545,6 +2940,7 @@ model2d_resolve(const model2d_grid_t *g, int num_tris, int *count)
 	if (num_tris <= 1 || g->nx <= 0 || g->ny <= 0)
 		return;
 
+	uint64_t tu = Sys_Microseconds(), tn;
 	for (int s = 0; s < g->nx * g->ny; s++)
 		model2d_vis[s] = -1;
 	for (int t = 0; t < num_tris; t++) {
@@ -2552,19 +2948,43 @@ model2d_resolve(const model2d_grid_t *g, int num_tris, int *count)
 		model2d_stamp[t] = 0;
 		model2d_indeg[t] = 0;
 		model2d_done[t] = false;
+		model2d_conflict[t] = 0;
 	}
 	for (int i = 0; i < num_tris; i++)
 		model2d_rank[model2d_order[i]] = i;
 
 	model2d_num_edges = 0;
 	model2d_edges_full = false;
+	tn = Sys_Microseconds(); model2d_us[0] = tn - tu; tu = tn;
 	for (int t = 0; t < num_tris; t++)
-		model2d_raster(g, t);
+		if (!model2d_tris[t].blend)
+			model2d_raster(g, t);
+	model2d_has_blend = false;
+	for (int t = 0; t < num_tris && !model2d_has_blend; t++)
+		model2d_has_blend = model2d_tris[t].blend;
+	if (model2d_has_blend && model2d_exact)
+		for (int s = 0; s < g->nx * g->ny; s++)
+			model2d_blend_top[0][s] = model2d_blend_top[1][s] = -1;
+	if (model2d_has_blend)
+		model2d_find_twins(num_tris);
+	else
+		model2d_num_twins = 0;
+	for (int t = 0; t < num_tris; t++)
+		if (model2d_tris[t].blend && (!model2d_num_twins || model2d_twin[t] < 0))
+			model2d_raster_blend(g, t);
+	tn = Sys_Microseconds(); model2d_us[1] = tn - tu; tu = tn;
 	if (model2d_edges_full)
 		return;     // painter's order, as before
 	for (int s = 0; s < g->nx * g->ny; s++)
 		if (model2d_vis[s] >= 0)
 			model2d_shown[model2d_vis[s]] = true;
+	// a twin out of the sort, shown with its twin
+	if (model2d_num_twins)
+		for (int t = 0; t < num_tris; t++)
+			if (model2d_tris[t].blend && model2d_twin[t] >= 0) {
+				model2d_shown[t] = model2d_shown[model2d_twin[t]];
+				model2d_done[t] = true;
+			}
 
 	// successors, grouped by the triangle drawn first
 	for (int t = 0; t <= num_tris; t++)
@@ -2583,10 +3003,11 @@ model2d_resolve(const model2d_grid_t *g, int num_tris, int *count)
 	// hidden ones are left out only when every pixel had its sample
 	const bool drop_hidden = g->step == 1;
 	int heap_n = 0, out = 0, next_forced = 0;
+	const int to_sort = num_tris - model2d_num_twins;
 	for (int t = 0; t < num_tris; t++)
-		if (model2d_indeg[t] == 0)
+		if (model2d_indeg[t] == 0 && !model2d_done[t])
 			model2d_heap_push(&heap_n, t);
-	while (out < num_tris) {
+	while (out < to_sort) {
 		int t;
 		if (heap_n > 0) {
 			t = model2d_heap_pop(&heap_n);
@@ -2608,30 +3029,328 @@ model2d_resolve(const model2d_grid_t *g, int num_tris, int *count)
 				model2d_heap_push(&heap_n, u);
 		}
 	}
-	int n = 0;
+	for (int t = 0; t < num_tris; t++)
+		model2d_place[t] = -1;
 	for (int i = 0; i < out; i++)
-		if (!drop_hidden || model2d_shown[model2d_sorted[i]])
-			model2d_order[n++] = model2d_sorted[i];
+		model2d_place[model2d_sorted[i]] = i;
+	if (model2d_num_twins)
+		for (int t = 0; t < num_tris; t++)
+			if (model2d_tris[t].blend && model2d_twin[t] >= 0)
+				model2d_place[t] = model2d_place[model2d_twin[t]];
+	/* An order pair the drawing order broke (a cycle: triangles through each
+	   other), between two hiding triangles: both marked, as those met both ways
+	   round in model2d_raster. */
+	for (int e = 0; e < model2d_num_edges; e++) {
+		const int f = model2d_edge_from[e], to = model2d_edge_to[e];
+		if (!model2d_tris[f].blend && !model2d_tris[to].blend && model2d_place[f] > model2d_place[to])
+			model2d_conflict[f] = model2d_conflict[to] = 1;
+	}
+	/* KEPT, THOUGH HIDDEN (etl_hud_models_cache; review_day/fixes/head14): an order
+	   used again for a few frames is drawn with triangles that have moved a little
+	   since, and one hidden when it was resolved may by then show at the edge of
+	   what hid it. So a hidden triangle that was seen at a sample and whose place
+	   keeps all its pairs is drawn as well (under what hides it). */
+	int n = 0;
+	for (int i = 0; i < out; i++) {
+		const int t = model2d_sorted[i];
+		bool draw_it = !drop_hidden || model2d_shown[t];
+		if (!draw_it && model2d_keep_hidden && model2d_succ_start[t + 1] > model2d_succ_start[t] && !model2d_conflict[t]) {
+			draw_it = true;
+			for (int k = model2d_succ_start[t]; k < model2d_succ_start[t + 1] && draw_it; k++)
+				draw_it = model2d_place[model2d_succ[k]] > i;
+		}
+		if (draw_it) {
+			model2d_order[n++] = t;
+			if (model2d_num_twins && !model2d_tris[t].blend && model2d_twin_of[t] >= 0)
+				model2d_order[n++] = model2d_twin_of[t];
+		}
+	}
 	*count = n;
+
+	/* EXACT TO THE PIXEL (MODEL2D_SCENE_EXACT; review_day/fixes/head13). One order
+	   per pair of triangles cannot be right on both sides of a line where two
+	   triangles pass through each other: the HUD head's "look up" idle (head.md3
+	   frames 80-106) tips the forehead into the helmet's brim, and the forehead
+	   showed over the brim in steps, triangle by triangle - GL1's depth buffer
+	   cuts it along the line where they meet, the brim whole. So the order is
+	   played over the samples once more (what the queue will leave on top of
+	   each pixel centre), and every run of pixels in a row where that is not the
+	   nearest triangle is noted: the nearest one is drawn again there, cut to
+	   those pixels (model2d_emit_runs), as a depth test would leave it, and the
+	   blended triangles shown there after it (head14: the blood was wiped there).
+	   Only where every pixel has its sample.
+	   ONLY WHERE IT CAN BE WRONG (head14): a farther triangle can end on top of a
+	   sample only if a triangle there was met both ways round or had an order
+	   pair broken (model2d_conflict: every other pair on the sample is kept, and
+	   they chain the sample's triangles up to its nearest). So the order is
+	   played over the box of the marked triangles only - none marked: none. */
+	model2d_num_patches = 0;
+	model2d_num_overs = 0;
+	model2d_patch_px = 0;
+	model2d_patches_full = false;
+	model2d_paint_box[0] = model2d_paint_box[1] = 0;
+	model2d_paint_box[2] = model2d_paint_box[3] = -1;
+	tn = Sys_Microseconds(); model2d_us[2] = tn - tu; tu = tn;
+	model2d_us[3] = model2d_us[4] = 0;
+	if (!model2d_exact || g->step != 1 || g->unit != 1.f)
+		return;
+	/* the marked triangles' boxes (they gather at a few places: the temples
+	   where the helmet's liner meets the face, the eyes in their lids, the brim
+	   in the "look up" idle), their union's box, and a mask of them in it */
+	int box[4] = { g->nx, g->ny, -1, -1 }, num_rects = 0;
+	for (int t = 0; t < num_tris; t++) {
+		if (!model2d_conflict[t] || model2d_tris[t].blend)
+			continue;
+		int r[4];
+		model2d_tri_box(g, t, r);
+		if (r[0] > r[2] || r[1] > r[3])
+			continue;
+		if (num_rects < MODEL2D_MAX_RECTS)
+			memcpy(model2d_rect[num_rects], r, sizeof(r));
+		num_rects++;
+		box[0] = min(box[0], r[0]);
+		box[1] = min(box[1], r[1]);
+		box[2] = max(box[2], r[2]);
+		box[3] = max(box[3], r[3]);
+	}
+	memcpy(model2d_paint_box, box, sizeof(box));
+	if (box[0] > box[2] || box[1] > box[3])
+		return;
+	const bool masked = num_rects <= MODEL2D_MAX_RECTS;
+	for (int j = box[1]; j <= box[3]; j++) {
+		for (int i = box[0]; i <= box[2]; i++)
+			model2d_paint[j * g->nx + i] = -1;
+		memset(model2d_mask + j * g->nx + box[0], !masked, box[2] - box[0] + 1);
+	}
+	if (masked)
+		for (int k = 0; k < num_rects; k++)
+			for (int j = model2d_rect[k][1]; j <= model2d_rect[k][3]; j++)
+				memset(model2d_mask + j * g->nx + model2d_rect[k][0], 1, model2d_rect[k][2] - model2d_rect[k][0] + 1);
+	for (int i = 0; i < n; i++) {
+		const int t = model2d_order[i];
+		if (model2d_tris[t].blend)
+			continue;
+		// only one that reaches a marked box
+		if (masked) {
+			int r[4], k;
+			model2d_tri_box(g, t, r);
+			for (k = 0; k < num_rects; k++)
+				if (r[0] <= model2d_rect[k][2] && r[2] >= model2d_rect[k][0] && r[1] <= model2d_rect[k][3] && r[3] >= model2d_rect[k][1])
+					break;
+			if (k == num_rects)
+				continue;
+		}
+		model2d_raster_paint(g, t, box);
+	}
+	tn = Sys_Microseconds(); model2d_us[3] = tn - tu; tu = tn;
+	for (int j = box[1]; j <= box[3]; j++) {
+		const int *vis = model2d_vis + j * g->nx, *paint = model2d_paint + j * g->nx;
+		const uint8_t *mask = model2d_mask + j * g->nx;
+		for (int i = box[0]; i <= box[2]; ) {
+			const int want = vis[i];
+			if (want < 0 || paint[i] == want || !mask[i]) {
+				i++;
+				continue;
+			}
+			int e = i + 1;
+			while (e <= box[2] && vis[e] == want && paint[e] != want && mask[e])
+				e++;
+			if (model2d_num_patches >= MODEL2D_MAX_PATCHES) {
+				model2d_patches_full = true;
+				goto runs_done;
+			}
+			model2d_patch[model2d_num_patches].tri = want;
+			model2d_patch[model2d_num_patches].row = j;
+			model2d_patch[model2d_num_patches].i0 = i;
+			model2d_patch[model2d_num_patches].i1 = e;
+			model2d_num_patches++;
+			model2d_patch_px += e - i;
+			// the blended ones shown on it there, in their drawing order: its twin
+			if (model2d_num_twins && model2d_twin_of[want] >= 0 && model2d_num_overs < MODEL2D_MAX_OVERS) {
+				model2d_run_t *o = model2d_over + model2d_num_overs++;
+				o->tri = model2d_twin_of[want];
+				o->row = j;
+				o->i0 = i;
+				o->i1 = e;
+			}
+			// and the others
+			if (model2d_has_blend) {
+				const int first = model2d_num_overs;
+				for (int layer = 0; layer < 2; layer++) {
+					const int *top = model2d_blend_top[layer] + j * g->nx;
+					for (int a = i; a < e; ) {
+						const int b = top[a];
+						if (b < 0) {
+							a++;
+							continue;
+						}
+						int z = a + 1;
+						while (z < e && top[z] == b)
+							z++;
+						if (model2d_num_overs < MODEL2D_MAX_OVERS) {
+							model2d_run_t *o = model2d_over + model2d_num_overs++;
+							o->tri = b;
+							o->row = j;
+							o->i0 = a;
+							o->i1 = z;
+							// insertion by place: a few runs per patch
+							for (int q = model2d_num_overs - 1; q > first && model2d_place[model2d_over[q - 1].tri] > model2d_place[o->tri]; q--) {
+								const model2d_run_t tmp = model2d_over[q - 1];
+								model2d_over[q - 1] = model2d_over[q];
+								model2d_over[q] = tmp;
+								o = model2d_over + q - 1;
+							}
+						}
+						a = z;
+					}
+				}
+			}
+			i = e;
+		}
+	}
+runs_done:
+	model2d_us[4] = Sys_Microseconds() - tu;
 }
+
+/* etl_hud_models_stats 4 (review_day/fixes/head14): how many samples a drawing
+   order with its patches leaves with another triangle on top than the nearest one
+   in model2d_vis (this frame's, freshly resolved) - the opaque triangles painted
+   in that order over every sample, then each patch's triangle where it covers the
+   sample. A check only: as slow as a resolve. */
+static bool
+model2d_covers(const model2d_grid_t *g, int t, int i, int j)
+{
+	const model2d_tri_t *tri = model2d_tris + t;
+	float px[3], py[3];
+	for (int k = 0; k < 3; k++) {
+		px[k] = tri->x[k] / g->unit - g->x0 - 0.5f;
+		py[k] = tri->y[k] / g->unit - g->y0 - 0.5f;
+	}
+	const float area = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+	if (fabsf(area) < 1e-8f)
+		return false;
+	const float inv = 1.f / area, x = (float)i, y = (float)j;
+	const float w0 = ((py[1] - py[2]) * x + (px[2] - px[1]) * y + (px[1] * py[2] - py[1] * px[2])) * inv;
+	const float w1 = ((py[2] - py[0]) * x + (px[0] - px[2]) * y + (px[2] * py[0] - py[2] * px[0])) * inv;
+	return w0 >= -1e-6f && w1 >= -1e-6f && 1.f - w0 - w1 >= -1e-6f;
+}
+
+static int
+model2d_check(const model2d_grid_t *g, const int *order, int count, const model2d_run_t *patches, int num_patches)
+{
+	if (g->step != 1)
+		return -1;
+	const int box[4] = { 0, 0, g->nx - 1, g->ny - 1 };
+	for (int s = 0; s < g->nx * g->ny; s++)
+		model2d_paint[s] = -1;
+	for (int k = 0; k < count; k++)
+		if (!model2d_tris[order[k]].blend)
+			model2d_raster_paint(g, order[k], box);
+	for (int k = 0; k < num_patches; k++)
+		for (int i = patches[k].i0; i < patches[k].i1; i++)
+			if (model2d_covers(g, patches[k].tri, i, patches[k].row))
+				model2d_paint[patches[k].row * g->nx + i] = patches[k].tri;
+	int wrong = 0;
+	for (int s = 0; s < g->nx * g->ny; s++)
+		wrong += model2d_paint[s] != model2d_vis[s];
+	return wrong;
+}
+
+// runs of pixels in rows (model2d_resolve's patches, the blended ones over them),
+// each its triangle cut to those pixels
+static void
+model2d_emit_runs(const model2d_grid_t *g, const model2d_run_t *runs, int num)
+{
+	const bool had_clip = clip_enable;
+	const clipRect_t saved = clip_rect;
+	for (int k = 0; k < num; k++) {
+		clipRect_t r;
+		r.left = g->x0 + runs[k].i0;
+		r.right = g->x0 + runs[k].i1;
+		r.top = g->y0 + runs[k].row;
+		r.bottom = r.top + 1;
+		if (had_clip) {
+			r.left = max(r.left, saved.left);
+			r.right = min(r.right, saved.right);
+			r.top = max(r.top, saved.top);
+			r.bottom = min(r.bottom, saved.bottom);
+			if (r.left >= r.right || r.top >= r.bottom)
+				continue;
+		}
+		clip_rect = r;
+		clip_enable = true;
+		enqueue_triangle_clipped(model2d_tris + runs[k].tri);
+	}
+	clip_rect = saved;
+	clip_enable = had_clip;
+}
+
+/* WHAT WAS RESOLVED, KEPT (etl_hud_models_cache; review_day/fixes/head14). The
+   HUD head costs ~1-2 ms of main-thread CPU a frame to resolve at 1080p (review
+   of head13), and four times the samples at 4K, while from one frame to the next
+   its corners move by a fraction of a pixel (an idle animation at 10 frames a
+   second, the view fixed). Kept per scene box: the key (models, skins, flags, the
+   sample grid, the clip), the triangles' ids and corners when resolved, and the
+   result (order, patches, blended runs over them). Used again while the key and
+   the ids are the same and no corner has moved more than etl_hud_models_cache
+   pixels; drawn with this frame's triangles. */
+#define MODEL2D_CACHE_SLOTS     2
+#define MODEL2D_CACHE_ENTS      16
+typedef struct {
+	int             num_ents, flags, regseq;
+	struct { qhandle_t model, skin; int flags; } ents[MODEL2D_CACHE_ENTS];
+	int             x0, y0, nx, ny, step;
+	float           unit;
+	int             clip, clip_l, clip_r, clip_t, clip_b;
+} model2d_key_t;
+
+typedef struct {
+	bool            valid, edges_full;
+	unsigned        used;
+	float           last_drift;     // the last frame's drift from what was resolved
+	model2d_key_t   key;
+	int             num_tris, count, num_patches, num_overs, patch_px;
+	uint32_t        ids[MODEL2D_MAX_TRIS];
+	float           xy[MODEL2D_MAX_TRIS][6];
+	int             order[MODEL2D_MAX_TRIS];
+	model2d_run_t   patches[MODEL2D_MAX_PATCHES], overs[MODEL2D_MAX_OVERS];
+} model2d_cache_t;
+
+static model2d_cache_t  model2d_cache[MODEL2D_CACHE_SLOTS];
+static unsigned         model2d_cache_clock;
+/* A triangle turning to face the camera, or away, at an outline changes the list
+   from one frame to the next (in most frames). Both lists are in id order, so they
+   are matched one to one (model2d_cache_map: the kept one's -> this frame's, -1
+   gone). One that has turned away is left out of the kept order; one that has
+   just turned to face the camera is still edge-on - at most MODEL2D_CACHE_NEW of
+   them, each under MODEL2D_CACHE_NEW_AREA pixels - and is drawn first, under the
+   rest. More, or larger: resolved again. */
+#define MODEL2D_CACHE_NEW       64
+#define MODEL2D_CACHE_NEW_AREA  2.0f
+static int              model2d_cache_map[MODEL2D_MAX_TRIS];
+static int              model2d_cache_new[MODEL2D_CACHE_NEW];
 
 bool
 R_DrawModelScene2D_RTX(float x, float y, float w, float h, float fov_x, float fov_y,
                        const entity_t *ents, int num_ents, int flags)
 {
 	const int light = (flags & MODEL2D_SCENE_ET_LIGHT) ? MODEL2D_LIGHT_ET : MODEL2D_LIGHT_Q3;
+	const uint64_t t0 = Sys_Microseconds();
 	int num_tris = 0;
 	bool any = false;
 	for (int e = 0; e < num_ents; e++) {
-		const int n = model2d_collect(x, y, w, h, fov_x, fov_y, ents + e, light, num_tris);
+		const int n = model2d_collect(x, y, w, h, fov_x, fov_y, ents + e, light, num_tris,
+		                              (flags & MODEL2D_SCENE_BLEND) != 0, (flags & MODEL2D_SCENE_EXACT) != 0);
 		if (n < 0)
 			continue;
 		any = true;
+		for (int t = num_tris; t < n; t++)
+			model2d_tris[t].id |= (uint32_t)(e & 255) << 24;
 		num_tris = n;
 	}
 	if (!any || draw.alpha_scale == 0.f || num_tris == 0)
 		return any;
-	qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
+	// (painter's order, model2d_resolve's start: sorted below where resolved)
 
 	// the samples: the scene's box (and the clip rectangle), in pixels
 	model2d_grid_t g;
@@ -2652,9 +3371,206 @@ R_DrawModelScene2D_RTX(float x, float y, float w, float h, float fov_x, float fo
 	g.nx = pw > 0 ? (pw + g.step - 1) / g.step : 0;
 	g.ny = ph > 0 ? (ph + g.step - 1) / g.step : 0;
 
+	/* EXACT NOT POSSIBLE: a sample every few pixels (a box over 512 pixels) or a 2D
+	   scale - said once (review of head13: it did nothing, silently) */
+	if ((flags & MODEL2D_SCENE_EXACT) && (g.step != 1 || g.unit != 1.f)) {
+		static bool warned;
+		if (!warned) {
+			warned = true;
+			Com_WPrintf("R_DrawModelScene2D: exact pixels skipped (box %d x %d px, a sample every %d px, 2D scale %.2f): "
+			            "drawing order only (said once)\n", pw, ph, g.step, g.unit);
+		}
+	}
+
+	// the kept result (etl_hud_models_cache)
+	const float keep_px = cvar_etl_hud_models_cache ? cvar_etl_hud_models_cache->value : 0.f;
+	model2d_cache_t *c = NULL;
+	bool hit = false;
+	int num_new = 0, num_gone = 0;
+	float drift = -1.f;
+	model2d_keep_hidden = keep_px > 0.f;
+	if (keep_px > 0.f && num_ents <= MODEL2D_CACHE_ENTS) {
+		model2d_key_t key;
+		memset(&key, 0, sizeof(key));
+		key.num_ents = num_ents;
+		key.flags = flags;
+		key.regseq = registration_sequence;
+		for (int e = 0; e < num_ents; e++) {
+			key.ents[e].model = ents[e].model;
+			key.ents[e].skin = ents[e].skin;
+			key.ents[e].flags = ents[e].flags;
+		}
+		key.x0 = g.x0; key.y0 = g.y0; key.nx = g.nx; key.ny = g.ny; key.step = g.step; key.unit = g.unit;
+		key.clip = clip_enable;
+		if (clip_enable) {
+			key.clip_l = clip_rect.left; key.clip_r = clip_rect.right;
+			key.clip_t = clip_rect.top; key.clip_b = clip_rect.bottom;
+		}
+		for (int k = 0; k < MODEL2D_CACHE_SLOTS && !c; k++)
+			if (model2d_cache[k].valid && !memcmp(&model2d_cache[k].key, &key, sizeof(key)))
+				c = &model2d_cache[k];
+		if (!c) {
+			c = &model2d_cache[0];
+			for (int k = 1; k < MODEL2D_CACHE_SLOTS; k++)
+				if (!model2d_cache[k].valid || model2d_cache[k].used < c->used)
+					c = &model2d_cache[k];
+			c->valid = false;
+			c->key = key;
+		}
+		c->used = ++model2d_cache_clock;
+		if (c->valid) {
+			const float area_max = MODEL2D_CACHE_NEW_AREA * 2.f * g.unit * g.unit;
+			int i = 0, j = 0;
+			float d = 0.f;
+			bool ok = true;
+			num_new = num_gone = 0;
+			while (ok && (i < c->num_tris || j < num_tris)) {
+				if (j == num_tris || (i < c->num_tris && c->ids[i] < model2d_tris[j].id)) {
+					model2d_cache_map[i++] = -1;
+					num_gone++;
+				} else if (i == c->num_tris || model2d_tris[j].id < c->ids[i]) {
+					const model2d_tri_t *tri = model2d_tris + j;
+					const float a2 = fabsf((tri->x[1] - tri->x[0]) * (tri->y[2] - tri->y[0]) - (tri->y[1] - tri->y[0]) * (tri->x[2] - tri->x[0]));
+					if (num_new >= MODEL2D_CACHE_NEW || a2 > area_max)
+						ok = false;
+					else
+						model2d_cache_new[num_new++] = j++;
+				} else {
+					const model2d_tri_t *tri = model2d_tris + j;
+					const float *o = c->xy[i];
+					for (int k = 0; k < 3; k++)
+						d = max(d, max(fabsf(tri->x[k] - o[k]), fabsf(tri->y[k] - o[3 + k])));
+					model2d_cache_map[i++] = j++;
+				}
+			}
+			/* SETTLED: the head has stopped (an animation's last frame held, the
+			   limbo panel's still head) where it is not what was resolved - resolved
+			   once more, so a head that stands still is exact (review_day/fixes/
+			   head14: kept, a held pose showed the order of a few frames before for
+			   as long as it was held) */
+			if (ok) {
+				drift = d / g.unit;
+				hit = drift <= keep_px && !(drift > 0.01f && fabsf(drift - c->last_drift) < 1e-4f);
+			}
+			c->last_drift = hit ? drift : 0.f;
+		}
+	}
+
+	const uint64_t t1 = Sys_Microseconds();
 	int count = num_tris;
-	model2d_resolve(&g, num_tris, &count);
+	model2d_num_edges = 0;
+	model2d_edges_full = false;
+	model2d_num_patches = 0;
+	model2d_num_overs = 0;
+	model2d_patch_px = 0;
+	model2d_patches_full = false;
+	model2d_exact = (flags & MODEL2D_SCENE_EXACT) != 0;
+	model2d_paint_box[0] = model2d_paint_box[1] = 0;
+	model2d_paint_box[2] = model2d_paint_box[3] = -1;
+	static int painter[MODEL2D_MAX_TRIS];
+	const bool check = cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 3;
+	if (!hit || check)
+		qsort(model2d_order, num_tris, sizeof(model2d_order[0]), model2d_cmp);
+	if (check)
+		memcpy(painter, model2d_order, sizeof(int) * num_tris);
+	if (hit) {
+		count = 0;
+		for (int k = 0; k < num_new; k++)
+			model2d_order[count++] = model2d_cache_new[k];
+		for (int k = 0; k < c->count; k++)
+			if (model2d_cache_map[c->order[k]] >= 0)
+				model2d_order[count++] = model2d_cache_map[c->order[k]];
+		model2d_edges_full = c->edges_full;
+		for (int k = 0; k < c->num_patches; k++)
+			if (model2d_cache_map[c->patches[k].tri] >= 0) {
+				model2d_patch[model2d_num_patches] = c->patches[k];
+				model2d_patch[model2d_num_patches++].tri = model2d_cache_map[c->patches[k].tri];
+			}
+		for (int k = 0; k < c->num_overs; k++)
+			if (model2d_cache_map[c->overs[k].tri] >= 0) {
+				model2d_over[model2d_num_overs] = c->overs[k];
+				model2d_over[model2d_num_overs++].tri = model2d_cache_map[c->overs[k].tri];
+			}
+		model2d_patch_px = c->patch_px;
+	} else {
+		model2d_resolve(&g, num_tris, &count);
+		if (c) {
+			c->valid = true;
+			c->last_drift = 0.f;
+			c->num_tris = num_tris;
+			for (int t = 0; t < num_tris; t++) {
+				const model2d_tri_t *tri = model2d_tris + t;
+				c->ids[t] = tri->id;
+				for (int k = 0; k < 3; k++) {
+					c->xy[t][k] = tri->x[k];
+					c->xy[t][3 + k] = tri->y[k];
+				}
+			}
+			c->count = count;
+			memcpy(c->order, model2d_order, sizeof(int) * count);
+			c->edges_full = model2d_edges_full;
+			c->num_patches = model2d_num_patches;
+			memcpy(c->patches, model2d_patch, sizeof(model2d_run_t) * model2d_num_patches);
+			c->num_overs = model2d_num_overs;
+			memcpy(c->overs, model2d_over, sizeof(model2d_run_t) * model2d_num_overs);
+			c->patch_px = model2d_patch_px;
+		}
+	}
+	const uint64_t t2 = Sys_Microseconds();
+	int wrong = -2;
+	if (check && !model2d_edges_full) {
+		// what will be drawn, kept aside; a fresh resolve for the truth; restored
+		static int s_order[MODEL2D_MAX_TRIS];
+		static model2d_run_t s_patch[MODEL2D_MAX_PATCHES], s_over[MODEL2D_MAX_OVERS];
+		const int s_count = count, s_np = model2d_num_patches, s_no = model2d_num_overs, s_px = model2d_patch_px;
+		memcpy(s_order, model2d_order, sizeof(int) * count);
+		memcpy(s_patch, model2d_patch, sizeof(model2d_run_t) * s_np);
+		memcpy(s_over, model2d_over, sizeof(model2d_run_t) * s_no);
+		memcpy(model2d_order, painter, sizeof(int) * num_tris);
+		int fresh = num_tris;
+		model2d_resolve(&g, num_tris, &fresh);
+		if (!model2d_edges_full)
+			wrong = model2d_check(&g, s_order, s_count, s_patch, s_np);
+		memcpy(model2d_order, s_order, sizeof(int) * s_count);
+		memcpy(model2d_patch, s_patch, sizeof(model2d_run_t) * s_np);
+		memcpy(model2d_over, s_over, sizeof(model2d_run_t) * s_no);
+		count = s_count;
+		model2d_num_patches = s_np;
+		model2d_num_overs = s_no;
+		model2d_patch_px = s_px;
+		model2d_edges_full = hit ? c->edges_full : model2d_edges_full;
+	}
+	const int queued = num_stretch_pics;
 	model2d_emit(count);
+	if (!model2d_edges_full) {
+		model2d_emit_runs(&g, model2d_patch, model2d_num_patches);
+		model2d_emit_runs(&g, model2d_over, model2d_num_overs);
+	}
+	const uint64_t t3 = Sys_Microseconds();
+	/* MORE ORDER PAIRS THAN THERE IS ROOM FOR: the scene falls back to painter's
+	   order (the helmet's liner over the face again). Said, at most every 5 s
+	   (review of combo, M4: it was silent). */
+	if (model2d_edges_full && !hit) {
+		static unsigned last_warn;
+		const unsigned now = Sys_Milliseconds();
+		if (!last_warn || now - last_warn > 5000) {
+			last_warn = now;
+			Com_WPrintf("R_DrawModelScene2D: more than %d order pairs (%d triangles, %d x %d samples, step %d): drawn in painter's order\n",
+			            MODEL2D_MAX_EDGES, num_tris, g.nx, g.ny, g.step);
+		}
+	}
+	if (cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 0)
+		Com_Printf("model2d scene: box %.0f %.0f %.0f %.0f, %d models, %d tris, %d drawn, %d quads, grid %d x %d step %d, "
+		           "%d pairs%s, %d patches %d px%s %d over, paint %d x %d, %s drift %.2f new %d gone %d, wrong %d, us collect %u resolve %u emit %u\n",
+		           x, y, w, h, num_ents, num_tris, count, num_stretch_pics - queued, g.nx, g.ny, g.step,
+		           hit ? 0 : model2d_num_edges, model2d_edges_full ? " (FULL)" : "",
+		           model2d_num_patches, model2d_patch_px, model2d_patches_full ? " (FULL)" : "", model2d_num_overs,
+		           hit ? 0 : max(model2d_paint_box[2] - model2d_paint_box[0] + 1, 0), hit ? 0 : max(model2d_paint_box[3] - model2d_paint_box[1] + 1, 0),
+		           !c ? "nocache" : hit ? "hit" : "miss", drift, num_new, num_gone, wrong,
+		           (unsigned)(t1 - t0), (unsigned)(t2 - t1), (unsigned)(t3 - t2));
+	if (cvar_etl_hud_models_stats && cvar_etl_hud_models_stats->integer > 2 && !hit)
+		Com_Printf("model2d resolve us: clear %u raster %u order %u paint %u runs %u\n", (unsigned)model2d_us[0],
+		           (unsigned)model2d_us[1], (unsigned)model2d_us[2], (unsigned)model2d_us[3], (unsigned)model2d_us[4]);
 	return true;
 }
 
