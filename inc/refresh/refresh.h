@@ -148,6 +148,11 @@ typedef struct r_quad_s {
 // (rgba) by its picture's alpha (times `alpha`), not by the picture's colour:
 // a Doom 3 monster's blood pool (client/doom3.c THE BLOODY MELT)
 #define R_QUAD_STAIN    128
+// R_QUAD_SOFT_ADD (with DECAL_ADD): Enemy Territory's soft add, blendFunc GL_ONE (or GL_SRC_ALPHA, with
+// R_QUAD_SRC_ALPHA) GL_ONE_MINUS_SRC_COLOR - the flamethrower's fire - laid in the game's numbers as the game
+// lays it, its picture + (1 - its picture) x what is behind (client etl.c etl_fx_soft_add; gl1_19)
+#define R_QUAD_SOFT_ADD 256
+#define R_QUAD_SRC_ALPHA 512
 
 #define DLIGHT_CUTOFF       64
 
@@ -1009,6 +1014,12 @@ extern bool    (*R_IsHDR)(void);
 // into a latency reduction rather than just a frame limiter. NULL on renderers that
 // do not implement it.
 extern void    (*R_LatencySleep)(void);
+
+// pt_wait_gpu_before_input 1 (lat19; default 0): waits for the previous frame's GPU
+// work to finish, called right after R_LatencySleep and so before input is read -
+// the CPU never starts a frame while the GPU still works on the one before it.
+// NULL on renderers that do not implement it.
+extern void    (*R_WaitGpuBeforeInput)(void);
 
 // Sound off the walls, traced on the GPU for client/sound/steamaudio.c: one
 // run of Steam Audio's reflection simulation, and the ways round corners

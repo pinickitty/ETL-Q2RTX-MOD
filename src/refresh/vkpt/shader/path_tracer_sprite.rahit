@@ -41,7 +41,13 @@ void main()
 	
 	// a darkening decal: a multiply of what is behind (pt_decal_filter)
 	// a Doom 3 added particle: summed in the display's values (pt_d3_glow)
-	if (transparency.a < -1.5)
+	if (transparency.a < -2.5)
+	{
+		// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
+		update_payload_etsoft(ray_payload, transparency.rgb);
+		update_payload_dominant(ray_payload, clamp(1.0 - exp(-max(transparency.r, max(transparency.g, transparency.b))), 1e-3, 1.0), gl_HitTEXT, 0u);
+	}
+	else if (transparency.a < -1.5)
 	{
 		update_payload_d3glow(ray_payload, transparency.rgb);
 		update_payload_dominant(ray_payload, clamp(0.05 * luminance(transparency.rgb), 1e-3, 1.0), gl_HitTEXT, 0u);

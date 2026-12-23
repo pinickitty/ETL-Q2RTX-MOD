@@ -1404,6 +1404,7 @@ bool vkpt_taa_folded(void);
 // frame's two waits in microseconds - its fence, and the presentation - with the
 // presentation's name and image count for the report
 bool vkpt_present_stats_enabled(void);
+void R_WaitGpuBeforeInput_RTX(void);   // pt_wait_gpu_before_input (lat19), main.c
 void vkpt_present_stats_frame(uint64_t fence_us, uint64_t present_wait_us, const char *mode, uint32_t images);
 // the FG debug tools (pt_dlss_fg_compare, pt_dlss_fg_dump; main.c) for the D3D12
 // renderer: whether either is on, and the tools over `read` - RGBA16F texels of a

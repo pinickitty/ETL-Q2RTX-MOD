@@ -473,6 +473,7 @@ void R_RegisterFunctionsD3D12(void)
 
     R_IsHDR = R_IsHDR_D3D12;
     R_LatencySleep = d3d12_reflex_sleep;
+    R_WaitGpuBeforeInput = NULL;    // vkpt only (lat19)
     R_SoundTrace = d3d12_sound_trace;
     // NVIDIA Flow's is vkpt's flow.c: d3d12_frontend_register_functions
     R_FlowEmit = NULL;

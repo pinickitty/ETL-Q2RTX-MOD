@@ -282,6 +282,7 @@ SET(SRC_COMMON
 	common/error.c
 	common/field.c
 	common/fifo.c
+	common/latstats.c
 	common/files.c
 	common/math.c
 	common/mdfour.c

@@ -114,6 +114,35 @@ void update_payload_d3glow(inout RayPayloadEffects rp, vec3 shown)
 	rp.d3_glow = packHalf4x16(sum);
 }
 
+/* (gl1_19) one more Enemy Territory soft add (pt_logic_sprite, etl_fx_soft_add): its
+   -ln(1 - s) summed in the same place, .w 1 marking the sum as ET's (Doom 3's never
+   share a map with it) */
+void update_payload_etsoft(inout RayPayloadEffects rp, vec3 v)
+{
+	vec4 sum = unpackHalf4x16(rp.d3_glow);
+	sum.rgb = min(sum.rgb + max(v, vec3(0)), vec3(64.0));
+	sum.w = 1.0;
+	rp.d3_glow = packHalf4x16(sum);
+}
+
+/* ... and the stack as the game's screen has it: S = 1 - (1 - s1)(1 - s2).. channel
+   by channel, laid as S + (1 - S) x behind in the numbers of full light - here the
+   colour S / a at the alpha a = S's brightest channel (one alpha a pixel): exact
+   where the stack is white or one card is grey, the behind dimmed by the brightest
+   channel at a coloured fringe. In front of the other effects (the fire is nearest
+   the eye). */
+vec4 et_soft_layer(in RayPayloadEffects rp)
+{
+	vec4 g = unpackHalf4x16(rp.d3_glow);
+	if (g.w < 0.5 || global_ubo.pt_maxlight <= 0.0)
+		return vec4(0);
+	vec3 S = clamp(vec3(1.0) - exp(-max(g.rgb, vec3(0))), vec3(0), vec3(1));
+	float a = max(S.r, max(S.g, S.b));
+	if (a <= 1.0 / 512.0)
+		return vec4(0);
+	return vec4(srgb_to_linear(S / a) * global_ubo.pt_maxlight * a, a);
+}
+
 /* Doom 3's added particles as Doom 3's screen had them: their sum in the
    display's values, clipped at 1 (four dim orange fire puffs saturate red: a
    solid orange-yellow core, dim fringes), and then the light the exposure
@@ -122,8 +151,9 @@ void update_payload_d3glow(inout RayPayloadEffects rp, vec3 shown)
    pt_d3_glow. Not fogged: they glow through it. */
 vec3 d3_glow_radiance(in RayPayloadEffects rp)
 {
-	vec3 g = unpackHalf4x16(rp.d3_glow).rgb;
-	if (max(g.r, max(g.g, g.b)) <= 0.0 || global_ubo.pt_d3_glow <= 0.0)
+	vec4 g4 = unpackHalf4x16(rp.d3_glow);
+	vec3 g = g4.rgb;
+	if (max(g.r, max(g.g, g.b)) <= 0.0 || global_ubo.pt_d3_glow <= 0.0 || g4.w > 0.5)
 		return vec3(0);
 	vec3 shown = pow(clamp(g, vec3(0), vec3(1)), vec3(2.2));
 	float lum_shown = luminance(shown);
@@ -138,6 +168,9 @@ vec4 get_payload_transparency(in RayPayloadEffects rp)
 {
 	vec4 t = unpackHalf4x16(rp.transparency);
 	t.rgb += d3_glow_radiance(rp);
+	vec4 et = et_soft_layer(rp);
+	if (et.a > 0.0)
+		t = alpha_blend_premultiplied(et, t);
 	return t;
 }
 
@@ -161,6 +194,9 @@ vec4 get_payload_transparency_with_fog(in RayPayloadEffects rp, float t_max)
 	blend_fogs(rp, 0, current_dist, accumulator);
 
 	accumulator.rgb += d3_glow_radiance(rp);
+	vec4 et = et_soft_layer(rp);
+	if (et.a > 0.0)
+		accumulator = alpha_blend_premultiplied(et, accumulator);
 	return accumulator;
 }
 

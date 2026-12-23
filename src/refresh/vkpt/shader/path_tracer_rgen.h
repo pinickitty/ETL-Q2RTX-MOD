@@ -796,8 +796,15 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 
 			case SBTO_SPRITE: // sprites
 				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT);
+				// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
+				if (transparent.a < -2.5)
+				{
+					update_payload_etsoft(ray_payload_effects, transparent.rgb);
+					update_payload_dominant(ray_payload_effects, clamp(1.0 - exp(-max(transparent.r, max(transparent.g, transparent.b))), 1e-3, 1.0), hitT, 0u);
+					transparent = vec4(0);
+				}
 				// a Doom 3 added particle: summed in the display's values (pt_d3_glow)
-				if (transparent.a < -1.5)
+				else if (transparent.a < -1.5)
 				{
 					update_payload_d3glow(ray_payload_effects, transparent.rgb);
 					update_payload_dominant(ray_payload_effects, clamp(0.05 * luminance(transparent.rgb), 1e-3, 1.0), hitT, 0u);

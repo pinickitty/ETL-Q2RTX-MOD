@@ -56,6 +56,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPRITE_INFO_GLOW       32   // r_quad_t R_QUAD_FX: added as Doom 3 added it, at the exposure; alpha = brightness (EFFECT MATERIALS)
 #define SPRITE_INFO_FILTER     64   // r_quad_t R_QUAD_FILTER (with SPRITE_INFO_DARKEN): what is under it times its picture (a Doom 3 wound)
 #define SPRITE_INFO_STAIN      128  // r_quad_t R_QUAD_STAIN (with FILTER): what is under it toward its tint by its picture's alpha (a melted monster's blood pool)
+#define SPRITE_INFO_SOFT_ADD   256  // r_quad_t R_QUAD_SOFT_ADD (with ADDITIVE): an ET soft add, laid in the game's numbers (pt_logic_sprite)
+#define SPRITE_INFO_SRC_ALPHA  512  // ... its picture x its alpha (GL_SRC_ALPHA)
 #define SPRITE_INFO_ORDER_SHIFT 16  // bits 16-31: r_quad_t.order, its place in the game's drawing order (GL1 ORDER, pt_q3_effect_gl_order); 0 by distance
 #define SPRITE_UV_SCALE        4096.0f  // 16 bits signed: +-8, in 1/4096ths
 
@@ -1579,6 +1581,8 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 			sprite_info[3] |= SPRITE_INFO_COLOR;
 		if ((q->flags & R_QUAD_FILTER) && q->blend == DECAL_DARKEN)
 			sprite_info[3] |= SPRITE_INFO_FILTER | ((q->flags & R_QUAD_STAIN) ? SPRITE_INFO_STAIN : 0);
+		if ((q->flags & R_QUAD_SOFT_ADD) && q->blend == DECAL_ADD)
+			sprite_info[3] |= SPRITE_INFO_SOFT_ADD | ((q->flags & R_QUAD_SRC_ALPHA) ? SPRITE_INFO_SRC_ALPHA : 0);
 		/* an effect picture's (EFFECT MATERIALS): added as Doom 3 added it, in
 		   the display's values (pt_d3_glow); the alpha slot its brightness,
 		   its tint folded into the colour - scaled to its brightest channel,

@@ -19,6 +19,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // cl_main.c  -- client main loop
 
 #include "client.h"
+#include "common/latstats.h"   // cl_lat_stats (lat19)
 #include "client/sound/vorbis.h"
 
 cvar_t  *rcon_address;
@@ -3833,6 +3834,8 @@ unsigned CL_Frame(unsigned msec, int waterLevel)
         return UINT_MAX;
     }
 
+    LAT_FrameStart();       // cl_lat_stats (common/latstats.h)
+
     main_extra += msec;
     cls.realtime += msec;
 
@@ -3859,6 +3862,10 @@ unsigned CL_Frame(unsigned msec, int waterLevel)
         R_LatencySleep();
         CPUPROF_END_WAIT(REFLEX);
     }
+    /* pt_wait_gpu_before_input (lat19): the frame before's GPU work done before this
+       frame's input is read - no CPU/GPU frame overlap. Not Reflex. */
+    if (R_WaitGpuBeforeInput)
+        R_WaitGpuBeforeInput();
 
     {
         CPUPROF_BEGIN(CL_EVENTS);

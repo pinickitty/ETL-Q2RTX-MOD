@@ -32,6 +32,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "format/iqm.h"	// IQM_MAX_JOINTS: a skeletal model's light polys, see skinned_model_lights
 #include "system/hunk.h"
 #include "common/cpuprof.h"	// CPUPROF_WAITED: the profiler's CPU frame time
+#include "common/latstats.h"	// cl_lat_stats's marks (lat19)
 #include "common/q3shader.h"	// a Quake III map's sky, see q3_sky_faces
 #include "common/d3material.h"	// a Doom 3 map's sky, see d3_sky_faces
 #include "vkpt.h"
@@ -3753,10 +3754,13 @@ destroy_swapchain(void)
 	return VK_SUCCESS;
 }
 
+static void lat_gpu_shutdown(void);    // cl_lat_stats's GPU-done thread, see R_WaitGpuBeforeInput_RTX
+
 int
 destroy_vulkan(void)
 {
 	vkpt_device_wait_idle();
+	lat_gpu_shutdown();
 
 	destroy_swapchain();
 	vkDestroySurfaceKHR(qvk.instance, qvk.surface,    NULL);
@@ -10402,6 +10406,134 @@ void vkpt_report_device_lost(const char* context)
 	exit(1);
 }
 
+/* LATENCY (lat19, 2026-12-22): the frame's GPU-done time for cl_lat_stats, and
+   pt_wait_gpu_before_input.
+
+   Frames in flight are MAX_FRAMES_IN_FLIGHT (2): R_BeginFrame waits only for the
+   fence of the frame two back, so while the GPU still works on frame N-1 the CPU
+   already reads the input for frame N, runs ET's frame and records N - whose GPU
+   work then waits behind N-1's. When the GPU is the slower side the input of N
+   thus waits for the rest of N-1's GPU time on top of N's own: CPU/GPU frame
+   overlap. pt_wait_gpu_before_input 1 waits for the frame before's fence at the top
+   of the client frame (R_WaitGpuBeforeInput, right after R_LatencySleep), before
+   input is read: one frame of GPU work at a time and the CPU never ahead of it - as
+   one frame in flight, without changing the resources' MAX_FRAMES_IN_FLIGHT
+   parity. 0 = as before. Not Reflex (no driver sleep, no markers). */
+static cvar_t *cvar_wait_gpu_before_input;
+
+void
+R_WaitGpuBeforeInput_RTX(void)
+{
+	if (!cvar_wait_gpu_before_input)
+		cvar_wait_gpu_before_input = Cvar_Get("pt_wait_gpu_before_input", "0", 0);
+	if (!cvar_wait_gpu_before_input->integer || !qvk.device || !qvk.swap_chain || qvk.frame_counter == 0)
+		return;
+	const uint64_t t0 = Sys_Microseconds();
+	LAT_Mark(LAT_WAIT0);
+	const int prev = (int)((qvk.frame_counter - 1) % MAX_FRAMES_IN_FLIGHT);
+	// a bounded wait: a frame that never reached its submit leaves its fence unsignalled
+	VkResult res = vkWaitForFences(qvk.device, 1, qvk.fences_frame_sync + prev, VK_TRUE, 250ull * 1000 * 1000);
+	LAT_Mark(LAT_WAIT1);
+	CPUPROF_WAITED(Sys_Microseconds() - t0);
+	if (res == VK_ERROR_DEVICE_LOST)
+		vkpt_report_device_lost("vkWaitForFences (pt_wait_gpu_before_input)");
+}
+
+/* cl_lat_stats: an empty submit with its own fence right after the frame's, waited
+   by a thread, so the time the frame's GPU work finished is known without the main
+   thread waiting for it. Only while cl_lat_stats is on. */
+#define LAT_GPU_FENCES 8
+static struct {
+	bool            started;
+	SDL_Thread     *thread;
+	SDL_mutex      *lock;
+	SDL_cond       *cond;
+	VkFence         fence[LAT_GPU_FENCES];
+	unsigned        id[LAT_GPU_FENCES];
+	int             head, tail;      // queued: tail..head-1 (mod), the thread takes from tail
+	bool            quit;
+} lat_gpu;
+
+static int SDLCALL
+lat_gpu_thread(void *arg)
+{
+	(void)arg;
+	SDL_LockMutex(lat_gpu.lock);
+	for (;;) {
+		while (!lat_gpu.quit && lat_gpu.tail == lat_gpu.head)
+			SDL_CondWait(lat_gpu.cond, lat_gpu.lock);
+		if (lat_gpu.quit && lat_gpu.tail == lat_gpu.head)
+			break;
+		const int k = lat_gpu.tail;
+		VkFence f = lat_gpu.fence[k];
+		unsigned id = lat_gpu.id[k];
+		SDL_UnlockMutex(lat_gpu.lock);
+		VkResult r = vkWaitForFences(qvk.device, 1, &f, VK_TRUE, 2000ull * 1000 * 1000);
+		const uint64_t t = Sys_Microseconds();
+		if (r == VK_SUCCESS)
+			LAT_GpuDone(id, t);
+		vkResetFences(qvk.device, 1, &f);
+		SDL_LockMutex(lat_gpu.lock);
+		lat_gpu.tail = (k + 1) % LAT_GPU_FENCES;
+	}
+	SDL_UnlockMutex(lat_gpu.lock);
+	return 0;
+}
+
+static void
+lat_gpu_submit(VkQueue queue, unsigned id)
+{
+	if (!lat_gpu.started) {
+		VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		for (int i = 0; i < LAT_GPU_FENCES; i++)
+			if (vkCreateFence(qvk.device, &fci, NULL, &lat_gpu.fence[i]) != VK_SUCCESS)
+				return;
+		lat_gpu.lock = SDL_CreateMutex();
+		lat_gpu.cond = SDL_CreateCond();
+		lat_gpu.head = lat_gpu.tail = 0;
+		lat_gpu.quit = false;
+		lat_gpu.thread = SDL_CreateThread(lat_gpu_thread, "lat_gpu", NULL);
+		if (!lat_gpu.thread)
+			return;
+		lat_gpu.started = true;
+	}
+	SDL_LockMutex(lat_gpu.lock);
+	const int next = (lat_gpu.head + 1) % LAT_GPU_FENCES;
+	if (next == lat_gpu.tail) {     // all fences waited on: skip this frame's
+		SDL_UnlockMutex(lat_gpu.lock);
+		return;
+	}
+	const int k = lat_gpu.head;
+	SDL_UnlockMutex(lat_gpu.lock);
+	FGPresent_SwapchainLock();
+	VkResult r = vkQueueSubmit(queue, 0, NULL, lat_gpu.fence[k]);
+	FGPresent_SwapchainUnlock();
+	if (r != VK_SUCCESS)
+		return;
+	SDL_LockMutex(lat_gpu.lock);
+	lat_gpu.id[k] = id;
+	lat_gpu.head = next;
+	SDL_CondSignal(lat_gpu.cond);
+	SDL_UnlockMutex(lat_gpu.lock);
+}
+
+static void
+lat_gpu_shutdown(void)
+{
+	if (!lat_gpu.started)
+		return;
+	SDL_LockMutex(lat_gpu.lock);
+	lat_gpu.quit = true;
+	SDL_CondSignal(lat_gpu.cond);
+	SDL_UnlockMutex(lat_gpu.lock);
+	SDL_WaitThread(lat_gpu.thread, NULL);
+	for (int i = 0; i < LAT_GPU_FENCES; i++)
+		vkDestroyFence(qvk.device, lat_gpu.fence[i], NULL);
+	SDL_DestroyMutex(lat_gpu.lock);
+	SDL_DestroyCond(lat_gpu.cond);
+	lat_gpu.started = false;
+}
+
 void
 R_BeginFrame_RTX(void)
 {
@@ -10423,6 +10555,7 @@ R_BeginFrame_RTX(void)
 		if (present_stats)
 			present_stats_fence_us += fence_us;
 	}
+	LAT_Mark(LAT_FENCE);
 	
 	if (res_fence == VK_ERROR_DEVICE_LOST)
 	{
@@ -10518,6 +10651,7 @@ retry:;
 		if (present_stats)
 			present_stats_acquire_us += acquire_us;
 	}
+	LAT_Mark(LAT_ACQ);
 	if (present_stats)
 	{
 		report_present_stats(qvk.present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" :
@@ -11161,6 +11295,11 @@ R_EndFrame_RTX(void)
 		wait_semaphore_count, wait_semaphores, wait_stages, wait_device_indices,
 		signal_semaphore_count, signal_semaphores, signal_device_indices,
 		qvk.fences_frame_sync[qvk.current_frame_index]);
+	LAT_Mark(LAT_SUBMIT);
+	if (lat_stats_on && !fg_thread_presents) {
+		lat_gpu_submit(qvk.queue_graphics, LAT_FrameId());
+		LAT_SetGpuMs(vkpt_get_profiler_result(PROFILER_GPU_FRAME));
+	}
 
 	/* Right after the frame submit, so it completes when the frame's work does. */
 	uint64_t fg_timeline_value = fg_thread_presents
@@ -11613,10 +11752,12 @@ R_EndFrame_RTX(void)
 		}
 		Reflex_SetMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
 		const uint64_t present_t0 = Sys_Microseconds();
+		LAT_Mark(LAT_PRES0);
 		FGPresent_SwapchainLock();
 		res_present = vkQueuePresentKHR(qvk.queue_graphics, &present_info);
 		vkpt_note_image_presented(qvk.current_swap_chain_image_index);
 		FGPresent_SwapchainUnlock();
+		LAT_Mark(LAT_PRES1);
 		// the present can block (a full queue, vsync): waiting (cpuprof.h)
 		const uint64_t present_us = Sys_Microseconds() - present_t0;
 		CPUPROF_WAITED(present_us);
@@ -14073,6 +14214,7 @@ void R_RegisterFunctionsRTX()
 	R_InterceptKey = R_InterceptKey_RTX;
 	R_IsHDR = R_IsHDR_RTX;
 	R_LatencySleep = Reflex_SleepAndBeginFrame;
+	R_WaitGpuBeforeInput = R_WaitGpuBeforeInput_RTX;
 	R_D3GuiUpdate = vkpt_d3_gui_update;
 	R_D3Material = vkpt_d3_material;
 	R_UpdateRawImage = vkpt_update_raw_image;

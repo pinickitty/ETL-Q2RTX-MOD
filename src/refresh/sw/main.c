@@ -1124,6 +1124,7 @@ void R_RegisterFunctionsSW(void)
     // has been shut down.
     R_IsHDR = NULL;
     R_LatencySleep = NULL;
+    R_WaitGpuBeforeInput = NULL;
     R_SoundTrace = NULL;
     R_FlowEmit = NULL;
     R_D3GuiUpdate = NULL;

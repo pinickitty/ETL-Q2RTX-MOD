@@ -536,6 +536,7 @@ void(*R_AddDecal)(decal_t *d) = NULL;
 bool(*R_InterceptKey)(unsigned key, bool down) = NULL;
 bool(*R_IsHDR)(void) = NULL;
 void(*R_LatencySleep)(void) = NULL;
+void(*R_WaitGpuBeforeInput)(void) = NULL;
 bool(*R_SoundTrace)(const r_sound_trace_t *trace, const char **why) = NULL;
 int(*R_FlowEmit)(const r_flow_emit_t *emit) = NULL;
 void(*R_D3GuiUpdate)(int slot, const byte *rgba, int width, int height) = NULL;

@@ -18,6 +18,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // cl_scrn.c -- master for refresh, status bar, console, chat, notify, etc
 
 #include "client.h"
+#include "common/latstats.h"   // cl_lat_stats (lat19)
 #include "refresh/images.h"
 
 #define STAT_PICS       11
@@ -4685,6 +4686,8 @@ void SCR_UpdateScreen(void)
 
     recursive++;
 
+    LAT_Mark(LAT_SCR0);
+
     SCR_WeaponBarThink();
 
     {
@@ -4719,11 +4722,26 @@ void SCR_UpdateScreen(void)
         cpuprof_us[CPUPROF_HUD] += span > view ? span - view : 0;
     }
 
+    /* cl_lat_stats: the frame's id in the bottom-left row, 16 squares 8x8 (bit 0 left,
+       white = 1) and then a white and a black one, so a screen grab says which frame
+       it shows (common/latstats.h) */
+    if (lat_stats_on) {
+        const unsigned id = LAT_FrameId();
+        const int y = r_config.height - 8;
+        R_SetScale(1.0f);
+        R_SetClipRect(NULL);
+        for (int i = 0; i < 18; i++) {
+            const bool on = i < 16 ? (id >> i) & 1 : i == 16;
+            R_DrawFill32(i * 8, y, 8, 8, on ? 0xffffffffu : 0xff000000u);
+        }
+    }
+
     {
         CPUPROF_BEGIN(R_END);
         R_EndFrame();
         CPUPROF_END(R_END);
     }
+    LAT_FrameEnd();
 
     // the first frame of a map load that drew the world (V_RenderView): its line
     if (cl_load_world_drawn) {

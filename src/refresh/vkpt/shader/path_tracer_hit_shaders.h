@@ -313,6 +313,28 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 		return vec4(0.0, 0.0, 0.0, clamp(luminance(color.rgb) * alpha, 0.0, 1.0));
 	}
 
+	/* info.w bit 8 (SPRITE_INFO_SOFT_ADD, with bit 0): an Enemy Territory soft add -
+	   the flamethrower's fire, blendFunc GL_ONE (bit 9: GL_SRC_ALPHA)
+	   GL_ONE_MINUS_SRC_COLOR (client etl.c etl_fx_soft_add; gl1_19). The game lays
+	   s + (1 - s) x the screen in the screen's numbers, s its picture's numbers x
+	   its colour, channel by channel - so a stack of them is 1 - (1 - s1)(1 - s2)..
+	   in any order, and a stack of orange cards whitens. Handed back as
+	   -ln(1 - s) with the alpha -3, for the payload's sum (RayPayloadEffects.d3_glow
+	   with .w 1: update_payload_etsoft; path_tracer_transparency.glsl
+	   et_soft_layer lays the stack's S over what is behind). Only where the map
+	   has the game's full light. */
+	if ((info.w & 257u) == 257u && global_ubo.pt_q3_effect_numbers > 0.0 && global_ubo.pt_maxlight > 0.0)
+	{
+		vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
+		                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
+		vec3 s = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint, vec3(0.0), vec3(1.0));
+		if ((info.w & 512u) != 0u)
+			s *= clamp(color.a * alpha, 0.0, 1.0);
+		if (max(s.r, max(s.g, s.b)) <= 1.0 / 512.0)
+			return vec4(0.0);
+		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), -3.0);
+	}
+
 	// info.w bit 0: the sprite is an additive corona - a rerelease misc_flare
 	// image is greyscale with no alpha channel at all, so its brightness is
 	// what decides how much of it covers the pixel.

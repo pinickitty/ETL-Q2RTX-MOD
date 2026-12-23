@@ -54,6 +54,7 @@ starts with '!' is ours instead (a screenshot of the frame then).
 */
 
 #include "client.h"
+#include "common/latstats.h"   // cl_lat_stats (lat19)
 #include "common/bsp.h"
 #include "system/system.h"
 #include "common/q3shader.h"
@@ -78,6 +79,7 @@ static cvar_t *etl_entities;        // 0: ET's camera only, our own entities
 static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on ET's game clock, 0 ours - see SHADER CLOCK
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
+static cvar_t *etl_fx_soft_add;     // 1: ET's soft-added effects (the flamethrower's fire) laid in the game's numbers - see etl_stage_blend
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
@@ -157,6 +159,11 @@ static struct {
     unsigned            stale_since;
     bool                stale_noted;
     unsigned            draw_models, draw_models_us;    // etl_show: models first registered while drawing, this frame
+    int                 hold_old_world; // etl_load_hold: ET's world_serial when ours asked it for the map (-1: any world will do)
+    bool                hold_watch;     // ... ET's console read for a map it will not load (etl_print)
+    bool                hold_server;    // ... its server started on the map
+    char                hold_refused[128];  // ... and the line that said so
+    bool                refused_menu;   // ... and its client went to its menu: the world its scene still names is not followed
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
     int                 models[ETL_MODEL_CACHE];
@@ -188,6 +195,7 @@ static struct {
         bool        rain;       // gfx/misc/raindrop: a drop's triangle kept a pixel wide (etl_add_poly)
         bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
         bool        filter;     // with DECAL_DARKEN: blendfunc filter, a multiply (R_QUAD_FILTER)
+        int         soft_add;   // GL_ONE (1) / GL_SRC_ALPHA (2) GL_ONE_MINUS_SRC_COLOR: a soft add (etl_fx_soft_add)
         int         gl_sort;    // GL1's sort for it (tr_shader.c SS_*): stated, or what FinishShader gives (GL1 ORDER)
         int         handle;     // ET's shader handle (its creation order in GL1), 0 not seen
     }                   fx[ETL_FX_SHADERS];
@@ -312,6 +320,27 @@ static void etl_print(const char *text)
     }
     buf[o] = 0;
     Com_Printf("ET: %s", buf);
+
+    /* etl_load_hold: ET will not load the map ours asked for - its map command found
+       no such file (sv_ccmds.c SV_Map_f: "Can't find map maps/<map>.bsp"), or, once its
+       server has started on the map ("Server: <map>", sv_init.c), the load was dropped
+       (common.c Com_Error: "ERROR: <why>"). Not its own "disconnect" (ours' map change
+       sends it first; cl_main.c: "ERROR: Disconnected from server"), nor a drop before
+       the map command ran: the command is still to run then. */
+    if (etl.hold_watch && !etl.hold_refused[0]) {
+        const size_t n = strlen(etl.map);
+        const char *why = NULL, *sv = Q_stristr(buf, "Server: ");
+        char want[MAX_QPATH + 32];
+        if (sv && !Q_strncasecmp(sv + 8, etl.map, n) && (!sv[8 + n] || sv[8 + n] == '\n' || sv[8 + n] == '\r'))
+            etl.hold_server = true;
+        Q_snprintf(want, sizeof(want), "Can't find map maps/%s.bsp", etl.map);
+        why = Q_stristr(buf, want);
+        if (!why && etl.hold_server && (why = strstr(buf, "ERROR: ")) &&
+            ((why != buf && why[-1] != '\n') || !strncmp(why + 7, "Disconnected from server", 24)))
+            why = NULL;
+        if (why)
+            Q_strlcpy(etl.hold_refused, why, min(strcspn(why, "\n") + 1, sizeof(etl.hold_refused)));
+    }
 }
 
 static void etl_clear_models(void)
@@ -673,11 +702,15 @@ void CL_ETL_MapLoaded(void)
         etl.active = true;
         etl.have_view = false;
         etl.have_clock = false;
+        etl.hold_old_world = -1;    // it is there already
+        etl.refused_menu = false;
         if (etl_load_hold->integer > 0)
             etl_load_hold_run();
         return;
     }
     etl.following[0] = 0;
+    etl.hold_old_world = -1;
+    etl.refused_menu = false;
     if (etl.state == ETL_OFF) {
         if (!etl_start(name))
             return;
@@ -686,6 +719,9 @@ void CL_ETL_MapLoaded(void)
         if (Q_stricmp(name, etl.map) && !etl_connect->string[0]) {
             char cmd[MAX_QPATH + 16];
             Q_snprintf(cmd, sizeof(cmd), "%s %s", etl_devmap->integer ? "devmap" : "map", name);
+            // the world it has now is not the one asked for, even if it is this map (etl_hold_ready)
+            const ete_scene_t *scene = etl.api->scene();
+            etl.hold_old_world = scene ? scene->world_serial : -1;
             etl.api->command(cmd);
             // the map ET's game is leaving, not to be followed back to (etl_follow_world)
             const char *old = etl.map[0] ? etl.map : etl.left_map;
@@ -794,6 +830,17 @@ static void etl_follow_world(void)
     }
     if (!scene || !scene->world || !scene->world[0] || etl.following[0] || !etl.map[0])
         return;
+    /* etl_load_hold: after a load ET would not make (etl_load_hold_run) its client
+       is at its menu, drawing no view, and its scene still names the map it had
+       before. That was followed, and ours loaded that map again for nothing, then
+       held for ET to be on it (fixes/hold19 base_refuse: 60 s more). Not while it
+       draws no view (its world_serial is no guide: it changed after the drop,
+       h3_refuse). A view of a world is followed as ever; any other time this is
+       as before (h2 asked for a view always: the follow then came one frame
+       later, on a frame that drew ET's new map in ours' old one - a crash on the
+       campaign's next map, h2_campaign). */
+    if (etl.refused_menu && scene->num_views < 1)
+        return;
     const char *base = scene->world;
     if (!Q_strncasecmp(base, "maps/", 5))
         base += 5;
@@ -836,7 +883,9 @@ void CL_ETL_Frame(void)
     if (!etl_has_input())
         etl_release_keys();
 
+    LAT_Mark(LAT_ETL0);
     int result = etl.api->frame();
+    LAT_Mark(LAT_ETL1);
     if (result != ETE_RUNNING) {
         if (result == ETE_FATAL)
             Com_EPrintf("ET: the engine stopped: %s\n", etl.api->error());
@@ -996,6 +1045,7 @@ bool CL_ETL_KeyEvent(unsigned key, bool down)
                  !Q_stricmp(bind, "pause")))
         return false;
 
+    LAT_Input('k');
     etl_send_key(key, down);
     return true;
 }
@@ -1016,6 +1066,7 @@ bool CL_ETL_MouseMove(int dx, int dy)
     if (!etl_has_input())
         return false;
     if (dx || dy) {
+        LAT_Input('m');
         ete_input_t in = { ETE_INPUT_MOUSE };
         in.dx = dx;
         in.dy = dy;
@@ -1573,7 +1624,26 @@ stage is. Animated stages, tcMods and multi-stage looks are not followed.
    - GL_ZERO GL_ONE_MINUS_SRC_ALPHA, darkened by its alpha (black smoke): a
      black blend, *black set.
    blendfunc filter (GL_DST_COLOR GL_ZERO) multiplies: DECAL_DARKEN with
-   *filter set (R_QUAD_FILTER; R_2D_MULTIPLY in 2D). */
+   *filter set (R_QUAD_FILTER; R_2D_MULTIPLY in 2D).
+   THE SOFT ADD IN THE GAME'S NUMBERS (2026-12-23, review_day/fixes/gl1_19;
+   etl_fx_soft_add). GL1 lays the flamethrower's fire (flamethrowerFire1..,
+   nozzleflame1.., blendFunc GL_ONE GL_ONE_MINUS_SRC_COLOR) as its picture s +
+   (1 - s) x the screen, channel by channel, in the screen's numbers: a stack
+   of orange cards whitens toward 1 - (1 - s1)(1 - s2).., soft-edged, and the
+   lit wall shows through a dim card. Here an added card was a glow at the
+   exposure added as light (vkpt pt_logic_sprite, the additive corona's way):
+   hard-edged white-hot chunks, and the flash's light on the wall behind added
+   in full under them. Goldrush, the flamethrower at the wall, 1.4-2.1 s into
+   a burst, mean luma of the fire's box / the lower 2/3 (stock 190-194 /
+   113-114 without dlights, 190-194 / 122 with): ours 198-202 / 117-120
+   without, 202-207 / 128-131 with etl_dlights_gl1 1. 1: such a card
+   (R_QUAD_SOFT_ADD; R_QUAD_SRC_ALPHA for GL_SRC_ALPHA) goes to the sprite pass
+   as -ln(1 - s), s its picture's numbers x its colour; the ray sums them
+   (update_payload_etsoft) and lays S = 1 - exp(-sum) over what is behind as
+   S + (1 - S) x behind in the numbers of full light (et_soft_layer; one alpha
+   a pixel, S's brightest channel: exact where the stack is white). Then
+   188 / 111.5 without, 196 / 122.5 with GL1's dlights. Only on a map with the
+   game's full light (pt_maxlight) and pt_q3_effect_numbers. 0 = as before. Live. */
 static int etl_stage_blend(const q3stage_t *stage, bool *black, bool *filter)
 {
     *black = *filter = false;
@@ -1637,6 +1707,7 @@ static int etl_fx_shader(const char *name)
     Q_strlcpy(etl.fx[index].name, name, sizeof(etl.fx[index].name));
     etl.fx[index].image = 0;
     etl.fx[index].blend = DECAL_BLEND;
+    etl.fx[index].soft_add = 0;
     etl.fx[index].rgbgen = Q3RGB_DEFAULT;
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
     etl.fx[index].rain = etl.fx[index].filter = false;
@@ -1670,6 +1741,8 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].blend = etl_stage_blend(stage, &black, &filter);
         etl.fx[index].gl_sort = etl_gl_sort(sh);
         etl.fx[index].filter = filter;
+        if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
+            etl.fx[index].soft_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
             VectorClear(etl.fx[index].rgb_const);
@@ -1815,6 +1888,8 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
         q->flags = R_QUAD_COLOR;
     else if (q->blend == DECAL_DARKEN && etl.fx[fx].filter)
         q->flags = R_QUAD_FILTER;
+    else if (q->blend == DECAL_ADD && etl.fx[fx].soft_add && etl_fx_soft_add->integer > 0)
+        q->flags = R_QUAD_SOFT_ADD | (etl.fx[fx].soft_add == 2 ? R_QUAD_SRC_ALPHA : 0);
     return q;
 }
 
@@ -3130,12 +3205,29 @@ static void etl_model_preload_new(void)
    OUR stand-in camera's view of the map (a Quake II gun, no ET model) frozen for
    7.5 s (goldrush, fixes/load17 grabs). 1 = ours' load does it: ET's frames are
    run here until its client is on this map (its scene names the world and draws
-   a view; 60 s at most), the preloads run, the bodies are made (etl_model_bodies:
+   a view; ETL_HOLD_MAX_MS at most), the preloads run, the bodies are made (etl_model_bodies:
    for one the game poses here if no pose is known yet, at most 4 s of its game),
    and one frame of the load screen is drawn, whose start makes their textures
    and uploads the models. The map then appears with ET's view, playable. Nothing
    is left out: what ET registers later is still preloaded as before. On a
-   renderer restart (vid_restart) it does not run. 0 = as before. */
+   renderer restart (vid_restart) it does not run. 0 = as before.
+   ITS EDGES (review_day/fixes/hold19, 2026-12-22):
+   - ET never gets there (a map ours has and ET's folders lack, one ET's engine
+     drops while loading it): the wait was 60 s behind the load screen. Now ET's
+     console is read while it waits: its "Can't find map" or a dropped load
+     ("ERROR: ...") ends the wait at once, with a warning naming the line, and
+     any other case ends it after ETL_HOLD_MAX_MS (ET needed 3.0-5.4 s in every
+     load measured, fixes/load17). The map then plays as without the hold.
+   - The same map again ("map et/goldrush" on goldrush, or any map change while
+     ET's scene still names the map asked for): the scene ET drew last names the
+     world and has a view before ET has even read the command, so the hold passed
+     at once on the old scene. Now, when ours asks ET for the map, the world ET
+     has then (its world_serial) is not taken: only one ET loaded after.
+   - No pose known and no body drawn (a first session with no bots, all in limbo):
+     with etl_model_bodies 1 every body now starts from its animation file
+     (model_mdm.c THE START FROM THE BODY'S ANIMATIONS), so there is no wait for
+     the game's pose; the 4 s wait is left only for when that file is not read. */
+#define ETL_HOLD_MAX_MS     12000
 static void etl_hold_screen(void)
 {
     // a frame of the load screen as it is (CL_LoadState): its R_BeginFrame makes
@@ -3165,6 +3257,8 @@ static bool etl_hold_ready(const ete_scene_t *scene)
     if (!Q_strncasecmp(base, "maps/", 5))
         base += 5;
     COM_StripExtension(name, base, sizeof(name));
+    if (etl.hold_old_world >= 0 && scene->world_serial == etl.hold_old_world)
+        return false;   // the world it had when ours asked: not yet the one asked for
     return !Q_stricmp(name, etl.map) && etl.api->asset_count && etl.api->asset_count(ETE_ASSET_MODEL) > 1;
 }
 
@@ -3202,12 +3296,16 @@ static void etl_load_hold_run(void)
     int frames = 0;
     bool ready = etl_hold_ready(scene);
 
-    // ET's frames until its client is on this map
-    while (!ready && Sys_Milliseconds() - t0 < 60000) {
+    // ET's frames until its client is on this map, or it says it will not be
+    etl.hold_refused[0] = 0;
+    etl.hold_server = false;
+    etl.hold_watch = true;
+    while (!ready && !etl.hold_refused[0] && Sys_Milliseconds() - t0 < ETL_HOLD_MAX_MS) {
         if (etl.api->frame() != ETE_RUNNING) {
             Com_EPrintf("ET: the engine stopped while loading: %s\n", etl.api->error());
             etl.state = ETL_DEAD;
             etl.active = false;
+            etl.hold_watch = false;
             return;
         }
         frames++;
@@ -3217,9 +3315,23 @@ static void etl_load_hold_run(void)
             etl_hold_screen();      // the load screen kept alive, the window's events taken
     }
     const unsigned t1 = Sys_Milliseconds();
+    etl.hold_watch = false;
+    etl.hold_old_world = -1;
     Com_LoadMark("ET game load");
     if (!ready) {
-        Com_WPrintf("ET: its game is not on %s after %u ms; its models are made as they come\n", etl.map, t1 - t0);
+        if (etl.hold_refused[0]) {
+            Com_WPrintf("ET: its game will not load %s (\"%s\"), %u ms (%d frames); the map plays without it\n",
+                        etl.map, etl.hold_refused, t1 - t0, frames);
+            // still on a map (its view drawn): followed back at once, not after etl_follow_wait's
+            // 60 s; at its menu: the world its scene still names is not followed (etl_follow_world)
+            scene = etl.api->scene();
+            if (scene && scene->num_views > 0)
+                etl.stale_world[0] = 0;
+            else
+                etl.refused_menu = true;
+        } else {
+            Com_WPrintf("ET: its game is not on %s after %u ms (%d frames); its models are made as they come\n", etl.map, t1 - t0, frames);
+        }
         return;
     }
     // its world as the next view finds it (CL_ETL_RenderView would clear all made below)
@@ -4269,10 +4381,12 @@ void CL_ETL_Init(void)
     etl_input = Cvar_Get("etl_input", "1", 0);
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
+    etl_fx_soft_add = Cvar_Get("etl_fx_soft_add", "0", 0);
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_model_preload = Cvar_Get("etl_model_preload", "0", 0);
     etl_follow_wait = Cvar_Get("etl_follow_wait", "0", 0);
     etl_load_hold = Cvar_Get("etl_load_hold", "0", 0);
+    etl.hold_old_world = -1;
     etl_model_bodies = Cvar_Get("etl_model_bodies", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);
     etl_dlights_directed = Cvar_Get("etl_dlights_directed", "0", 0);
