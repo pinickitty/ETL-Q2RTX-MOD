@@ -3512,14 +3512,45 @@ CL_CheatsOK
    it at start-up. 0 = as before. */
 static bool cl_map_failed;
 
-void CL_MapLoadFailed(const char *map)
+/* THE REASON AS THE LAST LINE (2026-12-23, review_day/fixes/mdc25). The red line
+   above came out in the middle of the start-up: "+map" runs before the
+   start-up's own lines (timing, "initialized", Reflex, swapchain, screen images),
+   about ten of them under it. And a map ET's own game will not load (etl.c
+   etl_load_hold_run: "Can't find map", its ERROR) at the very start left ours on
+   ET's menu with no word of why; with a cold shader cache it was a black window
+   for minutes first (the first 3D frame builds every ray-tracing pipeline).
+   Now the reason is kept and printed again, as the console's last line, half a
+   second after ours is back at no game (CL_MapFailFrame), and the console shown
+   (as SCR_CenterPrint-style text would sit under a full console). */
+static char cl_map_fail_text[MAX_STRING_CHARS];
+static unsigned cl_map_fail_due;
+
+void CL_MapLoadFailed(const char *map, const char *why, bool dropping)
 {
     cl_map_failed = true;
-    Com_EPrintf("Map \"%s\" did not load (the line above says why): staying at the console.\n", map);
+    Com_EPrintf("Map \"%s\" did not load (%s): staying at the console.\n", map,
+                why && why[0] ? why : "the line above says why");
+    // in a game the map it plays stays (a mistyped name): nothing to show later
+    if (cls.state < ca_connected || dropping) {
+        Q_snprintf(cl_map_fail_text, sizeof(cl_map_fail_text), "Map \"%s\" did not load: %s", map,
+                   why && why[0] ? why : "see the lines above");
+        cl_map_fail_due = cls.realtime + 500;
+    }
     if (cls.state < ca_connected) {
         UI_OpenMenu(UIMENU_NONE);
         Con_Popup(true);
     }
+}
+
+// (map_fail_console) once ours is at no game: the reason again, last, the console down
+static void CL_MapFailFrame(void)
+{
+    if (!cl_map_fail_text[0] || cls.state > ca_disconnected || (int)(cls.realtime - cl_map_fail_due) < 0)
+        return;
+    Com_EPrintf("%s\n", cl_map_fail_text);
+    cl_map_fail_text[0] = 0;
+    UI_OpenMenu(UIMENU_NONE);
+    Con_Popup(true);
 }
 
 bool CL_StartupActionPending(void)
@@ -3859,6 +3890,8 @@ unsigned CL_Frame(unsigned msec, int waterLevel)
 
     main_extra += msec;
     cls.realtime += msec;
+
+    CL_MapFailFrame();      // (map_fail_console) a failed map's reason, last
 
     /* THE PACING TARGETS ARE COUNTED IN GAME MILLISECONDS, AND BULLET TIME
        SHRINKS THOSE.  Com_Frame has already scaled the msec we were handed by

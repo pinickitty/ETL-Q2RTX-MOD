@@ -61,6 +61,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPRITE_INFO_SOFT_ORDER 1024 // ... r_quad_t R_QUAD_SOFT_ORDER: laid in the drawing order, unfogged (etl_fx_soft_order)
 #define SPRITE_INFO_NOFOG      2048 // r_quad_t R_QUAD_NOFOG: a nofog shader's (etl_fx_nofog; shader sprite_dominant_flags)
 #define SPRITE_INFO_BRIGHTEN   4096 // r_quad_t R_QUAD_BRIGHTEN (with FILTER): what is under it times 1 + its picture (etl_fx_stages)
+#define SPRITE_INFO_MIP        8192 // r_quad_t R_QUAD_MIP: its picture mipped by the pixel's footprint; sprite_info[4] its side in world units (etl_fx_stages)
+#define SPRITE_INFO_STAGE      16384 // r_quad_t R_QUAD_STAGE: a further stage, drawn only as the game lays it (etl_fx_stages)
 #define SPRITE_INFO_ORDER_SHIFT 16  // bits 16-31: r_quad_t.order, its place in the game's drawing order (GL1 ORDER, pt_q3_effect_gl_order); 0 by distance
 #define SPRITE_UV_SCALE        4096.0f  // 16 bits signed: +-8, in 1/4096ths
 
@@ -1590,6 +1592,23 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 			                  ((q->flags & R_QUAD_SOFT_ORDER) ? SPRITE_INFO_SOFT_ORDER : 0);
 		if (q->flags & R_QUAD_NOFOG)
 			sprite_info[3] |= SPRITE_INFO_NOFOG;
+		if (q->flags & R_QUAD_STAGE)
+			sprite_info[3] |= SPRITE_INFO_STAGE;
+		/* (etl_fx_stages) mipped as GL1 mips it: the shader takes the mip from the
+		   pixel's footprint at the hit over the quad's side - its longer edge, in
+		   the second texel, which only corner (s, t) use (not with R_QUAD_ST) */
+		if ((q->flags & R_QUAD_MIP) && !(q->flags & R_QUAD_ST))
+		{
+			vec3_t e1, e2;
+			VectorSubtract(q->corner[1], q->corner[0], e1);
+			VectorSubtract(q->corner[3], q->corner[0], e2);
+			const float side = max(VectorLength(e1), VectorLength(e2));
+			if (side > 0.f)
+			{
+				sprite_info[3] |= SPRITE_INFO_MIP;
+				memcpy(&sprite_info[4], &side, sizeof(uint32_t));
+			}
+		}
 		/* an effect picture's (EFFECT MATERIALS): added as Doom 3 added it, in
 		   the display's values (pt_d3_glow); the alpha slot its brightness,
 		   its tint folded into the colour - scaled to its brightest channel,

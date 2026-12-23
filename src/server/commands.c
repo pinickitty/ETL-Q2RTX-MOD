@@ -310,7 +310,7 @@ static void SV_Map(bool restart)
 #if USE_CLIENT
         // (map_fail_console, client main.c CL_MapLoadFailed) the error shown, not the menu
         if (Cvar_VariableInteger("map_fail_console") > 0)
-            CL_MapLoadFailed(cmd.buffer);
+            CL_MapLoadFailed(cmd.buffer, sv_map_fail_why[0] ? sv_map_fail_why : NULL, false);
 #endif
         return;
     }

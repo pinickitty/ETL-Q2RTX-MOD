@@ -1178,6 +1178,19 @@ main()
 
 	// Add the transparency encountered along the reflection ray
 
+	/* (gun25) pt_view_weapon_no_effects 1 (primary_rays.rgen): the eye's ray through a
+	   see-through part of the view weapon (its muzzle flash) that ends on the gun's
+	   solid surface takes no effects on this leg either - GL1's gun hides them there */
+	bool view_weapon_hides_effects = false;
+	if (spec_bounce_index == 0 && global_ubo.pt_view_weapon_no_effects > 0.0 && global_ubo.pt_view_weapon_no_effects < 1.5
+		&& primary_is_weapon && primary_is_transparent && found_intersection(ray_payload_geometry))
+	{
+		const uint g = get_hit_material_id(ray_payload_geometry);
+		const uint kind = g & MATERIAL_KIND_MASK;
+		view_weapon_hides_effects = (g & MATERIAL_FLAG_WEAPON) != 0u && (g & MATERIAL_FLAG_PLAYER_BEAM) == 0u
+			&& (kind == MATERIAL_KIND_REGULAR || kind == MATERIAL_KIND_CHROME || kind == MATERIAL_KIND_CHROME_MODEL);
+	}
+
 	if (found_intersection(ray_payload_geometry))
 	{
 		reflection_ray.t_max = ray_payload_geometry.hit_distance;
@@ -1250,6 +1263,8 @@ main()
 		}
 	}
 
+	if (view_weapon_hides_effects)
+		reflection_ray.t_max = reflection_ray.t_min;
 	vec4 effects = trace_effects_ray(reflection_ray, /* skip_procedural = */ false, /* reflection_ray = */ true);
 	// fire and smoke seen in a mirror or through glass (flow.glsl) - and your
 	// own plasma beam as the mirror shows it where the mirror shows your body

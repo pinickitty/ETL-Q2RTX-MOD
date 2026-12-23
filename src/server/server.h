@@ -601,6 +601,7 @@ void sv_min_timeout_changed(cvar_t *self);
 void SV_ClientReset(client_t *client);
 void SV_SpawnServer(mapcmd_t *cmd, qboolean isMguMap);
 bool SV_ParseMapCmd(mapcmd_t *cmd);
+extern char sv_map_fail_why[256];  // why the last SV_ParseMapCmd failed (map_fail_console, mdc25)
 void SV_InitGame(unsigned mvd_spawn);
 
 //

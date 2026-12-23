@@ -1507,6 +1507,13 @@ view_weapon_card_glow(Triangle t, vec3 bary, vec3 direction)
 	return glow * t.emissive_factor * d3_light_level(t.texture_flags, t.material_id);
 }
 
+/* (gun25) a solid surface of the view weapon - one GL1 writes depth for (pt_view_weapon_no_effects) */
+bool view_weapon_solid(uint m)
+{
+	const uint kind = m & MATERIAL_KIND_MASK;
+	return kind == MATERIAL_KIND_REGULAR || kind == MATERIAL_KIND_CHROME || kind == MATERIAL_KIND_CHROME_MODEL;
+}
+
 void
 main()
 {
@@ -1951,12 +1958,44 @@ main()
 	// effects from between the two - effects_t_max, above)
 	/* (fx23) NO EFFECT OVER THE VIEW WEAPON (pt_view_weapon_no_effects, global_ubo.h):
 	   GL1's depth-hacked gun is drawn before the blended effects, which fail the depth
-	   test over it - a smoke card between the eye and the gun never covers it */
+	   test over it - a smoke card between the eye and the gun never covers it.
+	   (gun25) Only the gun's SOLID surfaces hide them, as only they write GL1's depth:
+	   its see-through parts (the muzzle flash's cards, kind TRANSPARENT, alpha 0) are
+	   blended and write none, so the smoke, sparks and tracers in front of the flash
+	   stay over it where the world is behind it. A see-through part with the gun's
+	   solid surface behind it (the flash over the barrel) hides them as the surface
+	   does: looked for behind it, the view weapon alone (reflect_refract.rgen takes the
+	   same rule for its leg from the card to that surface). 2 = the fx23 rule (any
+	   part of the gun, see-through too), for A/B. */
 	if (global_ubo.pt_view_weapon_no_effects > 0.0 && found_intersection(ray_payload_geometry))
 	{
 		const uint m = get_hit_material_id(ray_payload_geometry);
 		if ((m & MATERIAL_FLAG_WEAPON) != 0u && (m & MATERIAL_FLAG_PLAYER_BEAM) == 0u)
-			effects_t_max = ray.t_min;
+		{
+			if (global_ubo.pt_view_weapon_no_effects > 1.5 || view_weapon_solid(m))
+				effects_t_max = ray.t_min;
+			else
+			{
+				const RayPayloadGeometry card_hit = ray_payload_geometry;
+				Ray gun = ray;
+				gun.t_min = card_hit.hit_distance + 0.01;
+				gun.t_max = card_hit.hit_distance + 256.0;
+				for (int i = 0; i < 4; i++)
+				{
+					trace_geometry_ray(gun, true, AS_FLAG_VIEWER_WEAPON);
+					if (!found_intersection(ray_payload_geometry))
+						break;
+					const uint g = get_hit_material_id(ray_payload_geometry);
+					if ((g & MATERIAL_FLAG_WEAPON) != 0u && (g & MATERIAL_FLAG_PLAYER_BEAM) == 0u && view_weapon_solid(g))
+					{
+						effects_t_max = ray.t_min;
+						break;
+					}
+					gun.t_min = ray_payload_geometry.hit_distance + 0.01;
+				}
+				ray_payload_geometry = card_hit;
+			}
+		}
 	}
 	Ray fx_ray = ray;
 	if (effects_t_max >= 0.0)
@@ -1972,7 +2011,7 @@ main()
 			{
 				decal_tint = (packUnorm4x8(vec4(unpackUnorm4x8(decal_tint).rgb * unpackUnorm4x8(ray_payload_effects.decal_filter).rgb, 0.0)) & 0x00ffffffu)
 					| (decal_tint & 0xff000000u);
-				decal_boost = decal_filter_scale(ray_payload_effects.decal_filter);
+				decal_boost *= decal_filter_scale(ray_payload_effects.decal_filter);   // (one pass a pixel; kept if more)
 			}
 		}
 		const float effects_alpha = effects.a;
@@ -2322,8 +2361,11 @@ main()
 	// the darkening ones among the effects (pt_decal_filter)
 	if (decal_tint != 0xffffffffu)
 		primary_base_color *= unpackUnorm4x8(decal_tint).rgb;
+	/* (etl_fx_stages) a brightening mark's multiply past 1 (an ET bullet mark's rim) -
+	   the albedo held at 1: the game's GL_DST_COLOR GL_ONE clips at the screen's white,
+	   and an albedo past 1 would give light (bounce, bloom, RR's guide) the wall never had */
 	if (decal_boost != 1.0)
-		primary_base_color *= decal_boost;
+		primary_base_color = min(primary_base_color * decal_boost, max(primary_base_color, vec3(1.0)));
 
 	// A DECAL'S OWN SURFACE (skip_multiply_decals) over the floor's, where it covers it
 	if (decal_flag(decal_tint, DECAL_FLAG_SURFACE))

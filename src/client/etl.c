@@ -82,7 +82,7 @@ static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game whi
 static cvar_t *etl_fx_soft_add;     // 1: ET's soft-added effects (the flamethrower's fire) laid in the game's numbers - see etl_stage_blend
 static cvar_t *etl_fx_soft_order;   // 1: ... laid at their place among the other effects, unfogged - see etl_stage_blend
 static cvar_t *etl_fx_nofog;        // 1: an effect of a nofog shader left out of the map's fog where it covers the pixel most - see etl_stage_blend
-static cvar_t *etl_fx_stages;       // 1: an effect shader's further plain stages drawn too (bullet / wood / metal marks) - see ALL ITS STAGES
+static cvar_t *etl_fx_stages;       // 1: an effect shader's further plain stages drawn too (bullet / wood / metal marks), mipped; an added one only as a soft add in the game's numbers (etl_fx_soft_add, pt_q3_effect_numbers, the map's full light), else left out - see ALL ITS STAGES
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
@@ -166,6 +166,7 @@ static struct {
     int                 hold_old_world; // etl_load_hold: ET's world_serial when ours asked it for the map (-1: any world will do)
     bool                hold_watch;     // ... ET's console read for a map it will not load (etl_print)
     bool                hold_server;    // ... its server started on the map
+    bool                hold_first;     // ... ET's first map of the session (none played before; map_fail_console, mdc25)
     char                hold_refused[128];  // ... and the line that said so
     bool                refused_menu;   // ... and its client went to its menu: the world its scene still names is not followed
     bool                world_other;    // etl_world_match: ET's scene is of another world than ours' map, not drawn
@@ -749,6 +750,8 @@ void CL_ETL_MapLoaded(void)
         return;
     }
 
+    // (map_fail_console) no map before this one: a refusal leaves nothing to play
+    etl.hold_first = !etl.map[0] && !etl.left_map[0];
     Q_strlcpy(etl.map, name, sizeof(etl.map));
     etl.active = true;
     etl_map_started();
@@ -1993,8 +1996,14 @@ static int etl_fx_stage_entry(int fx)
     const q3shader_t *sh = Q3Shader_Find(base);
     if (!sh || etl.fx[fx].stage < 0)
         return -1;
-    // GL1 draws them all in order: the others than the effect's own, first to last
-    for (int k = hash ? etl.fx[fx].stage + 1 : 0; k < sh->num_stages; k++) {
+    /* GL1 draws them all in order, first to last. Only the stages AFTER the one
+       the effect is drawn with are added: a copy is drawn after its effect, so a
+       stage before it would come out over it where GL1 has it under (none of the
+       three marks has one: their picture is stage 0) - said once with etl_show */
+    if (!hash && etl.fx[fx].root_stage > 0 && etl_show->integer)
+        Com_Printf("ET: effect %s: its stages before stage %d not drawn (they would be laid over it)\n",
+                   base, etl.fx[fx].root_stage);
+    for (int k = hash ? etl.fx[fx].stage + 1 : etl.fx[fx].root_stage + 1; k < sh->num_stages; k++) {
         const q3stage_t *stage = &sh->stages[k];
         if (k == etl.fx[fx].root_stage || stage->lightmap || stage->white || !stage->map[0] || stage->num_frames ||
             stage->video || stage->num_tcmods || stage->tcgen != Q3TCGEN_BASE || stage->rgbgen_wave ||
@@ -2053,17 +2062,35 @@ static int etl_fx_stage_entry(int fx)
     return -1;
 }
 
-// (etl_fx_stages) the frame's quads again for each further stage of their shader
+/* (etl_fx_stages) the frame's quads again for each further stage of their shader.
+   READY TO SWITCH ON (2026-12-23, review_day/fixes/marks25):
+   - an added stage (wood_mrk's splinters, metal_mrk's ring: GL_SRC_ALPHA GL_ONE) is
+     drawn only the game's way, a soft add in the game's numbers - with etl_fx_soft_add,
+     pt_q3_effect_numbers and the map's full light (pt_maxlight, checked in the shader:
+     R_QUAD_STAGE). Else it is left out, not drawn as a glow at the exposure (the white
+     blobs of marks23's dropped variant);
+   - the effect and its stages are mipped as GL1 mips them (R_QUAD_MIP): read at full
+     size at any distance, a far wood_mrk (150 units and more) showed single bright
+     texels where the game shows their average. Close up and at ~95 units ours and the
+     game's add the same, in a dark room and a lit one (marks25 INDEX). */
 static void etl_add_stage_quads(void)
 {
     if (etl_fx_stages->integer <= 0)
         return;
+    static cvar_t *effect_numbers;
+    if (!effect_numbers)
+        effect_numbers = Cvar_FindVar("pt_q3_effect_numbers");
+    const bool soft_ok = etl_fx_soft_add->integer > 0 && effect_numbers && effect_numbers->value > 0;
     const int n = etl.num_quads;
     for (int i = 0; i < n; i++) {
         const int fx0 = etl_quad_fx[i];
         if (fx0 < 0 || fx0 >= etl.numfx)
             continue;
+        bool chained = false;
         for (int fx = etl_fx_stage_entry(fx0); fx >= 0; fx = etl_fx_stage_entry(fx)) {
+            // an added stage only the game's way (above)
+            if (etl.fx[fx].blend == DECAL_ADD && (!etl.fx[fx].soft_add || !soft_ok))
+                continue;
             if (etl.fx[fx0].handle)
                 etl.fx[fx].handle = etl.fx[fx0].handle;
             r_quad_t *q = etl_new_quad(fx, etl_quad_rgba[i]);
@@ -2072,10 +2099,13 @@ static void etl_add_stage_quads(void)
             const r_quad_t *o = &etl_quads[i];
             memcpy(q->corner, o->corner, sizeof(q->corner));
             memcpy(q->st, o->st, sizeof(q->st));
-            q->flags |= o->flags & (R_QUAD_ST | R_QUAD_CLAMP);
+            q->flags |= (o->flags & (R_QUAD_ST | R_QUAD_CLAMP)) | R_QUAD_MIP | R_QUAD_STAGE;
             q->alpha *= etl_quad_fade[i];
             etl_quad_fade[etl.num_quads - 1] = etl_quad_fade[i];
+            chained = true;
         }
+        if (chained)
+            etl_quads[i].flags |= R_QUAD_MIP;
     }
 }
 
@@ -3578,6 +3608,20 @@ static void etl_load_hold_run(void)
             etl.stale_world[0] = 0;
             if (!scene || scene->num_views < 1)
                 etl.refused_menu = true;
+            /* map_fail_console 1 and ET's FIRST map (the start's "+map et/<x>"): ET at its
+               menu, ours would play the map without it - a window with ET's menu and no
+               word of why, and with a cold shader cache black for minutes first, as the
+               next frame (precache.c, right after this) builds every ray-tracing
+               pipeline. Dropped instead, before that frame: ours back at no game, the
+               console down, the reason its last line (client main.c CL_MapFailFrame).
+               A refusal later in a session keeps the behaviour above (fixes/black23 M1b:
+               ET's menu may start a map that ours then follows). (fixes/mdc25) */
+            if (etl.hold_first && etl.refused_menu && Cvar_VariableInteger("map_fail_console") > 0) {
+                char why[MAX_QPATH * 2 + 64];
+                Q_snprintf(why, sizeof(why), "ET: %s", etl.hold_refused);
+                CL_MapLoadFailed(va("et/%s", etl.map), why, true);
+                Com_Error(ERR_DROP, "ET will not load %s: %s", etl.map, etl.hold_refused);
+            }
         } else {
             Com_WPrintf("ET: its game is not on %s after %u ms (%d frames); its models are made as they come\n", etl.map, t1 - t0, frames);
         }

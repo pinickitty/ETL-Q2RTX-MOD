@@ -161,6 +161,12 @@ typedef struct r_quad_s {
 // with R_QUAD_FILTER: GL_DST_COLOR GL_ONE - what is under it times 1 + its picture x its colour x its alpha, in the game's
 // numbers (an ET bullet mark's bright rim; client etl.c ALL ITS STAGES, etl_fx_stages)
 #define R_QUAD_BRIGHTEN 4096
+// (etl_fx_stages) its picture mipped by the pixel's footprint at its distance, as GL1 mips it - not its full-size
+// picture at any distance (an ET mark and its further stages; client etl.c ALL ITS STAGES)
+#define R_QUAD_MIP 8192
+// (etl_fx_stages) a further stage of an effect's shader: drawn only as the game lays it (a soft add in the game's
+// numbers needs pt_q3_effect_numbers and the map's full light, pt_maxlight), else not drawn at all
+#define R_QUAD_STAGE 16384
 
 #define DLIGHT_CUTOFF       64
 

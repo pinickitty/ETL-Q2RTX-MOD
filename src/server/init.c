@@ -714,6 +714,8 @@ Parses mapcmd into more C friendly form.
 Loads and fully validates the map to make sure server doesn't get killed.
 ==============
 */
+char sv_map_fail_why[256];
+
 bool SV_ParseMapCmd(mapcmd_t *cmd)
 {
     char        expanded[MAX_QPATH];
@@ -724,6 +726,7 @@ bool SV_ParseMapCmd(mapcmd_t *cmd)
 
     // a map load's timing line starts here (Com_LoadFinish: the first world frame)
     Com_LoadBegin();
+    sv_map_fail_why[0] = 0;
 
     // skip the end-of-unit flag if necessary
     if (*s == '*') {
@@ -808,6 +811,8 @@ bool SV_ParseMapCmd(mapcmd_t *cmd)
                 Com_Printf("Couldn't load %s: it has %d brush models, which need "
                            "model indexes up to %d (the most is %d)\n", expanded,
                            cmd->cm.cache->nummodels - 1, slots, MAX_MODELS - 1);
+                Q_snprintf(sv_map_fail_why, sizeof(sv_map_fail_why), "Couldn't load %s: %d brush models, too many",
+                           expanded, cmd->cm.cache->nummodels - 1);
                 CM_FreeMap(&cmd->cm);
                 FS_SetETMode(et_was);
                 return false;
@@ -817,6 +822,7 @@ bool SV_ParseMapCmd(mapcmd_t *cmd)
 
     if (ret < 0) {
         Com_Printf("Couldn't load %s: %s\n", expanded, Q_ErrorString(ret));
+        Q_snprintf(sv_map_fail_why, sizeof(sv_map_fail_why), "Couldn't load %s: %s", expanded, Q_ErrorString(ret));
         return false;
     }
 

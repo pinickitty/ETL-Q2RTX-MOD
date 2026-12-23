@@ -90,8 +90,11 @@ bool CL_CheatsOK(void);
 // present on the command line: "+game rerelease" only picks a game directory.
 bool CL_StartupActionPending(void);
 // A map the map command could not load (server commands.c, map_fail_console):
-// the menu closed and the console shown with the error
-void CL_MapLoadFailed(const char *map);
+// the menu closed and the console shown with the error. why: the reason (NULL:
+// the line above says it); it is printed again as the console's LAST line once
+// the start-up's own lines are out (CL_MapFailFrame) - in a game only when
+// dropping (the caller's ERR_DROP follows), (mdc25)
+void CL_MapLoadFailed(const char *map, const char *why, bool dropping);
 // Perform a renderer restart that a CVAR_FILES/CVAR_REFRESH cvar left pending,
 // instead of letting it land on whatever the next frame happens to be doing.
 // Qcommon_Init calls this after the command line's + commands - "+game
@@ -169,7 +172,7 @@ bool CL_D3_SaveGame(const char *game, const char *slot, bool load);
 #define CL_ForwardToServer()            false
 #define CL_CheatsOK()                   (bool)Cvar_VariableInteger("cheats")
 #define CL_StartupActionPending()       false
-#define CL_MapLoadFailed(map)           (void)0
+#define CL_MapLoadFailed(map, why, d)   (void)0
 #define CL_ApplyPendingRestart()        (void)0
 
 #define Con_Init()                      (void)0

@@ -214,7 +214,22 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 
 	uint texture_index = info.x;
 	float alpha = uintBitsToFloat(info.y);
-	vec4 color = global_textureLod(texture_index, uv, 0);
+	/* info.w bit 13 (SPRITE_INFO_MIP, client etl.c ALL ITS STAGES, etl_fx_stages): an
+	   Enemy Territory mark's picture mipped as GL1 mips it - texels per pixel at its
+	   distance, the quad's side (world units) in the second texel. Read at its full
+	   size at any distance, a far wood_mrk's pale splinters were single bright texels
+	   (orange sparks on a dark ceiling) where the game shows their average. Not with
+	   bit 2 (corner (s, t)), which has that texel */
+	float lod = 0.0;
+	if ((info.w & 8196u) == 8192u)
+	{
+		const float side = uintBitsToFloat(texelFetch(sprite_texure_buffer, sprite_index * 2 + 1).x);
+		const vec2 size = vec2(global_textureSize(texture_index, 0));
+		const float pixel_angle = 2.0 / (abs(global_ubo.P[1][1]) * float(global_ubo.height));
+		if (side > 0.0)
+			lod = log2(max(length(at - global_ubo.cam_pos.xyz) * pixel_angle * max(size.x, size.y) / side, 1.0));
+	}
+	vec4 color = global_textureLod(texture_index, uv, lod);
 	const vec3 picture = color.rgb;    // (before its tint: pt_q3_effect_numbers)
 
 	/* info.w bit 5 (SPRITE_INFO_GLOW): a Doom 3 added particle - fire, smoke
@@ -305,14 +320,18 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 		   etl_fx_stages) - the screen's numbers times 1 + c, c its picture's
 		   numbers x its colour x its alpha (the decal's fade): its rim lighter
 		   than the wall. As light: that factor to the power 2.2, a multiply of
-		   the albedo of the surface right behind it, as a wound's (-1.25), past 1
-		   (update_payload_filter keeps up to 4) */
+		   the albedo of the surface behind it, past 1 (update_payload_filter keeps
+		   up to 4; primary_rays.rgen holds that albedo at 1, as the game's screen
+		   clips at white) */
 		if ((info.w & 4096u) != 0u)
 		{
 			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
 			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
 			vec3 c = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint * clamp(alpha, 0.0, 1.0), vec3(0.0), vec3(1.0));
-			return vec4(pow(vec3(1.0) + c, vec3(2.2)), -1.25);
+			/* -1.0 as the mark's own darkening, not a Doom 3 wound's -1.25: the game's
+			   decal is already cut to its surface, and pt_d3_wound_reach (a Doom 3
+			   setting) is not to say where an ET mark's rim shows (marks25) */
+			return vec4(pow(vec3(1.0) + c, vec3(2.2)), -1.0);
 		}
 		// info.w bit 6 (SPRITE_INFO_FILTER): a Doom 3 wound on a body (client
 		// doom3.c WOUNDS: hurt02, GL_DST_COLOR GL_ZERO) - what is under it times
@@ -356,6 +375,14 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 		// (fx21) bit 10 (SPRITE_INFO_SOFT_ORDER, etl_fx_soft_order): -3.5 - laid at its place, unfogged
 		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), (info.w & 1024u) != 0u ? -3.5 : -3.0);
 	}
+
+	/* info.w bit 14 (SPRITE_INFO_STAGE, etl_fx_stages): a further stage of an ET effect's
+	   shader (a mark's pale splinters or ring) is drawn only as the game lays it - the
+	   soft add above, in the game's numbers at its full light. Where that is not on
+	   (pt_q3_effect_numbers 0, a map with no full light) it is left out: as a glow at the
+	   exposure, below, metal_mrk's ring blew out white (review_day/fixes/marks23 crop 05) */
+	if ((info.w & 16384u) != 0u)
+		return vec4(0.0);
 
 	// info.w bit 0: the sprite is an additive corona - a rerelease misc_flare
 	// image is greyscale with no alpha channel at all, so its brightness is
