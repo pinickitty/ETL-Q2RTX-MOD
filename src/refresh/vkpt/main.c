@@ -9593,16 +9593,59 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 			wait_stages[gpu] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 		}
 
+		/* A TRACE SIGNAL NOBODY WAITED FOR (2026-12-23, review_day/fixes/vk31;
+		   VUID-vkQueueSubmit-pSignalSemaphores-00067 at play29's map change).
+		   trace_finished[i] is signalled by frame N's trace submission below and
+		   waited only here, by frame N+1, as "the previous frame's". That holds
+		   while every frame renders a world. A frame that does not call
+		   R_RenderFrame (the console / load screen frames of a map change: 13 of
+		   them in vk31's repro, supply -> goldrush; any 2D-only frame) or leaves
+		   it before this point (no swapchain, cpu_bench, vkpt_prepare_frame
+		   false) leaves frame N's signal pending; when the next world frame has
+		   N's index again (an odd number of such frames in between - 4 of 7 map
+		   changes in vk31's repro) it signalled trace_finished[i] a second time
+		   with no wait between: a binary semaphore signalled twice, which the
+		   spec forbids (harmless on this driver, not guaranteed). Now this frame
+		   also waits for its own index's old signal while it is still pending.
+		   That signal is two or more frames old and its frame's fence was waited
+		   in R_BeginFrame, so the wait is already met: no stall, nothing on the
+		   input path. */
+		VkSemaphore trace_waits[2 * VKPT_MAX_GPUS];
+		VkPipelineStageFlags trace_wait_stages[2 * VKPT_MAX_GPUS];
+		uint32_t trace_wait_devices[2 * VKPT_MAX_GPUS];
+		int num_trace_waits = 0;
+		for (int gpu = 0; gpu < qvk.device_count; gpu++)
+		{
+			if (*prev_trace_signaled)
+			{
+				trace_waits[num_trace_waits] = prev_trace_semaphores[gpu];
+				trace_wait_stages[num_trace_waits] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+				trace_wait_devices[num_trace_waits++] = gpu;
+			}
+			if (*curr_trace_signaled)
+			{
+				trace_waits[num_trace_waits] = trace_semaphores[gpu];
+				trace_wait_stages[num_trace_waits] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+				trace_wait_devices[num_trace_waits++] = gpu;
+			}
+		}
+		if (*curr_trace_signaled)
+			Com_DPrintf("Vulkan: frame %llu waits for frame %llu's trace signal, not waited before (%llu frames without a world between)\n",
+				(unsigned long long)qvk.frame_counter,
+				(unsigned long long)qvk.semaphores[qvk.current_frame_index][0].trace_signal_frame,
+				(unsigned long long)(qvk.frame_counter - qvk.semaphores[qvk.current_frame_index][0].trace_signal_frame - 1));
+
 		vkpt_submit_command_buffer(
 			transfer_cmd_buf, 
 			qvk.queue_transfer, 
 			all_device_mask, 
-			(*prev_trace_signaled) ? qvk.device_count : 0, prev_trace_semaphores, wait_stages, device_indices, 
+			num_trace_waits, trace_waits, trace_wait_stages, trace_wait_devices, 
 			qvk.device_count, transfer_semaphores, device_indices, 
 			VK_NULL_HANDLE);
 
 		
 		*prev_trace_signaled = false;
+		*curr_trace_signaled = false;
 
 		
 
@@ -9931,6 +9974,7 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
 			VK_NULL_HANDLE);
 
 		*curr_trace_signaled = true;
+		qvk.semaphores[qvk.current_frame_index][0].trace_signal_frame = qvk.frame_counter;
 	}
 
 	{
@@ -12643,6 +12687,16 @@ R_Init_RTX(bool total)
 	_VK(vkpt_initialize_all(VKPT_INIT_DEFAULT));
 	_VK(vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER));
 	_VK(vkpt_initialize_all(VKPT_INIT_SWAPCHAIN_RECREATE));
+
+	/* (pt_init_fast, textures.c vkpt_textures_prefetch) the swapchain and every
+	   screen image were just made at the DLSS mode's sizes: InitDLSSCvars, run
+	   before them (vkpt_init_frontend), picks the mode and raises DLSS's
+	   "recreate the swapchain" - which the first frame then did, all of it again:
+	   300-430 ms more black at every start and vid_restart (vk31 logs/vr_dbg2/3:
+	   "Swapchain ... [DLSS settings changed]" twice). 1: that first rebuild is not
+	   done; a mode changed later still rebuilds. 0 = as before. */
+	if (Cvar_Get("pt_init_fast", "0", 0)->integer > 0)
+		DLSSSwapChainRecreated();
 
 	if (build_notice && build_stamp.cold) {
 		build_stamp.start_ms = Sys_Milliseconds() - build_t0;

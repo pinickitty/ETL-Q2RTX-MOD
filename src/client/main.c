@@ -3525,11 +3525,36 @@ static bool cl_map_failed;
 static char cl_map_fail_text[MAX_STRING_CHARS];
 static unsigned cl_map_fail_due;
 
+/* A MISTYPED MAP WHILE PLAYING (2026-12-23, review_day/fixes/vk31; play29 fault 2).
+   "map et/suply" on supply: no such bsp, the server keeps its map and the game
+   goes on - but the line said "staying at the console" and nothing showed on the
+   screen (the box is only drawn at no game; at the stream's notify time the line
+   is a small one at the top). Now the line says what happens ("staying on
+   et/etl_supply") and the same box is drawn over the game for
+   CL_MAP_FAIL_PLAY_MS, below the middle (the crosshair's; at 0.25 it hid ET's own
+   centre lines, "WARMUP: Match begins in", which also drew over it). No game,
+   or a map ET refuses (dropping): as before. */
+#define CL_MAP_FAIL_PLAY_MS 6000
+static char cl_map_fail_play[MAX_STRING_CHARS];
+static unsigned cl_map_fail_play_until;
+
 void CL_MapLoadFailed(const char *map, const char *why, bool dropping)
 {
+    const bool staying = cls.state >= ca_connected && !dropping;
+
     cl_map_failed = true;
+    if (staying) {
+        const char *current = cl.mapname[0] ? cl.mapname : "the current map";
+        Com_EPrintf("Map \"%s\" did not load (%s): staying on %s.\n", map,
+                    why && why[0] ? why : "the line above says why", current);
+        Q_snprintf(cl_map_fail_play, sizeof(cl_map_fail_play), "Map \"%s\" did not load: %s. Staying on %s.", map,
+                   why && why[0] ? why : "see the console", current);
+        cl_map_fail_play_until = cls.realtime + CL_MAP_FAIL_PLAY_MS;
+        return;
+    }
     Com_EPrintf("Map \"%s\" did not load (%s): staying at the console.\n", map,
                 why && why[0] ? why : "the line above says why");
+    cl_map_fail_play[0] = 0;
     // in a game the map it plays stays (a mistyped name): nothing to show later
     if (cls.state < ca_connected || dropping) {
         Q_snprintf(cl_map_fail_text, sizeof(cl_map_fail_text), "Map \"%s\" did not load: %s", map,
@@ -3648,6 +3673,13 @@ void CL_DrawNotices(void)
                build_cold->integer, build_cold->integer == 1 ? "" : "s"), 0.75f);
     if (cl_map_fail_shown[0] && cls.state <= ca_disconnected)
         cl_draw_notice_box("Map did not load", MakeColor(255, 80, 64, 255), cl_map_fail_shown, 0.5f);
+    // (vk31) a mistyped map while playing: the game goes on, the box for a few seconds
+    if (cl_map_fail_play[0]) {
+        if (cls.state < ca_connected || (int)(cls.realtime - cl_map_fail_play_until) >= 0)
+            cl_map_fail_play[0] = 0;
+        else
+            cl_draw_notice_box("Map did not load", MakeColor(255, 80, 64, 255), cl_map_fail_play, 0.68f);
+    }
 }
 
 bool CL_StartupActionPending(void)

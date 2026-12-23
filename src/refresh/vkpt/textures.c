@@ -101,10 +101,22 @@ extern cvar_t* cvar_pt_nearest;
 extern cvar_t* cvar_pt_bilerp_chars;
 extern cvar_t* cvar_pt_bilerp_pics;
 
+/* THE RENDERER'S START, SHORTER (2026-12-23, review_day/fixes/vk31; pt_init_fast,
+   0 = as before). vid_restart was black ~6 s (play29 crop 10: 1.3-6.0 s; stock ET's
+   GL1 0.6 s), and every start of the game paid the same. Timed (vk31 logs/vr_dbg*):
+   of R_Init_RTX's ~4.9 s, 2.3-2.65 s were THIS prefetch - prefetch.txt names Quake II
+   RTX's 20 first-person weapon skins, read with their normal and emissive maps from
+   q2rtx_media.pkz (16 MB TGAs, ~100 MB decoded) and kept for good, for Quake II's
+   weapon switch. Enemy Territory never draws them. pt_init_fast 1: not read while
+   ET's game runs (etl_game); a Quake II map still finds them when it first draws
+   them. 2: never. The other half is in vkpt main.c R_Init_RTX. */
 void vkpt_textures_prefetch()
 {
     char * buffer = NULL;
     char const * filename = "prefetch.txt";
+    const int init_fast = Cvar_Get("pt_init_fast", "0", 0)->integer;
+    if (init_fast >= 2 || (init_fast == 1 && Cvar_VariableInteger("etl_game") > 0))
+        return;
     FS_LoadFile(filename, (void**)&buffer);
     if (buffer == NULL)
     {

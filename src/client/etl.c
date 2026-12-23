@@ -123,6 +123,7 @@ static cvar_t *etl_dlights_linear;   // >0: a dlight as GL1 lays it (its light f
 static cvar_t *etl_dlights_gl1;      // >0: a ball dlight laid exactly as GL1 lays it, in the screen's numbers and not traced, its intensity x this - see FLASH LIGHT, GL1
 static cvar_t *etl_decals_ink;       // 1: a black-blend mark (a bullet hole) laid on the surface's albedo - see THE HOLE ON THE SURFACE (review_day/fixes/far29)
 static cvar_t *etl_decals_ink_power; // (etl_decals_ink) the power its (1 - alpha) is made light with; 0: 2.2
+static cvar_t *etl_decals_movers;    // 1: a mark on a brush model (a door, a lift) kept on it and moved with it - see MARKS ON MOVERS (review_day/fixes/ink31)
 static cvar_t *etl_decals_scene;     // 1: a decal for one scene only (the shadow blobs) kept apart from the marks, which then last their life - see MARKS LAST THEIR LIFE
 static cvar_t *etl_decals_project;   // 1: a four-point decal (the players' shadow blobs) is put down where ET projects it - see ET's decals
 static cvar_t *etl_dlights_log;      // (debug) >0: this many frames, every dlight the game hands over, logged - see FLASH LIGHT
@@ -315,6 +316,8 @@ typedef struct {
     float       corner[4][3];   // r_quad_t's order
     byte        rgba[4];
     unsigned    fade_start, end;    // cls.realtime; end 0: this frame only
+    int         bmodel;         // (etl_decals_movers) the inline model "*n" it lies on, 0: the world
+    float       local[4][3];    // (etl_decals_movers) its corners in that model's own space
 } etl_decal_t;
 static etl_decal_t etl_decals[ETL_MAX_DECALS];
 static etl_decal_t etl_scene_decals[ETL_MAX_SCENE_DECALS];
@@ -2424,13 +2427,36 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
    projection to the first solid its middle meets within its length (a bullet
    hole's is on its wall already and moves by nothing). 0: where its points are,
    as before. */
-static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
+static int etl_decal_mover_hit(const ete_scene_t *scene, const vec3_t mid, const vec3_t way, float len, float *frac);
+static void etl_decal_to_mover(const ete_scene_t *scene, int n, etl_decal_t *dec);
+static bool etl_decal_place(const ete_scene_t *scene, const ete_decal_t *d, etl_decal_t *out)
 {
+    out->bmodel = 0;
     if (d->num_points == 4) {
         static const int order[4] = { 1, 0, 3, 2 };     // ET's st (0,0) (0,1) (1,1) (1,0) at 0..3
         vec3_t back;
+        int mover = 0;
         VectorScale(d->projection, -0.25f, back);
-        if (etl_decals_project->integer > 0 && cl.bsp && d->projection[3] > 0) {
+        // (etl_decals_movers) a mark with a life onto a brush model met before the world
+        if (etl_decals_movers->integer > 0 && cl.bsp && d->projection[3] > 0 && d->life_time > 0) {
+            vec3_t mid, way, end;
+            trace_t tr;
+            VectorClear(mid);
+            for (int k = 0; k < 4; k++)
+                VectorAdd(mid, d->points[k], mid);
+            VectorScale(mid, 0.25f, mid);
+            VectorCopy(d->projection, way);
+            if (VectorNormalize(way) > 0) {
+                float frac = 1;
+                VectorMA(mid, d->projection[3], way, end);
+                CM_BoxTrace(&tr, mid, end, vec3_origin, vec3_origin, cl.bsp->nodes, MASK_SOLID);
+                if (!tr.startsolid)
+                    frac = tr.fraction;
+                if ((mover = etl_decal_mover_hit(scene, mid, way, d->projection[3], &frac)) > 0)
+                    VectorScale(way, frac * d->projection[3] - 0.25f, back);
+            }
+        }
+        if (!mover && etl_decals_project->integer > 0 && cl.bsp && d->projection[3] > 0) {
             vec3_t mid, way, end;
             trace_t tr;
             VectorClear(mid);
@@ -2447,6 +2473,8 @@ static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
         }
         for (int k = 0; k < 4; k++)
             VectorAdd(d->points[order[k]], back, out->corner[k]);
+        if (mover)
+            etl_decal_to_mover(scene, mover, out);
         return true;
     }
     if (!cl.bsp)
@@ -2485,6 +2513,79 @@ static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
     return true;
 }
 
+/* MARKS ON MOVERS (etl_decals_movers; 2026-12-23, review_day/fixes/ink31). A bullet
+   hole was a square at the four points ET handed over, moved along its projection
+   onto the WORLD (etl_decals_project). GL1 projects it onto every surface its
+   projector box reaches - a brush model's too (tr_world.c R_AddBrushModelSurfaces:
+   the frame's projectors taken into the model's own space, R_ProjectDecalOntoSurface
+   keeps the result on the model, bmodel->decals) - so a hole in a door lies on the
+   door and goes with it. Supply's bunker door (*10): the shots stop ~17 units in front
+   of its face (on its clip), GL1's projector (42-72 deep) puts the holes on the door,
+   ours hung there in the air, and when the door swung open they stayed in the empty
+   doorway (review_day/fixes/ink31 crops/05). 1: the projection also traced into each
+   brush model of the scene (in its own space); if one is met before the world, the
+   square is put on it, kept in
+   its space and drawn where the model is each frame - not while the model is not in
+   the scene (GL1's decal is the model's). 0: the world only, as before.
+   Returns the brush model's number (0 none) and its fraction of the projection. */
+static int etl_decal_mover_hit(const ete_scene_t *scene, const vec3_t mid, const vec3_t way, float len, float *frac)
+{
+    int best = 0;
+    if (!scene || !cl.bsp || len <= 0)
+        return 0;
+    for (int i = 0; i < scene->num_entities; i++) {
+        const ete_entity_t *e = &scene->entities[i];
+        if (e->type != ETE_ENT_MODEL || e->model_type != ETE_MODEL_BRUSH || !e->model_name || e->model_name[0] != '*')
+            continue;
+        const int n = atoi(e->model_name + 1);
+        if (n <= 0 || n >= cl.bsp->nummodels || !cl.bsp->models[n].headnode)
+            continue;
+        const mmodel_t *m = &cl.bsp->models[n];
+        vec3_t rel, lm, lw, end;
+        VectorSubtract(mid, e->origin, rel);
+        for (int a = 0; a < 3; a++) {
+            lm[a] = DotProduct(rel, e->axis[a]);
+            lw[a] = DotProduct(way, e->axis[a]);
+        }
+        bool near = true;
+        for (int a = 0; a < 3; a++)
+            if (lm[a] < m->mins[a] - len - 1 || lm[a] > m->maxs[a] + len + 1)
+                near = false;
+        if (!near)
+            continue;
+        trace_t tr;
+        VectorMA(lm, len, lw, end);
+        CM_BoxTrace(&tr, lm, end, vec3_origin, vec3_origin, m->headnode, MASK_SOLID);
+        if (tr.startsolid || tr.fraction >= *frac)
+            continue;
+        *frac = tr.fraction;
+        best = n;
+    }
+    return best;
+}
+
+/* the corners of a mark on brush model n in its own space (etl_decals_movers) */
+static void etl_decal_to_mover(const ete_scene_t *scene, int n, etl_decal_t *dec)
+{
+    char name[16];
+    Q_snprintf(name, sizeof(name), "*%d", n);
+    for (int i = 0; i < scene->num_entities; i++) {
+        const ete_entity_t *e = &scene->entities[i];
+        if (e->model_type != ETE_MODEL_BRUSH || !e->model_name || strcmp(e->model_name, name))
+            continue;
+        for (int k = 0; k < 4; k++) {
+            vec3_t rel;
+            VectorSubtract(dec->corner[k], e->origin, rel);
+            for (int a = 0; a < 3; a++)
+                dec->local[k][a] = DotProduct(rel, e->axis[a]);
+        }
+        dec->bmodel = n;
+        if (etl_show->integer > 1)
+            Com_Printf("ET: mark on brush model *%d at %.0f %.0f %.0f: moves with it\n", n, dec->corner[0][0], dec->corner[0][1], dec->corner[0][2]);
+        return;
+    }
+}
+
 /* MARKS LAST THEIR LIFE (etl_decals_scene; 2026-12-23, review_day/fixes/mip27). The
    players' shadow blobs (cg_shadows 1: CG_ImpactMark markShadowTorso / markShadowFoot,
    life -1) are decals for one scene: three a player every frame. They went into the
@@ -2507,7 +2608,7 @@ static void etl_take_decals(const ete_scene_t *scene)
         if (fx >= 0 && d->shader > 0)
             etl.fx[fx].handle = d->shader;
         etl_decal_t dec;
-        if (fx < 0 || !etl_decal_place(d, &dec)) {
+        if (fx < 0 || !etl_decal_place(scene, d, &dec)) {
             etl.fx_dropped++;
             continue;
         }
@@ -2539,7 +2640,7 @@ static void etl_take_decals(const ete_scene_t *scene)
     }
 }
 
-static void etl_add_decals(void)
+static void etl_add_decals(const ete_scene_t *scene)
 {
     // (etl_decals_scene) this scene's own first - the newest - then the kept ones
     const int n = etl.num_scene_decals + etl.num_decals_kept;
@@ -2558,10 +2659,28 @@ static void etl_add_decals(void)
         } else if (cls.realtime > d->fade_start) {
             fade = (float)(d->end - cls.realtime) / (float)max(d->end - d->fade_start, 1u);
         }
+        // (etl_decals_movers) on a brush model: where the model is now, and not while it is not in the scene
+        const ete_entity_t *mover = NULL;
+        if (d->bmodel > 0) {
+            char name[16];
+            Q_snprintf(name, sizeof(name), "*%d", d->bmodel);
+            for (int k = 0; k < scene->num_entities && !mover; k++)
+                if (scene->entities[k].model_type == ETE_MODEL_BRUSH && scene->entities[k].model_name &&
+                    !strcmp(scene->entities[k].model_name, name))
+                    mover = &scene->entities[k];
+            if (!mover)
+                continue;
+        }
         r_quad_t *q = etl_new_quad(fx, d->rgba);
         if (!q)
             return;
-        memcpy(q->corner, d->corner, sizeof(q->corner));
+        if (mover) {
+            for (int k = 0; k < 4; k++)
+                for (int a = 0; a < 3; a++)
+                    q->corner[k][a] = mover->origin[a] + d->local[k][0] * mover->axis[0][a] +
+                        d->local[k][1] * mover->axis[1][a] + d->local[k][2] * mover->axis[2][a];
+        } else
+            memcpy(q->corner, d->corner, sizeof(q->corner));
         q->alpha *= fade;
         /* THE HOLE ON THE SURFACE (2026-12-23, review_day/fixes/far29; etl_decals_ink).
            A bullet hole's first stage is GL_ZERO GL_ONE_MINUS_SRC_ALPHA (bullet_mrk,
@@ -2960,7 +3079,7 @@ void CL_ETL_RenderView(void)
                 if (view->first_poly + i < scene->num_polys)
                     etl_add_poly(scene, &scene->polys[view->first_poly + i]);
             etl_take_decals(scene);
-            etl_add_decals();
+            etl_add_decals(scene);
             etl_add_stage_quads();
         }
         // its dynamic lights as ours, as GL1 takes them (a radius and an
@@ -4793,6 +4912,7 @@ void CL_ETL_Init(void)
     etl_decals_scene = Cvar_Get("etl_decals_scene", "0", 0);
     etl_decals_ink = Cvar_Get("etl_decals_ink", "0", 0);
     etl_decals_ink_power = Cvar_Get("etl_decals_ink_power", "0", 0);
+    etl_decals_movers = Cvar_Get("etl_decals_movers", "0", 0);
     Cvar_Get("etl_mdc_signed", "0", 0);     // (refresh/model_mdc.c, read at a model's load) - here so maps/et.cfg's mapcvar finds it
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);

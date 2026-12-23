@@ -206,6 +206,7 @@ typedef struct semaphore_group_s {
 	VkSemaphore primary_finished;
 	VkSemaphore fog_finished;
 	bool trace_signaled;
+	uint64_t trace_signal_frame;	// qvk.frame_counter of the frame that signalled trace_finished (main.c)
 } semaphore_group_t;
 
 typedef struct QVK_s {
