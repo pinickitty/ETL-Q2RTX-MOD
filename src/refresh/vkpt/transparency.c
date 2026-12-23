@@ -60,6 +60,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPRITE_INFO_SRC_ALPHA  512  // ... its picture x its alpha (GL_SRC_ALPHA)
 #define SPRITE_INFO_SOFT_ORDER 1024 // ... r_quad_t R_QUAD_SOFT_ORDER: laid in the drawing order, unfogged (etl_fx_soft_order)
 #define SPRITE_INFO_NOFOG      2048 // r_quad_t R_QUAD_NOFOG: a nofog shader's (etl_fx_nofog; shader sprite_dominant_flags)
+#define SPRITE_INFO_BRIGHTEN   4096 // r_quad_t R_QUAD_BRIGHTEN (with FILTER): what is under it times 1 + its picture (etl_fx_stages)
 #define SPRITE_INFO_ORDER_SHIFT 16  // bits 16-31: r_quad_t.order, its place in the game's drawing order (GL1 ORDER, pt_q3_effect_gl_order); 0 by distance
 #define SPRITE_UV_SCALE        4096.0f  // 16 bits signed: +-8, in 1/4096ths
 
@@ -1582,7 +1583,8 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 		if ((q->flags & R_QUAD_COLOR) && q->blend == DECAL_BLEND)
 			sprite_info[3] |= SPRITE_INFO_COLOR;
 		if ((q->flags & R_QUAD_FILTER) && q->blend == DECAL_DARKEN)
-			sprite_info[3] |= SPRITE_INFO_FILTER | ((q->flags & R_QUAD_STAIN) ? SPRITE_INFO_STAIN : 0);
+			sprite_info[3] |= SPRITE_INFO_FILTER | ((q->flags & R_QUAD_STAIN) ? SPRITE_INFO_STAIN : 0) |
+			                  ((q->flags & R_QUAD_BRIGHTEN) ? SPRITE_INFO_BRIGHTEN : 0);
 		if ((q->flags & R_QUAD_SOFT_ADD) && q->blend == DECAL_ADD)
 			sprite_info[3] |= SPRITE_INFO_SOFT_ADD | ((q->flags & R_QUAD_SRC_ALPHA) ? SPRITE_INFO_SRC_ALPHA : 0) |
 			                  ((q->flags & R_QUAD_SOFT_ORDER) ? SPRITE_INFO_SOFT_ORDER : 0);

@@ -43,6 +43,7 @@ tracer's smooth shading on a moving part barely shows the difference.
 
 #include "shared/shared.h"
 #include "common/common.h"
+#include "common/cvar.h"
 #include "common/files.h"
 #include "format/md3.h"
 #include "refresh/models.h"
@@ -223,6 +224,25 @@ bool MOD_ConvertMDC(byte **data, int *len)
         dst += nverts * sizeof(dmd3coord_t);
 
         mh.ofs_verts = LittleLong((uint32_t)(dst - mesh_start));
+        /* A COMPRESSED FRAME'S NEGATIVE CORNERS (etl_mdc_signed; 2026-12-23,
+           review_day/fixes/black23). LittleShort is (uint16_t)(x) here
+           (shared.h), so a base vertex at -1 read as 65535: plus the offset,
+           clamped to 32767 - 512 units out, 8 m. Every compressed frame of an
+           .mdc with a corner below 0 on any axis drew triangles to that far
+           point. etl_supply's office chair (chair_office3.mdc, ET: props_chair)
+           knocked over by a grenade plays its fall up to frame 27 (15 of
+           frames 1-27 are compressed): dark walls of triangles across the
+           room for ~2.3 s; frame 0 and the base frames were right, so a chair
+           at rest was. Five more .mdc in the installed paks have such frames
+           (pak0's hiback5 and sidechair3 chairs, weaphits/bullet; et_village's
+           waving curtain 2curt_lghtwind, 203 frames). 1: the base corner
+           read as the signed number it is (ET: tr_mesh.c LerpCMeshVertexes).
+           0: as before. Read at the model's load (a model loaded already
+           keeps its frames until it is loaded again: the next map). */
+        static cvar_t *mdc_signed;
+        if (!mdc_signed)
+            mdc_signed = Cvar_Get("etl_mdc_signed", "0", 0);
+        const bool signed_base = mdc_signed->integer > 0;
         for (uint32_t f = 0; f < num_frames; f++) {
             const int b = rd16(surf + o_fbase + f * 2), c = rd16(surf + o_fcomp + f * 2);
             const byte *base = surf + o_xyz + (size_t)b * nverts * 8;
@@ -236,7 +256,7 @@ bool MOD_ConvertMDC(byte **data, int *len)
                     for (int k = 0; k < 3; k++) {
                         // a step is 0.05 units, an MD3 unit 1/64
                         const float d = ((float)((ofs >> (8 * k)) & 255) - 127.0f) * 0.05f / MD3_XYZ_SCALE;
-                        int p = (int)LittleShort(vert.point[k]) + (int)Q_rint(d);
+                        int p = (signed_base ? (int)(int16_t)LittleShort(vert.point[k]) : (int)LittleShort(vert.point[k])) + (int)Q_rint(d);
                         p = p < -32768 ? -32768 : p > 32767 ? 32767 : p;
                         vert.point[k] = LittleShort((int16_t)p);
                     }

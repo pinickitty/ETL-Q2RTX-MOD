@@ -2234,6 +2234,7 @@ void SV_Init(void)
     sv_ghostime->changed = sv_sec_timeout_changed;
     sv_ghostime->changed(sv_ghostime);
     sv_idlekick = Cvar_Get("sv_idlekick", "0", 0);
+    Cvar_Get("map_fail_console", "0", 0);     // 1: a map that does not load shows the console with the error (commands.c SV_Map)
     // wide coordinates (common/msg.c, SV_WideCoords): 1 = maps past +-4096,
     // 2 = every map (to try the 32-bit path anywhere), 0 = never. Read at map load
     sv_wide_coords = Cvar_Get("sv_wide_coords", "1", 0);

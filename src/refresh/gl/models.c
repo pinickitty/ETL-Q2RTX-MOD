@@ -392,8 +392,14 @@ int MOD_LoadMD3_GL(model_t *model, const void *rawdata, size_t length, const cha
         return Q_ERR_BAD_EXTENT;
     if (header.ofs_frames % q_alignof(dmd3frame_t))
         return Q_ERR_BAD_ALIGN;
-    if (header.num_meshes < 1)
-        return Q_ERR_TOO_FEW;
+    /* A MODEL OF TAGS ONLY (2026-12-23, review_day/fixes/marks23): ET's v_*_hand.md3
+       (silencedcolt, adrenaline, brown30cal, bazooka, mp34) have frames and tags but no
+       surface - the game moves weapon parts by their tags (its own front end). An
+       empty model, as an MD2 with no triangles is, not a load error. */
+    if (header.num_meshes < 1) {
+        model->type = MOD_EMPTY;
+        return Q_ERR_SUCCESS;
+    }
     if (header.num_meshes > MD3_MAX_MESHES)
         return Q_ERR_TOO_MANY;
     if (header.ofs_meshes > length)

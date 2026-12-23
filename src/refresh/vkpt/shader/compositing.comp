@@ -92,9 +92,10 @@ void mean_light(ivec2 ipos, vec3 normal, float most_lf, float most_hf, inout vec
 /* pt_q3_effect_layer_in_numbers (global_ubo.h): what the game's framebuffer shows for a
    layer of premultiplied numbers `n` at alpha `a` over the light `b`, in the numbers of
    full light `white`, made light again */
-vec3 q3_layer_over_in_numbers(vec3 n, float a, vec3 b, float white)
+vec3 q3_layer_over_in_numbers(vec3 n, float a, vec3 b, float white, vec3 e)
 {
-	vec3 shown = n + (1.0 - a) * linear_to_srgb(max(b, vec3(0.0)) / white);
+	// (fx23) e: what more of the picture behind each channel lets through (pt_q3_soft_through)
+	vec3 shown = n + ((1.0 - a) + e) * linear_to_srgb(max(b, vec3(0.0)) / white);
 	return srgb_to_linear(clamp(shown, vec3(0.0), vec3(64.0))) * white;
 }
 
@@ -105,22 +106,29 @@ vec3 q3_layer_over_in_numbers(vec3 n, float a, vec3 b, float white)
    at `behind` - its slope, by the luminance, as 1 - alpha, and the colour that meets it
    there - so a picture behind a little off the mean still gets near what the game gives,
    and the mean's own noise moves the layer to second order only. Units of final_color. */
-vec4 q3_layer_in_numbers(vec4 layer, vec3 behind)
+/* (fx23, pt_q3_soft_through) `soft`: m = the ET soft stack's alpha a x (1 - the other
+   effects' alpha) (primary_rays.rgen store_particle_motion). GL1 lays the stack as
+   S + (1 - S) x behind channel by channel; the layer's one alpha a = max(S) let through
+   1 - a in every channel - (a - S) x (1 - the others' alpha) too little. S = a x its
+   hue (brightest channel 1), the hue taken from the layer's numbers: m x (1 - hue) more
+   is let through. Exact for a layer that is all soft stack */
+vec4 q3_layer_in_numbers(vec4 layer, vec3 behind, float soft)
 {
 	const float white = global_ubo.pt_maxlight;
 	const float a = clamp(layer.a, 0.0, 1.0);
-	if (!(white > 0.0) || a <= 1.0 / 512.0 || a >= 1.0
+	if (!(white > 0.0) || a <= 1.0 / 512.0 || (a >= 1.0 && !(soft > 0.0))
 		|| !all(greaterThanEqual(layer.rgb, vec3(-1e6))) || !all(lessThan(layer.rgb, vec3(1e6))))
 		return layer;
 	const vec3 lit = max(layer.rgb, vec3(0.0));
 	const vec3 c = clamp(lit / (a * white), vec3(0.0), vec3(1.0));
 	const vec3 extra = max(lit - c * (a * white), vec3(0.0));
 	const vec3 n = linear_to_srgb(c) * a;
+	const vec3 e = clamp(soft, 0.0, 1.0) * clamp(vec3(1.0) - n / max(max(n.r, max(n.g, n.b)), 1e-4), vec3(0.0), vec3(1.0));
 	const vec3 b = clamp(behind, vec3(0.0), vec3(64.0 * white));
-	const vec3 target = q3_layer_over_in_numbers(n, a, b, white);
+	const vec3 target = q3_layer_over_in_numbers(n, a, b, white, e);
 	const vec3 h = max(b * 0.05, vec3(white * 1e-3));
 	const vec3 lo = max(b - h, vec3(0.0)), hi = b + h;
-	const vec3 slope = (q3_layer_over_in_numbers(n, a, hi, white) - q3_layer_over_in_numbers(n, a, lo, white)) / (hi - lo);
+	const vec3 slope = (q3_layer_over_in_numbers(n, a, hi, white, e) - q3_layer_over_in_numbers(n, a, lo, white, e)) / (hi - lo);
 	float through = clamp(dot(clamp(slope, vec3(0.0), vec3(1.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
 	// (2: RR's alpha kept as it was, the colour alone made to meet the game's at `behind`)
 	if (global_ubo.pt_q3_effect_layer_in_numbers > 1.5)
@@ -331,7 +339,13 @@ main()
 	if(layer_numbers && fx_layer.a > 1.0 / 512.0 && bitCount(checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
 	{
 		const vec3 behind = q3_compose_fog(ipos, mean_color, mean_color);
-		vec4 laid = q3_layer_in_numbers(vec4(fx_layer.rgb / STORAGE_SCALE_HDR, fx_layer.a), behind);
+		float soft = 0.0;
+		if (global_ubo.pt_q3_soft_through > 0.0)
+		{
+			const float z = imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).z;
+			soft = (z >= 0.5) ? z - 1.0 : -z;
+		}
+		vec4 laid = q3_layer_in_numbers(vec4(fx_layer.rgb / STORAGE_SCALE_HDR, fx_layer.a), behind, soft);
 		imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, vec4(laid.rgb * STORAGE_SCALE_HDR, laid.a));
 	}
 

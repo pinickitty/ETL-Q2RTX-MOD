@@ -1232,6 +1232,17 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 	// (fx21) a nofog card covering the pixel most (etl_fx_soft_order): 0, the layer left out of the map's fog
 	motion.w = (ray_payload_effects.dominant_alpha > 0.0 && (ray_payload_effects.dominant_particle & DOMINANT_NOFOG) == 0u)
 		? min(ray_payload_effects.dominant_t * abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz))), 65000.0) : 0.0;
+	/* (fx23, pt_q3_soft_through) how much of the ET soft stack shows, for compositing.comp
+	   q3_layer_in_numbers: its alpha x (1 - the other effects' alpha) - over or under
+	   them, (1 - their alpha) of what GL1 lets through it more than the layer's one
+	   alpha does reaches the eye. In .z beside the mark: 1 + it with a vector, -it
+	   without (the combine pass fills where .z is under 0.5) */
+	if (global_ubo.pt_q3_soft_through > 0.0 && overlay.a > 0.0)
+	{
+		const float share = clamp(et_soft_layer(ray_payload_effects).a
+			* (1.0 - clamp(unpackHalf4x16(ray_payload_effects.transparency).a, 0.0, 1.0)), 0.0, 1.0);
+		motion.z = (motion.z > 0.5) ? 1.0 + share : -share;
+	}
 	imageStore(IMG_DLSS_PARTICLE_MOTION, ipos, motion);
 }
 
@@ -1622,6 +1633,7 @@ main()
 	}
 
 	uint decal_tint = 0xffffffffu;   // skip_multiply_decals: none
+	float decal_boost = 1.0;         // (etl_fx_stages) a brightening decal's multiply past 1 (decal_filter_scale)
 	// VIEW WEAPON OVER THE WORLD (below): the glow of the gun's see-through parts
 	// it met (half floats), added at the end; and where the effects stop (< 0: the hit)
 	uvec2 view_weapon_glow = uvec2(0);
@@ -1675,6 +1687,32 @@ main()
 			{
 				if ((get_hit_material_id(ray_payload_geometry) & MATERIAL_FLAG_WEAPON) == 0
 					|| ray_payload_geometry.hit_distance * along >= znear)
+					break;
+				past.t_min = ray_payload_geometry.hit_distance + 0.01;
+				trace_geometry_ray(past, true, cull_mask);
+			}
+		}
+
+		/* VIEW NEAR PLANE (pt_view_znear, global_ubo.h): a model or brush model
+		   nearer the eye than the game's near plane - the crew-served MG's stock
+		   round the eye - is cut away as GL1 cuts it; the world's own faces and
+		   the view weapon (above) are not taken here */
+		if (global_ubo.pt_view_znear > 0.0)
+		{
+			float zn = global_ubo.pt_view_znear;
+			if (global_ubo.P[0][0] > 0.0)
+			{
+				const float fov_x = degrees(2.0 * atan(1.0 / global_ubo.P[0][0]));
+				if (fov_x > 90.0)
+					zn /= (fov_x - 90.0) * 0.09 + 1.0;
+			}
+			const float along = abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz)));
+			Ray past = ray;
+			for (int i = 0; i < 4 && found_intersection(ray_payload_geometry); i++)
+			{
+				if ((ray_payload_geometry.buffer_and_instance_idx & 0xffff) == VERTEX_BUFFER_WORLD
+					|| (get_hit_material_id(ray_payload_geometry) & MATERIAL_FLAG_WEAPON) != 0
+					|| ray_payload_geometry.hit_distance * along >= zn)
 					break;
 				past.t_min = ray_payload_geometry.hit_distance + 0.01;
 				trace_geometry_ray(past, true, cull_mask);
@@ -1911,6 +1949,15 @@ main()
 	vec4 overlay = vec4(0);
 	// (VIEW WEAPON OVER THE WORLD: the gun shown over the world's hit takes no
 	// effects from between the two - effects_t_max, above)
+	/* (fx23) NO EFFECT OVER THE VIEW WEAPON (pt_view_weapon_no_effects, global_ubo.h):
+	   GL1's depth-hacked gun is drawn before the blended effects, which fail the depth
+	   test over it - a smoke card between the eye and the gun never covers it */
+	if (global_ubo.pt_view_weapon_no_effects > 0.0 && found_intersection(ray_payload_geometry))
+	{
+		const uint m = get_hit_material_id(ray_payload_geometry);
+		if ((m & MATERIAL_FLAG_WEAPON) != 0u && (m & MATERIAL_FLAG_PLAYER_BEAM) == 0u)
+			effects_t_max = ray.t_min;
+	}
 	Ray fx_ray = ray;
 	if (effects_t_max >= 0.0)
 		fx_ray.t_max = min(fx_ray.t_max, effects_t_max);
@@ -1922,8 +1969,11 @@ main()
 			// the darkening decals' multiply (pt_decal_filter), on the albedo below
 			// (skip_multiply_decals' flags kept in the top byte)
 			if (ray_payload_effects.decal_filter != 0xffffffffu)
+			{
 				decal_tint = (packUnorm4x8(vec4(unpackUnorm4x8(decal_tint).rgb * unpackUnorm4x8(ray_payload_effects.decal_filter).rgb, 0.0)) & 0x00ffffffu)
 					| (decal_tint & 0xff000000u);
+				decal_boost = decal_filter_scale(ray_payload_effects.decal_filter);
+			}
 		}
 		const float effects_alpha = effects.a;
 		if (particle_layer)
@@ -2272,6 +2322,8 @@ main()
 	// the darkening ones among the effects (pt_decal_filter)
 	if (decal_tint != 0xffffffffu)
 		primary_base_color *= unpackUnorm4x8(decal_tint).rgb;
+	if (decal_boost != 1.0)
+		primary_base_color *= decal_boost;
 
 	// A DECAL'S OWN SURFACE (skip_multiply_decals) over the floor's, where it covers it
 	if (decal_flag(decal_tint, DECAL_FLAG_SURFACE))

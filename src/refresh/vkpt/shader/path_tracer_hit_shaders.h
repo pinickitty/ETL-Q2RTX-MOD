@@ -300,6 +300,20 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 	// on the surface's albedo)
 	if ((info.w & 2u) != 0u)
 	{
+		/* info.w bit 12 (SPRITE_INFO_BRIGHTEN, with FILTER): an ET bullet mark's
+		   second stage, GL_DST_COLOR GL_ONE (client etl.c ALL ITS STAGES,
+		   etl_fx_stages) - the screen's numbers times 1 + c, c its picture's
+		   numbers x its colour x its alpha (the decal's fade): its rim lighter
+		   than the wall. As light: that factor to the power 2.2, a multiply of
+		   the albedo of the surface right behind it, as a wound's (-1.25), past 1
+		   (update_payload_filter keeps up to 4) */
+		if ((info.w & 4096u) != 0u)
+		{
+			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
+			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
+			vec3 c = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint * clamp(alpha, 0.0, 1.0), vec3(0.0), vec3(1.0));
+			return vec4(pow(vec3(1.0) + c, vec3(2.2)), -1.25);
+		}
 		// info.w bit 6 (SPRITE_INFO_FILTER): a Doom 3 wound on a body (client
 		// doom3.c WOUNDS: hurt02, GL_DST_COLOR GL_ZERO) - what is under it times
 		// its picture, handed back as a multiply whatever pt_decal_filter says

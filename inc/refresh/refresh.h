@@ -158,6 +158,9 @@ typedef struct r_quad_s {
 #define R_QUAD_SOFT_ORDER 1024
 // its shader is nofog: where it covers the pixel most, the effects there are left out of the map's fog (etl_fx_nofog; fx21)
 #define R_QUAD_NOFOG 2048
+// with R_QUAD_FILTER: GL_DST_COLOR GL_ONE - what is under it times 1 + its picture x its colour x its alpha, in the game's
+// numbers (an ET bullet mark's bright rim; client etl.c ALL ITS STAGES, etl_fx_stages)
+#define R_QUAD_BRIGHTEN 4096
 
 #define DLIGHT_CUTOFF       64
 

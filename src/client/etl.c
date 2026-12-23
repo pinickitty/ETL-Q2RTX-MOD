@@ -82,6 +82,7 @@ static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game whi
 static cvar_t *etl_fx_soft_add;     // 1: ET's soft-added effects (the flamethrower's fire) laid in the game's numbers - see etl_stage_blend
 static cvar_t *etl_fx_soft_order;   // 1: ... laid at their place among the other effects, unfogged - see etl_stage_blend
 static cvar_t *etl_fx_nofog;        // 1: an effect of a nofog shader left out of the map's fog where it covers the pixel most - see etl_stage_blend
+static cvar_t *etl_fx_stages;       // 1: an effect shader's further plain stages drawn too (bullet / wood / metal marks) - see ALL ITS STAGES
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
@@ -204,6 +205,10 @@ static struct {
         bool        nofog;      // its shader is nofog (etl_fx_nofog)
         int         gl_sort;    // GL1's sort for it (tr_shader.c SS_*): stated, or what FinishShader gives (GL1 ORDER)
         int         handle;     // ET's shader handle (its creation order in GL1), 0 not seen
+        int         stage;      // the stage of its shader drawn (-1: an implicit shader's picture)
+        int         root_stage; // (etl_fx_stages) the stage the effect itself is drawn with (etl_fx_shader's)
+        int         next_stage; // (etl_fx_stages) its next stage drawn as well: an fx; -1 none, -2 not looked at
+        bool        brighten;   // (etl_fx_stages) GL_DST_COLOR GL_ONE: what is under it times 1 + its picture (R_QUAD_BRIGHTEN)
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -268,6 +273,8 @@ static float etl_joints[ETL_MAX_JOINTS][12];
 // this frame's sprites and polys (refdef_t quads)
 static r_quad_t etl_quads[ETL_MAX_QUADS];
 static short etl_quad_fx[ETL_MAX_QUADS];     // etl_fxlog: each quad's etl.fx
+static byte etl_quad_rgba[ETL_MAX_QUADS][4];   // (etl_fx_stages) the colour each quad was made with
+static float etl_quad_fade[ETL_MAX_QUADS];     // (etl_fx_stages) ... and its alpha's fade (a decal's)
 static qhandle_t etl_flare_pic;       // gfx/misc/flare5.tga, the coronas' picture (CORONAS); -1 not found
 
 /* the coronas' picture, registered once a map. Also called first thing by
@@ -1751,6 +1758,9 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
     etl.fx[index].gl_sort = 3;      // (an implicit shader's picture: opaque, as the game sorts it)
     etl.fx[index].handle = 0;
+    etl.fx[index].stage = etl.fx[index].root_stage = -1;
+    etl.fx[index].next_stage = -2;
+    etl.fx[index].brighten = false;
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
     uint64_t tq = Sys_Microseconds();
@@ -1766,6 +1776,7 @@ static int etl_fx_shader(const char *name)
         if (st < 0)
             return -1;
         const q3stage_t *stage = &sh->stages[st];
+        etl.fx[index].stage = etl.fx[index].root_stage = st;
         Q_strlcpy(map, stage->map, sizeof(map));
         etl.fx[index].rgbgen = stage->rgbgen;
         etl.fx[index].alphagen = stage->alphagen;
@@ -1887,6 +1898,8 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
         return NULL;
     }
     etl_quad_fx[etl.num_quads] = (short)fx;
+    memcpy(etl_quad_rgba[etl.num_quads], rgba, 4);
+    etl_quad_fade[etl.num_quads] = 1;
     r_quad_t *q = &etl_quads[etl.num_quads++];
     memset(q, 0, sizeof(*q));
     q->image = etl.fx[fx].image;
@@ -1931,7 +1944,139 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
                    (etl_fx_soft_order->integer > 0 ? R_QUAD_SOFT_ORDER : 0);
     if (etl.fx[fx].nofog && etl_fx_nofog->integer > 0)
         q->flags |= R_QUAD_NOFOG;
+    if (etl.fx[fx].brighten)
+        q->flags = R_QUAD_FILTER | R_QUAD_BRIGHTEN;
     return q;
+}
+
+/* ALL ITS STAGES (2026-12-23, review_day/fixes/marks23; etl_fx_stages). An
+   effect is drawn with ONE stage of its shader (etl_fx_shader). ET's bullet
+   marks are two (pak0 and legacy_v2.86.2.pk3 scripts/gfx_damage.shader):
+   gfx/damage/bullet_mrk, wood_mrk and metal_mrk draw their picture first
+   GL_ZERO GL_ONE_MINUS_SRC_ALPHA - the wall darkened by its alpha, the hole,
+   which is what was drawn here - then again, bullet_mrk GL_DST_COLOR GL_ONE
+   (the wall times 1 + the picture: its splintered rim brighter than the wall)
+   and wood_mrk / metal_mrk GL_SRC_ALPHA GL_ONE (the picture added: pale
+   splinters, a bright ring). Only the dark smudge showed (survey21 item 2).
+   1: each further stage of an effect's shader that is a plain picture (no
+   animMap, video, tcMod, tcGen, wave or special alpha) is drawn too, as a
+   copy of the quad with that stage's picture, colour and blend:
+     GL_DST_COLOR GL_ONE        what is under it times 1 + its numbers - made
+                                light, on the albedo of the surface right
+                                behind it (R_QUAD_BRIGHTEN: the darkening
+                                decals' multiply, past 1);
+     GL_SRC_ALPHA / GL_ONE  GL_ONE   added in the game's numbers as a soft add
+                                (etl_fx_soft_add's way, R_QUAD_SRC_ALPHA: s + (1
+                                - s) x behind; GL1's s + behind is brighter by
+                                s x behind - a mark's s is at most ~0.3; tried as a
+                                glow at the exposure, as ET's other added
+                                effects: metal_mrk's ring blew out white on a
+                                lit girder - fixes/marks23 crops/variant_glow);
+     others                     as etl_stage_blend classes them.
+   Scanned (logs/scan*.txt): every shader of pak0-2, legacy_v2.86.2.pk3 and the
+   21 installed map pk3s with two or more non-lightmap stages: of those the cgame
+   draws as effects only bullet_mrk, wood_mrk and metal_mrk qualify;
+   entityonfire2 (alphaGen normalzfade), grenadeexplosion / rocketexplosion
+   (two animMaps), oilslick (tcGen environment) and wake (tcMods) keep their one
+   stage. 0 = one stage, as before. Live (the stages are looked up the first
+   time a quad of the shader is drawn with it on). */
+static int etl_fx_stage_entry(int fx)
+{
+    if (etl.fx[fx].next_stage != -2)
+        return etl.fx[fx].next_stage;
+    etl.fx[fx].next_stage = -1;
+    const char *hash = strchr(etl.fx[fx].name, '#');
+    char base[MAX_QPATH];
+    Q_strlcpy(base, etl.fx[fx].name, sizeof(base));
+    if (hash)
+        base[hash - etl.fx[fx].name] = 0;
+    const q3shader_t *sh = Q3Shader_Find(base);
+    if (!sh || etl.fx[fx].stage < 0)
+        return -1;
+    // GL1 draws them all in order: the others than the effect's own, first to last
+    for (int k = hash ? etl.fx[fx].stage + 1 : 0; k < sh->num_stages; k++) {
+        const q3stage_t *stage = &sh->stages[k];
+        if (k == etl.fx[fx].root_stage || stage->lightmap || stage->white || !stage->map[0] || stage->num_frames ||
+            stage->video || stage->num_tcmods || stage->tcgen != Q3TCGEN_BASE || stage->rgbgen_wave ||
+            stage->rgbgen == Q3RGB_WAVE || stage->rgbgen == Q3RGB_ONE_MINUS_LIGHTING ||
+            (stage->alphagen != Q3ALPHAGEN_DEFAULT && stage->alphagen != Q3ALPHAGEN_VERTEX &&
+             stage->alphagen != Q3ALPHAGEN_CONST && stage->alphagen != Q3ALPHAGEN_ONE_MINUS_VERTEX) ||
+            stage->blend == Q3BLEND_OPAQUE)
+            continue;
+        if (etl.numfx >= ETL_FX_SHADERS)
+            return -1;
+        char found[MAX_QPATH], path[MAX_QPATH + 1];
+        if (!Q3Shader_ResolveImage(stage->map, found, sizeof(found)) &&
+            !Q3Shader_ResolveImage(va("%s.tga", stage->map), found, sizeof(found)))
+            continue;
+        const int index = etl.numfx++;
+        etl.fx[index] = etl.fx[fx];
+        Q_snprintf(etl.fx[index].name, sizeof(etl.fx[index].name), "%s#%d", base, k);
+        etl.fx[index].stage = k;
+        etl.fx[index].next_stage = -2;
+        etl.fx[index].rgbgen = stage->rgbgen;
+        etl.fx[index].alphagen = stage->alphagen;
+        VectorCopy(stage->rgb_const, etl.fx[index].rgb_const);
+        etl.fx[index].alpha_const = stage->alpha_const;
+        etl.fx[index].rgb_entity = stage->rgbgen_entity;
+        etl.fx[index].alpha_entity = stage->alphagen_entity;
+        etl.fx[index].soft_add = 0;
+        etl.fx[index].brighten = false;
+        bool black, filter;
+        if (stage->src_blend == Q3BF_DST_COLOR && stage->dst_blend == Q3BF_ONE) {
+            etl.fx[index].blend = DECAL_DARKEN;
+            filter = true;
+            black = false;
+            etl.fx[index].brighten = true;
+        } else {
+            etl.fx[index].blend = etl_stage_blend(stage, &black, &filter);
+            if (etl.fx[index].blend == DECAL_ADD && (stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR || stage->dst_blend == Q3BF_ONE))
+                etl.fx[index].soft_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
+        }
+        etl.fx[index].filter = filter;
+        if (black) {
+            etl.fx[index].rgbgen = Q3RGB_CONST;
+            VectorClear(etl.fx[index].rgb_const);
+        }
+        Q_concat(path, sizeof(path), "/", found);
+        etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
+        if (!etl.fx[index].image) {
+            etl.numfx--;
+            continue;
+        }
+        if (etl_show->integer)
+            Com_Printf("ET: effect %s also stage %d: %s, blend %d%s%s (fx %d)\n", base, k, found, etl.fx[index].blend,
+                       etl.fx[index].brighten ? ", brighten" : "", etl.fx[index].soft_add ? ", soft add" : "", index);
+        etl.fx[fx].next_stage = index;
+        return index;
+    }
+    return -1;
+}
+
+// (etl_fx_stages) the frame's quads again for each further stage of their shader
+static void etl_add_stage_quads(void)
+{
+    if (etl_fx_stages->integer <= 0)
+        return;
+    const int n = etl.num_quads;
+    for (int i = 0; i < n; i++) {
+        const int fx0 = etl_quad_fx[i];
+        if (fx0 < 0 || fx0 >= etl.numfx)
+            continue;
+        for (int fx = etl_fx_stage_entry(fx0); fx >= 0; fx = etl_fx_stage_entry(fx)) {
+            if (etl.fx[fx0].handle)
+                etl.fx[fx].handle = etl.fx[fx0].handle;
+            r_quad_t *q = etl_new_quad(fx, etl_quad_rgba[i]);
+            if (!q)
+                return;
+            const r_quad_t *o = &etl_quads[i];
+            memcpy(q->corner, o->corner, sizeof(q->corner));
+            memcpy(q->st, o->st, sizeof(q->st));
+            q->flags |= o->flags & (R_QUAD_ST | R_QUAD_CLAMP);
+            q->alpha *= etl_quad_fade[i];
+            etl_quad_fade[etl.num_quads - 1] = etl_quad_fade[i];
+        }
+    }
 }
 
 // etl_fxlog (veil probe): this frame's quads by shader - how many, how near the eye, how many envelop it
@@ -2332,6 +2477,7 @@ static void etl_add_decals(void)
             return;
         memcpy(q->corner, d->corner, sizeof(q->corner));
         q->alpha *= fade;
+        etl_quad_fade[etl.num_quads - 1] = fade;
     }
 }
 
@@ -2701,6 +2847,7 @@ void CL_ETL_RenderView(void)
                     etl_add_poly(scene, &scene->polys[view->first_poly + i]);
             etl_take_decals(scene);
             etl_add_decals();
+            etl_add_stage_quads();
         }
         // its dynamic lights as ours, as GL1 takes them (a radius and an
         // intensity): a sphere light as bright as its radius says, as Doom 3's
@@ -3424,9 +3571,12 @@ static void etl_load_hold_run(void)
             // still on a map (its view drawn): followed back at once, not after etl_follow_wait's
             // 60 s; at its menu: the world its scene still names is not followed (etl_follow_world)
             scene = etl.api->scene();
-            if (scene && scene->num_views > 0)
-                etl.stale_world[0] = 0;
-            else
+            /* at its menu (no view) too: the world its scene still names is kept
+               out by refused_menu; the map ours asked it to leave is not stale any
+               more - ET's menu starting that same map at once is followed on its
+               first view, not after etl_follow_wait's 60 s (fixes/black23 M1b) */
+            etl.stale_world[0] = 0;
+            if (!scene || scene->num_views < 1)
                 etl.refused_menu = true;
         } else {
             Com_WPrintf("ET: its game is not on %s after %u ms (%d frames); its models are made as they come\n", etl.map, t1 - t0, frames);
@@ -4485,6 +4635,7 @@ void CL_ETL_Init(void)
     etl_fx_soft_add = Cvar_Get("etl_fx_soft_add", "0", 0);
     etl_fx_soft_order = Cvar_Get("etl_fx_soft_order", "0", 0);
     etl_fx_nofog = Cvar_Get("etl_fx_nofog", "0", 0);
+    etl_fx_stages = Cvar_Get("etl_fx_stages", "0", 0);
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_model_preload = Cvar_Get("etl_model_preload", "0", 0);
     etl_follow_wait = Cvar_Get("etl_follow_wait", "0", 0);
@@ -4504,6 +4655,7 @@ void CL_ETL_Init(void)
     etl_dlights_hybrid = Cvar_Get("etl_dlights_hybrid", "0", 0);
     etl_dlights_log = Cvar_Get("etl_dlights_log", "0", 0);
     etl_decals_project = Cvar_Get("etl_decals_project", "0", 0);
+    Cvar_Get("etl_mdc_signed", "0", 0);     // (refresh/model_mdc.c, read at a model's load) - here so maps/et.cfg's mapcvar finds it
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
     etl_hud_models_blend = Cvar_Get("etl_hud_models_blend", "0", 0);

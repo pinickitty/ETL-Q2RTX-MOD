@@ -306,8 +306,14 @@ static void SV_Map(bool restart)
         return;
     }
 
-    if (!SV_ParseMapCmd(&cmd))
+    if (!SV_ParseMapCmd(&cmd)) {
+#if USE_CLIENT
+        // (map_fail_console, client main.c CL_MapLoadFailed) the error shown, not the menu
+        if (Cvar_VariableInteger("map_fail_console") > 0)
+            CL_MapLoadFailed(cmd.buffer);
+#endif
         return;
+    }
 
     // save pending CM to be freed later if ERR_DROP is thrown
     Com_AbortFunc(abort_func, &cmd.cm);

@@ -58,9 +58,25 @@ void blend_fogs(in RayPayloadEffects rp, float t1, float t2, inout vec4 accumula
 }
 
 // pt_decal_filter: one more darkening decal's multiply (RayPayloadEffects.decal_filter)
+/* ... and one that brightens (an ET bullet mark's rim, SPRITE_INFO_BRIGHTEN): the
+   multiply past 1, up to 4 - its rgb the multiply over k, its alpha 1 - (k - 1) / 3
+   (decal_filter_scale). Below 1 everywhere, as before bit for bit (alpha 1, k 1). */
+float decal_filter_scale(uint f)
+{
+	return 1.0 + 3.0 * (1.0 - unpackUnorm4x8(f).a);
+}
+
 void update_payload_filter(inout RayPayloadEffects rp, vec3 m)
 {
-	rp.decal_filter = packUnorm4x8(vec4(unpackUnorm4x8(rp.decal_filter).rgb * clamp(m, vec3(0), vec3(1)), 1.0));
+	const vec4 f = unpackUnorm4x8(rp.decal_filter);
+	if (f.a >= 1.0 && max(m.r, max(m.g, m.b)) <= 1.0)
+	{
+		rp.decal_filter = packUnorm4x8(vec4(f.rgb * clamp(m, vec3(0), vec3(1)), 1.0));
+		return;
+	}
+	const vec3 total = f.rgb * decal_filter_scale(rp.decal_filter) * clamp(m, vec3(0), vec3(4));
+	const float k = clamp(max(total.r, max(total.g, total.b)), 1.0, 4.0);
+	rp.decal_filter = packUnorm4x8(vec4(total / k, 1.0 - (k - 1.0) / 3.0));
 }
 
 void update_payload_transparency(inout RayPayloadEffects rp, vec4 color, float hitT)
@@ -183,18 +199,43 @@ vec3 d3_glow_radiance(in RayPayloadEffects rp)
    a stack between them is laid in proportion */
 vec4 et_soft_compose(in RayPayloadEffects rp, vec4 et, vec4 t)
 {
-	vec4 front = alpha_blend_premultiplied(et, t);
+	// k: 0 the stack in front of the other effects, 1 under them
+	float k = 0.0;
 	float w = unpackHalf4x16(rp.d3_glow).w;
-	if (w < 1.5 || t.a <= 0.0)
-		return front;
-	float place = w - 2.0;
-	vec2 d = unpackHalf2x16(rp.distances);
-	if (d.x <= 0.0 || place <= d.x)
+	if (w >= 1.5 && t.a > 0.0)
+	{
+		float place = w - 2.0;
+		vec2 d = unpackHalf2x16(rp.distances);
+		if (d.x > 0.0 && place > d.x)
+			k = (place >= d.y) ? 1.0 : clamp((place - d.x) / max(d.y - d.x, 1e-3), 0.0, 1.0);
+	}
+	/* (fx23, pt_q3_soft_through) put together in the numbers of full light, as GL1's
+	   screen and compositing.comp's q3_layer_in_numbers have them: mixed as light and
+	   made numbers at the sum's alpha, the stack's dim cards over the explosion's or
+	   the fire's black smoke came out brighter than the game's (numbers bend: a red
+	   fringe ring round the fire) */
+	if (global_ubo.pt_q3_soft_through > 0.0 && global_ubo.pt_q3_effect_layer_in_numbers > 0.0
+		&& global_ubo.pt_maxlight > 0.0 && t.a > 0.0)
+	{
+		const float white = global_ubo.pt_maxlight;
+		const vec3 ce = clamp(et.rgb / (et.a * white), vec3(0.0), vec3(1.0));
+		const vec3 ct = clamp(t.rgb / (t.a * white), vec3(0.0), vec3(1.0));
+		const vec3 xe = max(et.rgb - ce * (et.a * white), vec3(0.0));
+		const vec3 xt = max(t.rgb - ct * (t.a * white), vec3(0.0));
+		const vec4 ne = vec4(linear_to_srgb(ce) * et.a, et.a);
+		const vec4 nt = vec4(linear_to_srgb(ct) * t.a, t.a);
+		// over the others: S + (1 - S) x theirs, channel by channel, as GL1 lays it
+		const vec4 n = mix(vec4(ne.rgb + (vec3(1.0) - ne.rgb) * nt.rgb, ne.a + (1.0 - ne.a) * nt.a), nt + (1.0 - t.a) * ne, k);
+		const vec3 extra = mix(xe + (1.0 - et.a) * xt, xt + (1.0 - t.a) * xe, k);
+		if (n.a <= 1.0 / 512.0)
+			return vec4(extra, n.a);
+		return vec4(srgb_to_linear(clamp(n.rgb / n.a, vec3(0.0), vec3(1.0))) * (n.a * white) + extra, n.a);
+	}
+	vec4 front = alpha_blend_premultiplied(et, t);
+	if (k <= 0.0)
 		return front;
 	vec4 back = alpha_blend_premultiplied(t, et);
-	if (place >= d.y)
-		return back;
-	return mix(front, back, clamp((place - d.x) / max(d.y - d.x, 1e-3), 0.0, 1.0));
+	return (k >= 1.0) ? back : mix(front, back, k);
 }
 
 vec4 get_payload_transparency(in RayPayloadEffects rp)

@@ -3503,8 +3503,29 @@ CL_CheatsOK
 // See the declaration in inc/client/client.h. sv_running covers "+map foo",
 // which spawns a local server but has not connected the client back to it yet
 // by the time the command line has finished executing.
+/* A MAP THAT DID NOT LOAD (2026-12-23, review_day/fixes/marks23; server
+   map_fail_console). "+map et/etl_supply_depot" (no such map: etl_supply is)
+   printed "Couldn't load maps/et/etl_supply_depot.bsp" to the log and then the
+   start-up action opened the main menu - over a stream, or with ET's own game
+   expected, nothing says what went wrong. map_fail_console 1: the menu closed,
+   the console down with the error as its last lines, and no attract loop over
+   it at start-up. 0 = as before. */
+static bool cl_map_failed;
+
+void CL_MapLoadFailed(const char *map)
+{
+    cl_map_failed = true;
+    Com_EPrintf("Map \"%s\" did not load (the line above says why): staying at the console.\n", map);
+    if (cls.state < ca_connected) {
+        UI_OpenMenu(UIMENU_NONE);
+        Con_Popup(true);
+    }
+}
+
 bool CL_StartupActionPending(void)
 {
+    if (cl_map_failed)
+        return false;       // (map_fail_console) the console with the error stays
     return cls.state == ca_disconnected && !sv_running->integer;
 }
 
