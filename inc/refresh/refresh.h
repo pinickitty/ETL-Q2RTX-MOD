@@ -167,6 +167,10 @@ typedef struct r_quad_s {
 // (etl_fx_stages) a further stage of an effect's shader: drawn only as the game lays it (a soft add in the game's
 // numbers needs pt_q3_effect_numbers and the map's full light, pt_maxlight), else not drawn at all
 #define R_QUAD_STAGE 16384
+// with DECAL_DARKEN: GL_ZERO GL_ONE_MINUS_SRC_ALPHA on a surface - what is under it times 1 - its picture's alpha x its
+// alpha, in the game's numbers, laid on the albedo of the surface behind it as the darkening marks are, not as a black
+// colour in the effects' layer (an ET bullet hole; client etl.c etl_decals_ink, review_day/fixes/far29)
+#define R_QUAD_INK 32768
 
 #define DLIGHT_CUTOFF       64
 

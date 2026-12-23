@@ -12650,8 +12650,14 @@ R_Init_RTX(bool total)
 		/* stamped now (a Quake II map never makes its pipelines again), the first
 		   view's time from the last build until that build says its own */
 		build_stamp_write(build_stamp.last_view_ms);
-		// the first view's build still to come
-		Cvar_Set("pt_build_cold", va("%d", build_minutes(build_stamp.last_view_ms ? build_stamp.last_view_ms : 360000)));
+		/* the first view's build still to come - unless the start-up's was quick: the
+		   driver's cache had them after all (the stamp was missing or from another
+		   home, e.g. a fresh install over a warm cache: fixes/play29 saw "about 6
+		   minutes more" over the load screen for 20 s of a 92 ms build) */
+		if (build_stamp.start_ms >= BUILD_COLD_MS)
+			Cvar_Set("pt_build_cold", va("%d", build_minutes(build_stamp.last_view_ms ? build_stamp.last_view_ms : 360000)));
+		else
+			Com_Printf("Building shaders: start-up was quick, the cache is warm: no load-screen notice\n");
 	}
 
 	Cmd_AddCommand("reload_shader", (xcommand_t)&vkpt_reload_shader);

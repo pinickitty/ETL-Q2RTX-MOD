@@ -340,6 +340,19 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 			   setting) is not to say where an ET mark's rim shows (marks25) */
 			return vec4(pow(vec3(1.0) + c, vec3(2.2)), -1.0);
 		}
+		/* info.w bit 15 (SPRITE_INFO_INK, client etl.c etl_decals_ink): an ET bullet hole,
+		   GL_ZERO GL_ONE_MINUS_SRC_ALPHA - the wall's numbers times 1 - its picture's alpha
+		   x its alpha (the fade) - laid on the albedo of the surface behind it, as the
+		   darkening marks are, not as a black colour in the effects' layer: that layer
+		   goes through Ray Reconstruction's upscale as a colour over its output, and a
+		   far hole (2-3 pixels) came out soft and a third lighter than the game's
+		   (review_day/fixes/far29). The power it is made light with in the tint's red byte
+		   x 50 (etl_decals_ink_power; 2.2 when 0) */
+		if ((info.w & 32768u) != 0u)
+		{
+			const float k = float((info.z >> 24) & 0xffu) / 50.0;
+			return vec4(vec3(pow(1.0 - clamp(color.a * alpha, 0.0, 1.0), k > 0.0 ? k : 2.2)), -1.0);
+		}
 		// info.w bit 6 (SPRITE_INFO_FILTER): a Doom 3 wound on a body (client
 		// doom3.c WOUNDS: hurt02, GL_DST_COLOR GL_ZERO) - what is under it times
 		// its picture, handed back as a multiply whatever pt_decal_filter says

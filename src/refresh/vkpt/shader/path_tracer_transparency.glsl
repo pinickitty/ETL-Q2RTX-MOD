@@ -84,7 +84,10 @@ void update_payload_transparency(inout RayPayloadEffects rp, vec4 color, float h
 	vec4 accumulated_color = unpackHalf4x16(rp.transparency);
 	vec2 distances = unpackHalf2x16(rp.distances);
 
-	if(hitT < distances.x || distances.x == 0)
+	/* (dust29, pt_q3_effect_order_ties) a quad of the nearest place so far (GL1 ORDER's
+	   stand-in distance, shared by every quad of one shader) over everything gathered,
+	   as GL1 draws it after every later place - not under it */
+	if(hitT < distances.x || distances.x == 0 || (hitT == distances.x && global_ubo.pt_q3_effect_order_ties > 0.0))
 	{
 		if (distances.x > 0)
 		{

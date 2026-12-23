@@ -121,6 +121,8 @@ static cvar_t *etl_dlights_unbury;   // >0: a dlight inside solid put this far o
 static cvar_t *etl_dlights_own_dist; // >0: the player's own flash (etl_dlights_carried) no farther than this from the eye - see FLASH LIGHT
 static cvar_t *etl_dlights_linear;   // >0: a dlight as GL1 lays it (its light falls off linearly to its radius), this many times GL1's - see FLASH LIGHT
 static cvar_t *etl_dlights_gl1;      // >0: a ball dlight laid exactly as GL1 lays it, in the screen's numbers and not traced, its intensity x this - see FLASH LIGHT, GL1
+static cvar_t *etl_decals_ink;       // 1: a black-blend mark (a bullet hole) laid on the surface's albedo - see THE HOLE ON THE SURFACE (review_day/fixes/far29)
+static cvar_t *etl_decals_ink_power; // (etl_decals_ink) the power its (1 - alpha) is made light with; 0: 2.2
 static cvar_t *etl_decals_scene;     // 1: a decal for one scene only (the shadow blobs) kept apart from the marks, which then last their life - see MARKS LAST THEIR LIFE
 static cvar_t *etl_decals_project;   // 1: a four-point decal (the players' shadow blobs) is put down where ET projects it - see ET's decals
 static cvar_t *etl_dlights_log;      // (debug) >0: this many frames, every dlight the game hands over, logged - see FLASH LIGHT
@@ -214,6 +216,7 @@ static struct {
         int         root_stage; // (etl_fx_stages) the stage the effect itself is drawn with (etl_fx_shader's)
         int         next_stage; // (etl_fx_stages) its next stage drawn as well: an fx; -1 none, -2 not looked at
         bool        brighten;   // (etl_fx_stages) GL_DST_COLOR GL_ONE: what is under it times 1 + its picture (R_QUAD_BRIGHTEN)
+        bool        black;      // GL_ZERO GL_ONE_MINUS_SRC_ALPHA: black by its alpha (etl_decals_ink)
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -1768,7 +1771,7 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].handle = 0;
     etl.fx[index].stage = etl.fx[index].root_stage = -1;
     etl.fx[index].next_stage = -2;
-    etl.fx[index].brighten = false;
+    etl.fx[index].brighten = etl.fx[index].black = false;
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
     uint64_t tq = Sys_Microseconds();
@@ -1803,6 +1806,7 @@ static int etl_fx_shader(const char *name)
         if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE &&
             (stage->src_blend == Q3BF_ONE || stage->src_blend == Q3BF_SRC_ALPHA))
             etl.fx[index].plain_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
+        etl.fx[index].black = black;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
             VectorClear(etl.fx[index].rgb_const);
@@ -2069,6 +2073,7 @@ static int etl_fx_stage_entry(int fx)
                 etl.fx[index].soft_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
         }
         etl.fx[index].filter = filter;
+        etl.fx[index].black = black;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
             VectorClear(etl.fx[index].rgb_const);
@@ -2558,6 +2563,34 @@ static void etl_add_decals(void)
             return;
         memcpy(q->corner, d->corner, sizeof(q->corner));
         q->alpha *= fade;
+        /* THE HOLE ON THE SURFACE (2026-12-23, review_day/fixes/far29; etl_decals_ink).
+           A bullet hole's first stage is GL_ZERO GL_ONE_MINUS_SRC_ALPHA (bullet_mrk,
+           wood_mrk, metal_mrk): the wall's numbers times 1 - its picture's alpha. It went
+           to the effects as a black colour at that alpha (R_QUAD_COLOR), and the effects
+           are Ray Reconstruction's transparency layer, laid over its upscaled output: a
+           hole 2-5 pixels across at 95-215 units came out soft and light - lit stone, the
+           hole's darkening summed over its pixels (against the same view before the shot)
+           kept 0.77 / 0.46 / 0.66 of its close-up's at 95 / 155 / 215 units, the game's
+           0.95 / 0.90 / 0.95 (GL1's mips average its numbers); close up the same.
+           1: such a mark (a decal with a life: not the players' blob shadows, a scene's
+           only) is a multiply of the albedo of the surface it lies on, by
+           (1 - picture alpha x alpha) made light - the darkening marks' way (pt_decal_filter,
+           the alpha -1), part of the surface RR reconstructs with its albedo guide. 0 = as
+           before. Live.
+           etl_decals_ink_power: the power (1 - alpha) is raised to as the albedo's multiply
+           (0: 2.2). The picture's numbers are not the albedo's: the lit wall goes to the
+           screen through the tone curve, whose toe is steeper than 1/2.2 - with 2.2 a hole
+           on lit stone was darker than the game's close up (half-dark texels 0.25 of the wall
+           where the game leaves 0.47); 1.7 gives the close-up's summed darkening of the
+           layer's way (exact in numbers there): 141-149 against 157, 2.2 201, 1.4 108. With
+           etl_fx_mip 1 the far hole keeps 0.94 / 0.76 / 0.93 of it. Handed to the shader
+           in the tint's red byte (x 50), which a black mark does not use. */
+        if (etl_decals_ink->integer > 0 && d->end && etl.fx[fx].black && q->blend == DECAL_BLEND) {
+            q->blend = DECAL_DARKEN;
+            q->flags = (q->flags & ~R_QUAD_COLOR) | R_QUAD_INK;
+            const float k = etl_decals_ink_power->value;
+            q->rgba = ((uint32_t)(k > 0 ? min(max((int)(k * 50 + 0.5f), 1), 255) : 110) << 24) | 255;
+        }
         etl_quad_fade[etl.num_quads - 1] = fade;
     }
 }
@@ -4758,6 +4791,8 @@ void CL_ETL_Init(void)
     etl_dlights_log = Cvar_Get("etl_dlights_log", "0", 0);
     etl_decals_project = Cvar_Get("etl_decals_project", "0", 0);
     etl_decals_scene = Cvar_Get("etl_decals_scene", "0", 0);
+    etl_decals_ink = Cvar_Get("etl_decals_ink", "0", 0);
+    etl_decals_ink_power = Cvar_Get("etl_decals_ink_power", "0", 0);
     Cvar_Get("etl_mdc_signed", "0", 0);     // (refresh/model_mdc.c, read at a model's load) - here so maps/et.cfg's mapcvar finds it
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
