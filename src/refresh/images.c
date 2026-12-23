@@ -3442,6 +3442,38 @@ byte *IMG_LoadGlowMap(const image_t *image, int *width, int *height, bool *from_
     return NULL;
 }
 
+/*
+===============
+IMG_LoadPicPixels
+
+A picture's pixels (RGBA, IMG_FreePixels them), by its name under pics/ - any
+32-bit format, then .pcx - without making an image of it: the renderer's build
+notice draws the console font on the CPU before any pipeline exists
+(vkpt main.c build_notice, 2026-12-23). NULL when there is none.
+===============
+*/
+byte *IMG_LoadPicPixels(const char *name, int *width, int *height)
+{
+    image_t temp;
+    byte *pic = NULL;
+    size_t len;
+
+    memset(&temp, 0, sizeof(temp));
+    len = Q_concat(temp.name, sizeof(temp.name), "pics/", name, ".pcx");
+    if (len >= sizeof(temp.name))
+        return NULL;
+    temp.baselen = len - 4;
+    int ret = try_load_image_candidate(&temp, NULL, 0, &pic, IT_PIC, 0, true, TRY_IMAGE_SRC_BASE);
+    if (ret >= 0 && pic && temp.upload_width > 0 && temp.upload_height > 0) {
+        *width = temp.upload_width;
+        *height = temp.upload_height;
+        return pic;
+    }
+    if (pic)
+        IMG_FreePixels(pic);
+    return NULL;
+}
+
 static const cmdreg_t img_cmd[] = {
     { "imagelist", IMG_List_f },
     { "screenshot", IMG_ScreenShot_f },

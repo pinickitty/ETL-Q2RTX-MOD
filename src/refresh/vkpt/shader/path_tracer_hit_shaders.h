@@ -219,15 +219,22 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 	   distance, the quad's side (world units) in the second texel. Read at its full
 	   size at any distance, a far wood_mrk's pale splinters were single bright texels
 	   (orange sparks on a dark ceiling) where the game shows their average. Not with
-	   bit 2 (corner (s, t)), which has that texel */
+	   bit 2 (corner (s, t)), which has that texel.
+	   The picture's sampler must have its mips (client IF_MIPPED_CLAMP, textures.c
+	   tex_sampler_linear_clamp_mip): through the 2D clamp sampler (maxLod 0) any level
+	   read mip 0. The pixel is the SCREEN's - the output height, as GL1 draws at the
+	   screen's size - not the render height, which under DLSS (pt_dlss 3: 2/3 of it)
+	   made the level ~0.6 too high; pt_texture_lod_bias moves it as it moves the walls'
+	   (review_day/fixes/mip27) */
 	float lod = 0.0;
 	if ((info.w & 8196u) == 8192u)
 	{
 		const float side = uintBitsToFloat(texelFetch(sprite_texure_buffer, sprite_index * 2 + 1).x);
 		const vec2 size = vec2(global_textureSize(texture_index, 0));
-		const float pixel_angle = 2.0 / (abs(global_ubo.P[1][1]) * float(global_ubo.height));
+		const float pixel_angle = 2.0 / (abs(global_ubo.P[1][1]) * float(max(global_ubo.unscaled_height, 1)));
 		if (side > 0.0)
-			lod = log2(max(length(at - global_ubo.cam_pos.xyz) * pixel_angle * max(size.x, size.y) / side, 1.0));
+			lod = max(log2(max(length(at - global_ubo.cam_pos.xyz) * pixel_angle * max(size.x, size.y) / side, 1e-6))
+			          + global_ubo.pt_texture_lod_bias, 0.0);
 	}
 	vec4 color = global_textureLod(texture_index, uv, lod);
 	const vec3 picture = color.rgb;    // (before its tint: pt_q3_effect_numbers)

@@ -4713,6 +4713,9 @@ void SCR_UpdateScreen(void)
     if (!CL_LevelshotActive() || (cls.key_dest & KEY_CONSOLE))
         Con_DrawConsole();
 
+    // a failed map's reason, the shader build's wait, in big letters (main.c)
+    CL_DrawNotices();
+
     // draw loading plaque
     SCR_DrawLoading();
 
@@ -4746,6 +4749,9 @@ void SCR_UpdateScreen(void)
     // the first frame of a map load that drew the world (V_RenderView): its line
     if (cl_load_world_drawn) {
         cl_load_world_drawn = false;
+        // (pt_build_notice) the first view is up: its build, if any, is done
+        if (Cvar_VariableInteger("pt_build_cold") > 0)
+            Cvar_Set("pt_build_cold", "0");
         Com_LoadFinish("first world frame");
     }
 

@@ -395,7 +395,8 @@ typedef struct QVK_s {
     VkSampler                   tex_sampler, 
                                 tex_sampler_nearest,
                                 tex_sampler_nearest_mipmap_aniso,
-                                tex_sampler_linear_clamp;
+                                tex_sampler_linear_clamp,
+                                tex_sampler_linear_clamp_mip;
 	
 	float                       sintab[256];
 
@@ -1053,6 +1054,7 @@ enum {
 	VKPT_SAMPLER_NEAREST,                // qvk.tex_sampler_nearest
 	VKPT_SAMPLER_NEAREST_MIPMAP_ANISO,   // qvk.tex_sampler_nearest_mipmap_aniso
 	VKPT_SAMPLER_LINEAR_CLAMP,           // qvk.tex_sampler_linear_clamp
+	VKPT_SAMPLER_LINEAR_CLAMP_MIP,       // qvk.tex_sampler_linear_clamp_mip (IF_MIPPED_CLAMP)
 	VKPT_NUM_SAMPLER_KINDS
 };
 int vkpt_image_sampler_kind(const image_t *q_img, int pt_nearest, int bilerp_chars, int bilerp_pics);

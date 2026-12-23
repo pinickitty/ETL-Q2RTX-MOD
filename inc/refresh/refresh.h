@@ -835,6 +835,8 @@ typedef enum {
 
     IF_VIDEO        = (1 << 18), // a cinematic frame: SDR video, given its own SDR->HDR curve (ui_hdr_video_gamma)
     IF_CUTOUT_MASK  = (1 << 19), // a cut-out's coverage mask (vkpt_alpha_mask_texture, vkpt_colour_mask_texture): its mips stay as made by the blit
+    // (bits 20-27: the fake emissive threshold, IF_FAKE_EMISSIVE_THRESH_SHIFT)
+    IF_MIPPED_CLAMP = (1 << 28), // an Enemy Territory effect picture (client etl.c): clamped, read through its mips where a reader asks for one (vkpt VKPT_SAMPLER_LINEAR_CLAMP_MIP); its mips of numbers as GL1's (pt_q3_mips_in_numbers)
 } imageflags_t;
 
 // Shift amount for storing fake emissive synthesis threshold

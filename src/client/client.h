@@ -1089,6 +1089,7 @@ extern    int       gun_frame;
 extern    qhandle_t gun_model;
 // V_RenderView drew the world while a map load is timed (Com_LoadFinish in SCR_UpdateScreen)
 extern    bool      cl_load_world_drawn;
+void CL_DrawNotices(void);  // main.c: map_fail_console's reason, pt_build_cold's line
 
 void V_Init(void);
 float V_ZoomFov(float fov_x);

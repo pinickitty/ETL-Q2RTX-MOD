@@ -8331,6 +8331,217 @@ static void vulkan_upload_envmap(int w, int h, byte *data)
 	vkpt_textures_upload_envmap(w, h, data);
 }
 
+/* BUILDING SHADERS (2026-12-23, review_day/fixes/misc27; pt_build_notice, 0 = off).
+   After an update (new shaders, or a new driver) the driver's disk cache has none of
+   the pipelines: R_Init_RTX builds them for ~2 minutes before anything is drawn - a
+   black window on the stream - and an Enemy Territory map's first view builds the
+   path tracer's again with its specialization constants (remake_spec_pipelines,
+   ~6 minutes here) behind the frozen load screen. 1 = when the stamp
+   (shader_build.txt in the home's game directory: "<pt_shader_version> <driver>
+   <start-up ms> <first view ms>", written after the start-up's build and again
+   after the first view's) names another
+   version or driver, one picture is put on the screen before the build - the
+   line "Building shaders ... about N minutes", N from the last cold build's
+   times (none: 8) - by a copy into the swapchain image, with no pipeline; and
+   pt_build_cold holds the first view's minutes for the client's own 2D line
+   (client main.c CL_DrawNotices) until that build is done. A warm start reads
+   one small file and draws nothing; nothing of it runs in a frame. */
+static struct {
+	bool        cold;           // this start builds the pipelines (the stamp did not match)
+	char        key[64];        // "<pt_shader_version> <driver>"
+	unsigned    last_start_ms, last_view_ms;    // the last cold build's (0: none known)
+	unsigned    start_ms;       // this start's
+} build_stamp;
+
+static void build_stamp_read(void)
+{
+	VkPhysicalDeviceProperties props;
+	vkGetPhysicalDeviceProperties(qvk.physical_device, &props);
+	Q_snprintf(build_stamp.key, sizeof(build_stamp.key), "%s %08x",
+		Cvar_VariableString("pt_shader_version"), props.driverVersion);
+
+	char *text = NULL;
+	char key[64] = "";
+	build_stamp.cold = true;
+	if (FS_LoadFile("shader_build.txt", (void **)&text) > 0 && text) {
+		char ver[32] = "", drv[32] = "";
+		unsigned a = 0, b = 0;
+		if (sscanf(text, "%31s %31s %u %u", ver, drv, &a, &b) >= 2) {
+			Q_snprintf(key, sizeof(key), "%s %s", ver, drv);
+			build_stamp.last_start_ms = a;
+			build_stamp.last_view_ms = b;
+			build_stamp.cold = strcmp(key, build_stamp.key) != 0;
+		}
+		FS_FreeFile(text);
+	}
+}
+
+// a build under 20 s was a warm cache after all (a stamp lost or from another build): its
+// times are not the estimate's
+#define BUILD_COLD_MS 20000
+
+static void build_stamp_write(unsigned view_ms)
+{
+	char line[128];
+	const unsigned start = build_stamp.start_ms >= BUILD_COLD_MS ? build_stamp.start_ms : build_stamp.last_start_ms;
+	const unsigned view = view_ms >= BUILD_COLD_MS ? view_ms : build_stamp.last_view_ms;
+	int len = Q_snprintf(line, sizeof(line), "%s %u %u\n", build_stamp.key, start, view);
+	if (FS_WriteFile("shader_build.txt", line, len) < 0)
+		Com_WPrintf("Couldn't write shader_build.txt\n");
+}
+
+static int build_minutes(unsigned ms)
+{
+	return max(1, (int)((ms + 59999) / 60000));
+}
+
+// the notice's text into 'pix' (RGBA, w x h): lines centred, 'k' x the font's size
+static void build_notice_text(byte *pix, int w, int h, const byte *font, int fw, int fh,
+                              const char *const *lines, const uint32_t *colors, int n, int k)
+{
+	const int gw = fw / 16, gh = fh / 16, lh = gh * k * 3 / 2;
+	int y = h / 2 - n * lh / 2;
+	for (int l = 0; l < n; l++, y += lh) {
+		const int len = (int)strlen(lines[l]);
+		int x = (w - len * gw * k) / 2;
+		const byte *c = (const byte *)&colors[l];
+		for (int i = 0; i < len; i++, x += gw * k) {
+			const int ch = (byte)lines[l][i];
+			const int cx = (ch & 15) * gw, cy = (ch >> 4) * gh;
+			for (int py = 0; py < gh * k; py++) {
+				const int yy = y + py;
+				if (yy < 0 || yy >= h)
+					continue;
+				for (int px = 0; px < gw * k; px++) {
+					const int xx = x + px;
+					if (xx < 0 || xx >= w)
+						continue;
+					const byte *g = font + ((size_t)(cy + py / k) * fw + cx + px / k) * 4;
+					if (g[3] < 128)
+						continue;
+					byte *d = pix + ((size_t)yy * w + xx) * 4;
+					for (int ch3 = 0; ch3 < 3; ch3++)
+						d[ch3] = (byte)(g[ch3] * c[ch3] / 255);
+					d[3] = 255;
+				}
+			}
+		}
+	}
+}
+
+// the picture put on the screen: a copy into one swapchain image, then presented
+static void build_notice_present(void)
+{
+	const VkFormat f = qvk.surf_format.format;
+	const bool bgr = f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+	const bool rgb = f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
+	const bool a2b10 = f == VK_FORMAT_A2B10G10R10_UNORM_PACK32, a2r10 = f == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+	if (!bgr && !rgb && !a2b10 && !a2r10) {
+		Com_Printf("Building shaders: no notice on a %d swapchain\n", (int)f);
+		return;
+	}
+	int fw = 0, fh = 0;
+	byte *font = IMG_LoadPicPixels("conchars", &fw, &fh);
+	if (!font || fw < 16 || fh < 16) {
+		Com_Printf("Building shaders: no notice (pics/conchars not read)\n");
+		if (font)
+			IMG_FreePixels(font);
+		return;
+	}
+	const VkExtent2D ext = qvk.extent_unscaled;
+	const int w = ext.width, h = ext.height;
+	byte *pix = Z_Malloc((size_t)w * h * 4);
+	for (size_t i = 0; i < (size_t)w * h; i++) {
+		pix[i * 4 + 0] = pix[i * 4 + 1] = pix[i * 4 + 2] = 12;
+		pix[i * 4 + 3] = 255;
+	}
+	char l3[96];
+	const unsigned total = build_stamp.last_start_ms + build_stamp.last_view_ms;
+	Q_snprintf(l3, sizeof(l3), "about %d minutes - please wait", total > 0 ? build_minutes(total) : 8);
+	const char *lines[3] = { "Building shaders", "First start after an update:", l3 };
+	const uint32_t colors[3] = { MakeColor(255, 200, 64, 255), MakeColor(255, 255, 255, 255), MakeColor(255, 255, 255, 255) };
+	// letters ~1/22 of the screen's height, smaller if a line would not fit
+	const int gw = fw / 16, gh = fh / 16;
+	int k = max(1, (h / 22 + gh / 2) / gh), longest = 0;
+	for (int i = 0; i < 3; i++)
+		longest = max(longest, (int)strlen(lines[i]));
+	while (k > 1 && longest * gw * k > w * 9 / 10)
+		k--;
+	build_notice_text(pix, w, h, font, fw, fh, lines, colors, 3, k);
+	IMG_FreePixels(font);
+	if (bgr || a2b10 || a2r10) {
+		for (size_t i = 0; i < (size_t)w * h; i++) {
+			byte *p = pix + i * 4;
+			if (bgr) {
+				const byte t = p[0]; p[0] = p[2]; p[2] = t;
+			} else {
+				const uint32_t r = p[0] * 1023u / 255u, g = p[1] * 1023u / 255u, b = p[2] * 1023u / 255u;
+				const uint32_t v = (3u << 30) | (a2b10 ? (b << 20) | (g << 10) | r : (r << 20) | (g << 10) | b);
+				memcpy(p, &v, 4);
+			}
+		}
+	}
+
+	BufferResource_t staging;
+	if (buffer_create(&staging, (VkDeviceSize)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != VK_SUCCESS) {
+		Z_Free(pix);
+		return;
+	}
+	void *dst = buffer_map(&staging);
+	if (dst) {
+		memcpy(dst, pix, (size_t)w * h * 4);
+		buffer_unmap(&staging);
+	}
+	Z_Free(pix);
+
+	VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	VkFence fence;
+	uint32_t index = 0;
+	if (!dst || vkCreateFence(qvk.device, &fci, NULL, &fence) != VK_SUCCESS) {
+		buffer_destroy(&staging);
+		return;
+	}
+	FGPresent_SwapchainLock();
+	VkResult res = vkAcquireNextImageKHR(qvk.device, qvk.swap_chain, 1000000000ull, VK_NULL_HANDLE, fence, &index);
+	FGPresent_SwapchainUnlock();
+	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+		Com_Printf("Building shaders: no notice (acquire %d)\n", (int)res);
+	if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+		vkWaitForFences(qvk.device, 1, &fence, VK_TRUE, 1000000000ull);
+		VkImage img = qvk.swap_chain_images[index];
+		VkImageSubresourceRange range = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1,
+		};
+		VkCommandBuffer cmd = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+		IMAGE_BARRIER(cmd, .image = img, .subresourceRange = range,
+			.srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkBufferImageCopy copy = {
+			.imageSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+			.imageExtent = { w, h, 1 },
+		};
+		vkCmdCopyBufferToImage(cmd, staging.buffer, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+		IMAGE_BARRIER(cmd, .image = img, .subresourceRange = range,
+			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = 0,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+		vkpt_submit_command_buffer_simple(cmd, qvk.queue_graphics, true);
+		vkpt_wait_idle(qvk.queue_graphics, &qvk.cmd_buffers_graphics);
+		VkPresentInfoKHR present = {
+			.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+			.swapchainCount = 1, .pSwapchains = &qvk.swap_chain, .pImageIndices = &index,
+		};
+		FGPresent_SwapchainLock();
+		vkQueuePresentKHR(qvk.queue_present, &present);
+		vkpt_note_image_presented(index);
+		FGPresent_SwapchainUnlock();
+		vkpt_device_wait_idle();
+		Com_Printf("Building shaders (%s, stamp says otherwise): the notice is up\n", build_stamp.key);
+	}
+	vkDestroyFence(qvk.device, fence, NULL);
+	buffer_destroy(&staging);
+}
+
 /* The pipelines made with the specialization constants decided here made again with
    their new values - a shader reload of just the entries whose value changed: for
    spec_q3 "pt|" for the path tracer's, "godrays|" and "flow|" for the fog's; for
@@ -8350,6 +8561,7 @@ static void remake_spec_pipelines(uint32_t q3, uint32_t q3_fog, uint32_t numbers
 	if (numbers_changed)
 		entries[num_entries++] = "asvgf|";
 
+	const unsigned remake_t0 = Sys_Milliseconds();
 	vkpt_device_wait_idle();
 	vkpt_spec_q3 = q3;
 	vkpt_spec_q3_fog = q3_fog;
@@ -8372,6 +8584,14 @@ static void remake_spec_pipelines(uint32_t q3, uint32_t q3_fog, uint32_t numbers
 			if (!init->is_initialized)
 				Com_Error(ERR_FATAL, "Couldn't initialize %s.\n", init->name);
 		}
+	}
+
+	// (pt_build_notice) the first view's build after a cold start: its time in the stamp
+	if (build_stamp.cold && Cvar_VariableInteger("pt_build_cold") > 0) {
+		const unsigned ms = Sys_Milliseconds() - remake_t0;
+		build_stamp_write(ms);
+		Cvar_Set("pt_build_cold", "0");
+		Com_Printf("Building shaders: the first view's pipelines in %u ms\n", ms);
 	}
 
 	// rare (a map of the other kind, or the cvar): whether the code is in, for an A/B
@@ -12408,9 +12628,31 @@ R_Init_RTX(bool total)
 	   run, so it cannot sit up beside FGPresent_Init(). */
 	Reflex_Init();
 
+	/* (pt_build_notice) a cold start: the notice up before the pipelines are built -
+	   most of the ~2 minutes are in the DEFAULT entries' own pipelines */
+	const bool build_notice = Cvar_Get("pt_build_notice", "0", 0)->integer > 0;
+	Cvar_Get("pt_build_cold", "0", 0);
+	const unsigned build_t0 = Sys_Milliseconds();
+	if (build_notice) {
+		build_stamp_read();
+		Com_Printf("Building shaders: stamp %s, this build %s\n", build_stamp.cold ? "differs" : "matches", build_stamp.key);
+		if (build_stamp.cold)
+			build_notice_present();
+	}
+
 	_VK(vkpt_initialize_all(VKPT_INIT_DEFAULT));
 	_VK(vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER));
 	_VK(vkpt_initialize_all(VKPT_INIT_SWAPCHAIN_RECREATE));
+
+	if (build_notice && build_stamp.cold) {
+		build_stamp.start_ms = Sys_Milliseconds() - build_t0;
+		Com_Printf("Building shaders: start-up pipelines in %u ms\n", build_stamp.start_ms);
+		/* stamped now (a Quake II map never makes its pipelines again), the first
+		   view's time from the last build until that build says its own */
+		build_stamp_write(build_stamp.last_view_ms);
+		// the first view's build still to come
+		Cvar_Set("pt_build_cold", va("%d", build_minutes(build_stamp.last_view_ms ? build_stamp.last_view_ms : 360000)));
+	}
 
 	Cmd_AddCommand("reload_shader", (xcommand_t)&vkpt_reload_shader);
 	vkpt_register_commands();

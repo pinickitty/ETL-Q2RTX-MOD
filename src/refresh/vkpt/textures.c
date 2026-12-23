@@ -713,7 +713,9 @@ vkpt_image_has_number_mips(const image_t *q_img, int setting)
 {
 	if (setting <= 0 || !FS_ETMode())
 		return false;
-	if (q_img->type != IT_WALL && q_img->type != IT_SKIN)
+	// an effect picture read through its mips (IF_MIPPED_CLAMP: a far mark): GL1's mips too
+	if (q_img->type != IT_WALL && q_img->type != IT_SKIN &&
+	    !(q_img->type == IT_SPRITE && (q_img->flags & IF_MIPPED_CLAMP)))
 		return false;
 	if (!q_img->is_srgb || q_img->pixel_format != PF_R8G8B8A8_UNORM)
 		return false;
@@ -2458,6 +2460,19 @@ vkpt_textures_initialize()
 	_VK(vkCreateSampler(qvk.device, &sampler_linear_clamp_info, NULL, &qvk.tex_sampler_linear_clamp));
 	ATTACH_LABEL_VARIABLE(qvk.tex_sampler_linear_clamp, SAMPLER);
 
+	/* The clamp sampler WITH ITS MIPS (IF_MIPPED_CLAMP; review_day/fixes/mip27): Enemy
+	   Territory's effect pictures. The one above leaves maxLod at 0, so every read of
+	   it is mip 0 whatever level is asked (Vulkan clamps the level to [minLod, maxLod],
+	   for textureLod too) - kept for 2D pictures and fonts, which would otherwise start
+	   to mip wherever they are drawn smaller than they are. The path tracer reads a
+	   sprite at level 0 unless its quad asks for one (SPRITE_INFO_MIP: etl_fx_mip), so
+	   for every other effect the same texels as before. */
+	VkSamplerCreateInfo sampler_linear_clamp_mip_info = sampler_linear_clamp_info;
+	sampler_linear_clamp_mip_info.minLod = 0.0f;
+	sampler_linear_clamp_mip_info.maxLod = 128.0f;
+	_VK(vkCreateSampler(qvk.device, &sampler_linear_clamp_mip_info, NULL, &qvk.tex_sampler_linear_clamp_mip));
+	ATTACH_LABEL_VARIABLE(qvk.tex_sampler_linear_clamp_mip, SAMPLER);
+
 	VkDescriptorSetLayoutBinding layout_bindings[] = {
 		{
 			.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -2755,6 +2770,7 @@ vkpt_textures_destroy()
 	vkDestroySampler  (qvk.device, qvk.tex_sampler_nearest, NULL);
 	vkDestroySampler  (qvk.device, qvk.tex_sampler_nearest_mipmap_aniso, NULL);
 	vkDestroySampler  (qvk.device, qvk.tex_sampler_linear_clamp, NULL);
+	vkDestroySampler  (qvk.device, qvk.tex_sampler_linear_clamp_mip, NULL);
 
 	destroy_envmap();
 	destroy_invalid_texture();
@@ -3321,7 +3337,7 @@ vkpt_textures_end_registration()
 	return VK_SUCCESS;
 }
 
-/* Which of the four texture samplers an image is read through, by type, flags
+/* Which of the five texture samplers an image is read through, by type, flags
    and the pt_nearest / pt_bilerp_chars / pt_bilerp_pics settings. The answer is
    an index into the samplers in the order they are created above, which is also
    the order of D3D12_GLOBAL_SAMPLER_* - the D3D12 renderer (src/refresh/d3d12)
@@ -3368,6 +3384,8 @@ int vkpt_image_sampler_kind(const image_t *q_img, int pt_nearest, int bilerp_cha
 		return VKPT_SAMPLER_NEAREST;
 	} else if (q_img->flags & IF_BILERP) {
 		return VKPT_SAMPLER_LINEAR_CLAMP;
+	} else if (q_img->type == IT_SPRITE && (q_img->flags & IF_MIPPED_CLAMP)) {
+		return VKPT_SAMPLER_LINEAR_CLAMP_MIP;
 	} else if (q_img->type == IT_SPRITE) {
 		return VKPT_SAMPLER_LINEAR_CLAMP;
 	} else if (q_img->type == IT_FONT) {
@@ -3428,6 +3446,7 @@ void vkpt_textures_update_descriptor_set()
 			[VKPT_SAMPLER_NEAREST]               = qvk.tex_sampler_nearest,
 			[VKPT_SAMPLER_NEAREST_MIPMAP_ANISO]  = qvk.tex_sampler_nearest_mipmap_aniso,
 			[VKPT_SAMPLER_LINEAR_CLAMP]          = qvk.tex_sampler_linear_clamp,
+			[VKPT_SAMPLER_LINEAR_CLAMP_MIP]      = qvk.tex_sampler_linear_clamp_mip,
 		};
 		VkSampler sampler = samplers[vkpt_image_sampler_kind(q_img, cvar_pt_nearest->integer,
 			cvar_pt_bilerp_chars->integer, cvar_pt_bilerp_pics->integer)];

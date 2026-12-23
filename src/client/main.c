@@ -3542,15 +3542,112 @@ void CL_MapLoadFailed(const char *map, const char *why, bool dropping)
     }
 }
 
+/* THE REASON READABLE ON A TABLET (2026-12-23, review_day/fixes/misc27). The red
+   console line is ~8 px high at 1920x1080 and on the stream it sat at the bottom
+   edge under a page of start-up text, longer reasons running into the version text
+   in the corner. Now the reason is also drawn in the middle of the screen, over the
+   console, in letters four times the console's (CL_DrawNotices), until a map starts
+   (or 'disconnect'/'map' is typed: any state past disconnected ends it). */
+static char cl_map_fail_shown[MAX_STRING_CHARS];
+
 // (map_fail_console) once ours is at no game: the reason again, last, the console down
 static void CL_MapFailFrame(void)
 {
+    /* a map that did come up after it ("+map bad +map good", a retry within the
+       half second): the reason is old news - not printed, the console not forced
+       down, when that game ends (fixes/mdc25 REVIEW MISSED 4) */
+    if (cls.state >= ca_connected) {
+        if (cls.state == ca_active)
+            cl_map_fail_text[0] = 0;
+        cl_map_fail_shown[0] = 0;
+        return;
+    }
     if (!cl_map_fail_text[0] || cls.state > ca_disconnected || (int)(cls.realtime - cl_map_fail_due) < 0)
         return;
     Com_EPrintf("%s\n", cl_map_fail_text);
+    Q_strlcpy(cl_map_fail_shown, cl_map_fail_text, sizeof(cl_map_fail_shown));
     cl_map_fail_text[0] = 0;
     UI_OpenMenu(UIMENU_NONE);
     Con_Popup(true);
+}
+
+// lines of at most 'width' characters, broken at spaces where it can be
+static int cl_notice_wrap(const char *text, char lines[][96], int max_lines, int width)
+{
+    int n = 0;
+    while (*text && n < max_lines) {
+        while (*text == ' ')
+            text++;
+        int len = (int)strlen(text);
+        if (len > width) {
+            len = width;
+            for (int i = width; i > width / 2; i--)
+                if (text[i] == ' ') {
+                    len = i;
+                    break;
+                }
+        }
+        if (len > 95)
+            len = 95;
+        memcpy(lines[n], text, len);
+        lines[n][len] = 0;
+        n++;
+        text += len;
+    }
+    return n;
+}
+
+// a box in the middle of the screen with lines of big text: the first in 'title_color'
+static void cl_draw_notice_box(const char *title, uint32_t title_color, const char *body, float at_y)
+{
+    // letters 4x the console's at 1080 lines (32 px), at least 2x on a small window
+    const int k = max(2, r_config.height / 270);
+    const int vw = r_config.width / k, vh = r_config.height / k;
+    const int width = min(70, vw / CHAR_WIDTH - 4);
+    char lines[8][96];
+    int n = 0;
+
+    Q_strlcpy(lines[n++], title, sizeof(lines[0]));
+    n += cl_notice_wrap(body, lines + n, 8 - n, width);
+
+    int longest = 0;
+    for (int i = 0; i < n; i++)
+        longest = max(longest, (int)strlen(lines[i]));
+    const int box_w = (longest + 2) * CHAR_WIDTH, line_h = CHAR_HEIGHT + 3;
+    const int box_h = n * line_h + CHAR_HEIGHT;
+    const int x0 = (vw - box_w) / 2, y0 = (int)(vh * at_y) - box_h / 2;
+
+    R_SetScale(1.0f / k);
+    R_SetClipRect(NULL);
+    R_DrawFill32(x0, y0, box_w, box_h, MakeColor(0, 0, 0, 240));
+    for (int i = 0; i < n; i++) {
+        R_SetColor(i ? U32_WHITE : title_color);
+        SCR_DrawStringEx(vw / 2, y0 + CHAR_HEIGHT / 2 + i * line_h, UI_CENTER, MAX_STRING_CHARS, lines[i], SCR_GetFont());
+    }
+    R_SetColor(U32_WHITE);
+    R_SetScale(1.0f);
+}
+
+/* BUILDING SHADERS (2026-12-23, review_day/fixes/misc27; vkpt main.c build_notice,
+   pt_build_notice). After an update the first start builds every pipeline: the
+   window stayed black ~2 minutes, then the map's first view builds the path
+   tracer's again for Enemy Territory (~6 more on this machine) behind a frozen
+   load screen. The renderer shows a picture with the line at start-up; while
+   pt_build_cold says the first view's build is still to come (its minutes), the
+   same line is drawn here over whatever is on the screen (the load screen is
+   the frame left up while it builds). Plain 2D, only then. */
+void CL_DrawNotices(void)
+{
+    static cvar_t *build_cold;
+    if (!build_cold)
+        build_cold = Cvar_Get("pt_build_cold", "0", 0);
+    if (build_cold->integer > 0 && cls.state != ca_active)
+        cl_draw_notice_box("Building shaders",
+            MakeColor(255, 200, 64, 255),
+            va("First start after an update: about %d minute%s more before the map shows. Please wait.",
+               build_cold->integer, build_cold->integer == 1 ? "" : "s"), 0.75f);
+    if (cl_map_fail_shown[0] && cls.state <= ca_disconnected)
+        cl_draw_notice_box("Map did not load", MakeColor(255, 80, 64, 255), cl_map_fail_shown, 0.5f);
 }
 
 bool CL_StartupActionPending(void)

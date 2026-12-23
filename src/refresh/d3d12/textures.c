@@ -53,7 +53,7 @@ static void sampler_settings_changed(cvar_t *self)
     sampler_table_dirty = true;
 }
 
-/* The four samplers, in VKPT_SAMPLER_* order, at the start of the sampler heap
+/* The five samplers, in VKPT_SAMPLER_* order, at the start of the sampler heap
    (d3d12_global_sampler_desc has the settings and how they differ from vkpt's).
    Set instances that bind them (the textures set's binding 900) copy them. */
 static void create_samplers(void)

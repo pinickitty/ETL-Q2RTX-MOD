@@ -609,6 +609,15 @@ main()
 
 			// Assume infinitely thin glass, compute dual refraction:
 			// ray goes into the glass with the normal map, goes out on the other side which is flat.
+			/* pt_transparent_through_facing (global_ubo.h): normals turned to meet the
+			   ray, else refract() from behind a face is a mirror (et_village's curtain). */
+			if (global_ubo.pt_transparent_through_facing != 0)
+			{
+				if (dot(direction, geo_normal) > 0)
+					geo_normal = -geo_normal;
+				if (dot(direction, normal) > 0)
+					normal = -normal;
+			}
 			vec3 refracted1 = refract(direction, normal, 1.0 / index_of_refraction);
 			vec3 refracted2 = refract(refracted1, geo_normal, index_of_refraction);
 

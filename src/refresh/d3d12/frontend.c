@@ -1752,7 +1752,8 @@ void d3d12_frontend_hdr_metadata(float *max_mastering, float *min_mastering, flo
 typedef char sampler_lists_match[((int)VKPT_NUM_SAMPLER_KINDS == (int)D3D12_NUM_GLOBAL_SAMPLERS &&
                                   (int)VKPT_SAMPLER_NEAREST == (int)D3D12_GLOBAL_SAMPLER_NEAREST &&
                                   (int)VKPT_SAMPLER_NEAREST_MIPMAP_ANISO == (int)D3D12_GLOBAL_SAMPLER_NEAREST_MIPMAP_ANISO &&
-                                  (int)VKPT_SAMPLER_LINEAR_CLAMP == (int)D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP) ? 1 : -1];
+                                  (int)VKPT_SAMPLER_LINEAR_CLAMP == (int)D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP &&
+                                  (int)VKPT_SAMPLER_LINEAR_CLAMP_MIP == (int)D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP_MIP) ? 1 : -1];
 
 int d3d12_frontend_sampler_kind(const image_t *image, int pt_nearest, int bilerp_chars, int bilerp_pics)
 {

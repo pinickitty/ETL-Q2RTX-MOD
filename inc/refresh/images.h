@@ -149,6 +149,7 @@ void IMG_Shutdown(void);
 void IMG_GetPalette(void);
 int IMG_LoadColormap(byte *pixels);
 byte *IMG_LoadGlowMap(const image_t *image, int *width, int *height, bool *from_light);
+byte *IMG_LoadPicPixels(const char *name, int *width, int *height);
 // Doom 3 roughness (images.c d3rough): its cvar, and remaking every live one
 cvar_t *IMG_D3RoughnessCvar(void);
 int IMG_RemakeD3Rough(void (*edited)(image_t *image));

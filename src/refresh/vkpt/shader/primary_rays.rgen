@@ -2013,6 +2013,32 @@ main()
 					| (decal_tint & 0xff000000u);
 				decal_boost *= decal_filter_scale(ray_payload_effects.decal_filter);   // (one pass a pixel; kept if more)
 			}
+			/* (mgflash27) THE FLASH OVER THE EFFECTS (pt_view_weapon_flash_on_top,
+			   global_ubo.h): GL1 adds the depth-hacked flash card (sort additive) after
+			   every effect it sorts before it - the set gun's own dust and smoke in
+			   front of it among them - so its glow goes on top of the effects here,
+			   added light (premultiplied, alpha kept), and is not added again below */
+			if (global_ubo.pt_view_weapon_flash_on_top > 0.0 && (view_weapon_glow.x != 0u || view_weapon_glow.y != 0u))
+			{
+				const vec3 g = vec3(unpackHalf2x16(view_weapon_glow.x), unpackHalf2x16(view_weapon_glow.y).x);
+				/* 2: in the game's numbers, as GL1 adds the card (GL_ONE GL_ONE) to the
+				   screen's: its light back to numbers at the map's full light (the scale
+				   pt_q3_effect_numbers makes an effect's numbers light at), s, laid as
+				   s + (1 - max s) x what is behind (a colour s / max s at alpha max s,
+				   premultiplied in light as the effects are) - GL1's add short by
+				   max(s) x the screen where the card is faint, the same where it is
+				   full. Only on a map with the game's full light; else as 1. */
+				if (global_ubo.pt_view_weapon_flash_on_top > 1.5 && global_ubo.pt_maxlight > 0.0)
+				{
+					const vec3 s = clamp(linear_to_srgb(clamp(g / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0))), vec3(0.0), vec3(1.0));
+					const float a = max(s.r, max(s.g, s.b));
+					if (a > 1.0 / 512.0)
+						effects = vec4(srgb_to_linear(s / a) * global_ubo.pt_maxlight * a, a) + (1.0 - a) * effects;
+				}
+				else
+					effects.rgb += g;
+				view_weapon_glow = uvec2(0);
+			}
 		}
 		const float effects_alpha = effects.a;
 		if (particle_layer)

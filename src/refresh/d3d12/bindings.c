@@ -684,6 +684,10 @@ void d3d12_global_sampler_desc(int kind, D3D12_SAMPLER_DESC *s)
         s->AddressU = s->AddressV = s->AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         s->MaxLOD = 0.f;
         break;
+    case D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP_MIP:     // vkpt's maxLod 128: every level
+        s->Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s->AddressU = s->AddressV = s->AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        break;
     }
 }
 

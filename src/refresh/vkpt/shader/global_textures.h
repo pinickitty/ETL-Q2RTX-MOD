@@ -355,11 +355,11 @@ typedef char compile_time_check_num_images[(NUM_IMAGES == NUM_VKPT_IMAGES)*2-1];
 /* D3D12 (src/refresh/d3d12) cannot take a combined-sampler array this big:
    through HLSL it becomes a parallel array of NUM_GLOBAL_TEXTUES samplers, and
    a shader-visible sampler heap holds 2048. So there it is separate images,
-   the four samplers textures.c chooses from (D3D12_GLOBAL_SAMPLER_* in
+   the five samplers textures.c chooses from (D3D12_GLOBAL_SAMPLER_* in
    d3d12/d3d12.h, same order), and a byte per image saying which - the choice
    textures.c makes when it writes each image's descriptor. The bindings are
    D3D12-only; Vulkan never sees them. */
-#define D3D12_NUM_GLOBAL_SAMPLERS 4
+#define D3D12_NUM_GLOBAL_SAMPLERS 5
 // D3D12_GLOBAL_SAMPLER_* (d3d12/bindings.h), the two global_textureGrad needs
 #define D3D12_SAMPLER_DEFAULT              0
 #define D3D12_SAMPLER_NEAREST_MIPMAP_ANISO 2

@@ -66,7 +66,7 @@ No engine headers here: the headless tests compile bindings.c on its own.
 #define D3D12_PT_TILE_DESC_SET          15
 
 /* The bindless image array, split for D3D12 (shader/global_textures.h): images
-   at binding 0 of the global textures set, these four samplers at binding 900,
+   at binding 0 of the global textures set, these five samplers at binding 900,
    and a byte per image naming its sampler at binding 901. The order is the
    order of vkpt_image_sampler_kind's answers. */
 #define D3D12_BINDING_GLOBAL_SAMPLERS       900
@@ -76,6 +76,7 @@ enum {
     D3D12_GLOBAL_SAMPLER_NEAREST,               // point, mip 0 only
     D3D12_GLOBAL_SAMPLER_NEAREST_MIPMAP_ANISO,  // point mag, linear mips, aniso
     D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP,          // bilinear, clamp
+    D3D12_GLOBAL_SAMPLER_LINEAR_CLAMP_MIP,      // trilinear, clamp (IF_MIPPED_CLAMP)
     D3D12_NUM_GLOBAL_SAMPLERS
 };
 
@@ -246,8 +247,8 @@ void d3d12_set_write_as(const d3d12_set_t *set, unsigned binding, unsigned eleme
 void d3d12_set_write_sampler(const d3d12_set_t *set, unsigned binding, unsigned element,
                              const D3D12_SAMPLER_DESC *sampler);
 
-/* The four samplers of D3D12_GLOBAL_SAMPLER_* (vkpt's tex_sampler,
-   tex_sampler_nearest, ..._nearest_mipmap_aniso, ..._linear_clamp). */
+/* The five samplers of D3D12_GLOBAL_SAMPLER_* (vkpt's tex_sampler,
+   tex_sampler_nearest, ..._nearest_mipmap_aniso, ..._linear_clamp, ..._linear_clamp_mip). */
 void d3d12_global_sampler_desc(int kind, D3D12_SAMPLER_DESC *desc);
 
 /* ------------------------------------------------------------------------- */

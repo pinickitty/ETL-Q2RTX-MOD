@@ -80,9 +80,11 @@ static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on E
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_fx_soft_add;     // 1: ET's soft-added effects (the flamethrower's fire) laid in the game's numbers - see etl_stage_blend
+static cvar_t *etl_fx_add_numbers;  // 1: ET's plain added effects (GL_ONE / GL_SRC_ALPHA GL_ONE: the tracer debris) laid in the game's numbers too - see ADDED IN THE NUMBERS
 static cvar_t *etl_fx_soft_order;   // 1: ... laid at their place among the other effects, unfogged - see etl_stage_blend
 static cvar_t *etl_fx_nofog;        // 1: an effect of a nofog shader left out of the map's fog where it covers the pixel most - see etl_stage_blend
 static cvar_t *etl_fx_stages;       // 1: an effect shader's further plain stages drawn too (bullet / wood / metal marks), mipped; an added one only as a soft add in the game's numbers (etl_fx_soft_add, pt_q3_effect_numbers, the map's full light), else left out - see ALL ITS STAGES
+static cvar_t *etl_fx_mip;          // 1: (etl_fx_stages) a mark and its stages mipped as GL1 mips them - see ALL ITS STAGES (review_day/fixes/mip27)
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
@@ -119,6 +121,7 @@ static cvar_t *etl_dlights_unbury;   // >0: a dlight inside solid put this far o
 static cvar_t *etl_dlights_own_dist; // >0: the player's own flash (etl_dlights_carried) no farther than this from the eye - see FLASH LIGHT
 static cvar_t *etl_dlights_linear;   // >0: a dlight as GL1 lays it (its light falls off linearly to its radius), this many times GL1's - see FLASH LIGHT
 static cvar_t *etl_dlights_gl1;      // >0: a ball dlight laid exactly as GL1 lays it, in the screen's numbers and not traced, its intensity x this - see FLASH LIGHT, GL1
+static cvar_t *etl_decals_scene;     // 1: a decal for one scene only (the shadow blobs) kept apart from the marks, which then last their life - see MARKS LAST THEIR LIFE
 static cvar_t *etl_decals_project;   // 1: a four-point decal (the players' shadow blobs) is put down where ET projects it - see ET's decals
 static cvar_t *etl_dlights_log;      // (debug) >0: this many frames, every dlight the game hands over, logged - see FLASH LIGHT
 static cvar_t *etl_dlights_gl1_smooth; // ... 1: worked at every pixel, not at a triangle's corners as GL1 does - see FLASH LIGHT, GL1
@@ -141,6 +144,7 @@ typedef enum {
 #define ETL_FX_PRELOAD_SPARE 256    // of them, not filled ahead of time (etl_fx_preload_new)
 #define ETL_MAX_QUADS       4096    // a frame's sprites and poly pieces
 #define ETL_MAX_DECALS      1024    // marks kept (the oldest go first)
+#define ETL_MAX_SCENE_DECALS 512    // a scene's decals for that scene only (etl_decals_scene)
 
 static struct {
     etl_state_t         state;
@@ -166,7 +170,6 @@ static struct {
     int                 hold_old_world; // etl_load_hold: ET's world_serial when ours asked it for the map (-1: any world will do)
     bool                hold_watch;     // ... ET's console read for a map it will not load (etl_print)
     bool                hold_server;    // ... its server started on the map
-    bool                hold_first;     // ... ET's first map of the session (none played before; map_fail_console, mdc25)
     char                hold_refused[128];  // ... and the line that said so
     bool                refused_menu;   // ... and its client went to its menu: the world its scene still names is not followed
     bool                world_other;    // etl_world_match: ET's scene is of another world than ours' map, not drawn
@@ -203,6 +206,7 @@ static struct {
         bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
         bool        filter;     // with DECAL_DARKEN: blendfunc filter, a multiply (R_QUAD_FILTER)
         int         soft_add;   // GL_ONE (1) / GL_SRC_ALPHA (2) GL_ONE_MINUS_SRC_COLOR: a soft add (etl_fx_soft_add)
+        int         plain_add;  // GL_ONE (1) / GL_SRC_ALPHA (2) GL_ONE: a plain add (etl_fx_add_numbers)
         bool        nofog;      // its shader is nofog (etl_fx_nofog)
         int         gl_sort;    // GL1's sort for it (tr_shader.c SS_*): stated, or what FinishShader gives (GL1 ORDER)
         int         handle;     // ET's shader handle (its creation order in GL1), 0 not seen
@@ -257,6 +261,7 @@ static struct {
     int                 num_remaps;     // ET's shader remaps in force
     int                 decal_serial;   // the scene whose decals were taken
     int                 decal_next, num_decals_kept;
+    int                 num_scene_decals;   // etl_scene_decals in use (etl_decals_scene)
 
     // keys passed down and not yet let go (released when input goes elsewhere)
     byte                held[256];
@@ -309,6 +314,7 @@ typedef struct {
     unsigned    fade_start, end;    // cls.realtime; end 0: this frame only
 } etl_decal_t;
 static etl_decal_t etl_decals[ETL_MAX_DECALS];
+static etl_decal_t etl_scene_decals[ETL_MAX_SCENE_DECALS];
 static int etl_num_joints;
 
 static ete_import_t etl_import;
@@ -374,6 +380,7 @@ static void etl_clear_models(void)
     etl_coronas_reset();
     etl.white_pic = 0;
     etl.num_decals_kept = etl.decal_next = 0;
+    etl.num_scene_decals = 0;
     etl.remap_serial = -1;
     etl.num_remaps = 0;
     R_ETShaderRemaps(0, NULL, NULL);
@@ -750,8 +757,6 @@ void CL_ETL_MapLoaded(void)
         return;
     }
 
-    // (map_fail_console) no map before this one: a refusal leaves nothing to play
-    etl.hold_first = !etl.map[0] && !etl.left_map[0];
     Q_strlcpy(etl.map, name, sizeof(etl.map));
     etl.active = true;
     etl_map_started();
@@ -1754,7 +1759,7 @@ static int etl_fx_shader(const char *name)
     Q_strlcpy(etl.fx[index].name, name, sizeof(etl.fx[index].name));
     etl.fx[index].image = 0;
     etl.fx[index].blend = DECAL_BLEND;
-    etl.fx[index].soft_add = 0;
+    etl.fx[index].soft_add = etl.fx[index].plain_add = 0;
     etl.fx[index].rgbgen = Q3RGB_DEFAULT;
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
     etl.fx[index].rain = etl.fx[index].filter = etl.fx[index].nofog = false;
@@ -1795,6 +1800,9 @@ static int etl_fx_shader(const char *name)
         etl.fx[index].filter = filter;
         if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
             etl.fx[index].soft_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
+        if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE &&
+            (stage->src_blend == Q3BF_ONE || stage->src_blend == Q3BF_SRC_ALPHA))
+            etl.fx[index].plain_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
             VectorClear(etl.fx[index].rgb_const);
@@ -1816,7 +1824,8 @@ static int etl_fx_shader(const char *name)
     // the leading slash keeps R_RegisterImage from putting "pics/" in front
     Q_concat(path, sizeof(path), "/", found);
     tq = Sys_Microseconds();
-    etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
+    // IF_MIPPED_CLAMP: read through its mips where the quad asks (etl_fx_mip); at mip 0 elsewhere, as before
+    etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB | IF_MIPPED_CLAMP, NULL);
     etl_fx_time_register += Sys_Microseconds() - tq;
     if (etl_show->integer > 1)
         Com_Printf("ET: effect shader %s -> %s, blend %d, image %d (fx %d)\n", name, found, etl.fx[index].blend,
@@ -1945,6 +1954,23 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
     else if (q->blend == DECAL_ADD && etl.fx[fx].soft_add && etl_fx_soft_add->integer > 0)
         q->flags = R_QUAD_SOFT_ADD | (etl.fx[fx].soft_add == 2 ? R_QUAD_SRC_ALPHA : 0) |
                    (etl_fx_soft_order->integer > 0 ? R_QUAD_SOFT_ORDER : 0);
+    /* ADDED IN THE NUMBERS (2026-12-23, review_day/fixes/mgflash27; etl_fx_add_numbers,
+       needs etl_fx_soft_add). A plain add of ET's (gfx/misc/tracer: blendFunc GL_ONE
+       GL_ONE, no rgbGen - the bullet debris, cg_particles.c CG_ParticleBulletDebris,
+       1-unit dots of tracer2.jpg's orange glow, 300-600 ms) went the renderer's
+       corona way: its coverage its luminance, its light the picture's x 2000 x the
+       adapted luminance - every texel of the glow over white, so each dot was a
+       hard-edged white disc that read brighter and longer-lived than the game's dim
+       orange specks (the set MG42's impacts 45 units ahead: ~55 a frame). GL1 adds
+       the picture's numbers to the screen's. 1: laid as the soft add is (the picture's
+       numbers x its colour, s + (1 - s) x the screen, in the numbers of full light;
+       with pt_q3_effect_numbers and a map's full light, else as before), and at its
+       place in GL1's order (etl_fx_soft_order): under the dust and smoke the game
+       draws after it. It is GL1's add short by s x the screen (at most a quarter of
+       full scale, where both are half). 0 = as before. */
+    else if (q->blend == DECAL_ADD && etl.fx[fx].plain_add && etl_fx_add_numbers->integer > 0 && etl_fx_soft_add->integer > 0)
+        q->flags = R_QUAD_SOFT_ADD | (etl.fx[fx].plain_add == 2 ? R_QUAD_SRC_ALPHA : 0) |
+                   (etl_fx_soft_order->integer > 0 ? R_QUAD_SOFT_ORDER : 0);
     if (etl.fx[fx].nofog && etl_fx_nofog->integer > 0)
         q->flags |= R_QUAD_NOFOG;
     if (etl.fx[fx].brighten)
@@ -2029,7 +2055,7 @@ static int etl_fx_stage_entry(int fx)
         etl.fx[index].alpha_const = stage->alpha_const;
         etl.fx[index].rgb_entity = stage->rgbgen_entity;
         etl.fx[index].alpha_entity = stage->alphagen_entity;
-        etl.fx[index].soft_add = 0;
+        etl.fx[index].soft_add = etl.fx[index].plain_add = 0;    // (a stage: etl_fx_add_numbers leaves it as it was)
         etl.fx[index].brighten = false;
         bool black, filter;
         if (stage->src_blend == Q3BF_DST_COLOR && stage->dst_blend == Q3BF_ONE) {
@@ -2048,7 +2074,7 @@ static int etl_fx_stage_entry(int fx)
             VectorClear(etl.fx[index].rgb_const);
         }
         Q_concat(path, sizeof(path), "/", found);
-        etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB, NULL);
+        etl.fx[index].image = R_RegisterImage(path, IT_SPRITE, IF_SRGB | IF_MIPPED_CLAMP, NULL);
         if (!etl.fx[index].image) {
             etl.numfx--;
             continue;
@@ -2069,10 +2095,15 @@ static int etl_fx_stage_entry(int fx)
      pt_q3_effect_numbers and the map's full light (pt_maxlight, checked in the shader:
      R_QUAD_STAGE). Else it is left out, not drawn as a glow at the exposure (the white
      blobs of marks23's dropped variant);
-   - the effect and its stages are mipped as GL1 mips them (R_QUAD_MIP): read at full
-     size at any distance, a far wood_mrk (150 units and more) showed single bright
-     texels where the game shows their average. Close up and at ~95 units ours and the
-     game's add the same, in a dark room and a lit one (marks25 INDEX). */
+   - the effect and its stages are mipped as GL1 mips them (R_QUAD_MIP, with etl_fx_mip 1):
+     read at full size at any distance, a far wood_mrk (150 units and more) showed single
+     bright texels where the game shows their average. Close up and at ~95 units ours and
+     the game's add the same, in a dark room and a lit one (marks25 INDEX).
+     marks25's mip did nothing: an effect picture (IT_SPRITE) was read through the clamp
+     sampler of 2D pictures and fonts, whose maxLod is 0. Effect pictures now carry
+     IF_MIPPED_CLAMP (vkpt: its own clamp sampler with mips; their mips made of numbers
+     as GL1's with pt_q3_mips_in_numbers), and the level is the screen's (the output
+     height, not DLSS's render height) with pt_texture_lod_bias (review_day/fixes/mip27). */
 static void etl_add_stage_quads(void)
 {
     if (etl_fx_stages->integer <= 0)
@@ -2099,12 +2130,12 @@ static void etl_add_stage_quads(void)
             const r_quad_t *o = &etl_quads[i];
             memcpy(q->corner, o->corner, sizeof(q->corner));
             memcpy(q->st, o->st, sizeof(q->st));
-            q->flags |= (o->flags & (R_QUAD_ST | R_QUAD_CLAMP)) | R_QUAD_MIP | R_QUAD_STAGE;
+            q->flags |= (o->flags & (R_QUAD_ST | R_QUAD_CLAMP)) | (etl_fx_mip->integer > 0 ? R_QUAD_MIP : 0) | R_QUAD_STAGE;
             q->alpha *= etl_quad_fade[i];
             etl_quad_fade[etl.num_quads - 1] = etl_quad_fade[i];
             chained = true;
         }
-        if (chained)
+        if (chained && etl_fx_mip->integer > 0)
             etl_quads[i].flags |= R_QUAD_MIP;
     }
 }
@@ -2449,11 +2480,21 @@ static bool etl_decal_place(const ete_decal_t *d, etl_decal_t *out)
     return true;
 }
 
+/* MARKS LAST THEIR LIFE (etl_decals_scene; 2026-12-23, review_day/fixes/mip27). The
+   players' shadow blobs (cg_shadows 1: CG_ImpactMark markShadowTorso / markShadowFoot,
+   life -1) are decals for one scene: three a player every frame. They went into the
+   same ring of 1024 as the marks, and pushed a bullet hole out of it after ~1024 / 3
+   frames - supply, the player alone, 60 fps: a 20-second mark (cg_markTime) gone after
+   ~4 s; with six players about one second. GL1 keeps it its 20 s (fixes/mip27: the
+   stock shots 15 s after the shot still show it). 1: a decal for this scene only is
+   kept apart (etl_scene_decals, emptied with the next scene's), the ring holds only
+   the decals with a life. 0: one ring, as before. */
 static void etl_take_decals(const ete_scene_t *scene)
 {
     if (scene->serial == etl.decal_serial)
         return;
     etl.decal_serial = scene->serial;
+    etl.num_scene_decals = 0;
 
     for (int i = 0; i < scene->num_decals; i++) {
         const ete_decal_t *d = &scene->decals[i];
@@ -2479,6 +2520,13 @@ static void etl_take_decals(const ete_scene_t *scene)
             dec.fade_start = dec.end - min(max(d->fade_time, 0), d->life_time);
         } else {
             dec.end = dec.fade_start = 0;     // this scene only
+            if (etl_decals_scene->integer > 0) {
+                if (etl.num_scene_decals < ETL_MAX_SCENE_DECALS)
+                    etl_scene_decals[etl.num_scene_decals++] = dec;
+                else
+                    etl.fx_dropped++;
+                continue;
+            }
         }
         etl_decals[etl.decal_next] = dec;
         etl.decal_next = (etl.decal_next + 1) % ETL_MAX_DECALS;
@@ -2488,8 +2536,11 @@ static void etl_take_decals(const ete_scene_t *scene)
 
 static void etl_add_decals(void)
 {
-    for (int i = 0; i < etl.num_decals_kept; i++) {
-        etl_decal_t *d = &etl_decals[(etl.decal_next - 1 - i + ETL_MAX_DECALS) % ETL_MAX_DECALS];
+    // (etl_decals_scene) this scene's own first - the newest - then the kept ones
+    const int n = etl.num_scene_decals + etl.num_decals_kept;
+    for (int i = 0; i < n; i++) {
+        etl_decal_t *d = i < etl.num_scene_decals ? &etl_scene_decals[i] :
+            &etl_decals[(etl.decal_next - 1 - (i - etl.num_scene_decals) + ETL_MAX_DECALS) % ETL_MAX_DECALS];
         if (d->fx < 0)
             continue;
         const int fx = d->fx;
@@ -3608,15 +3659,20 @@ static void etl_load_hold_run(void)
             etl.stale_world[0] = 0;
             if (!scene || scene->num_views < 1)
                 etl.refused_menu = true;
-            /* map_fail_console 1 and ET's FIRST map (the start's "+map et/<x>"): ET at its
+            /* map_fail_console 1 and a map ET refuses (mdc25: its first, "+map et/<x>"): ET at its
                menu, ours would play the map without it - a window with ET's menu and no
                word of why, and with a cold shader cache black for minutes first, as the
                next frame (precache.c, right after this) builds every ray-tracing
                pipeline. Dropped instead, before that frame: ours back at no game, the
                console down, the reason its last line (client main.c CL_MapFailFrame).
-               A refusal later in a session keeps the behaviour above (fixes/black23 M1b:
-               ET's menu may start a map that ours then follows). (fixes/mdc25) */
-            if (etl.hold_first && etl.refused_menu && Cvar_VariableInteger("map_fail_console") > 0) {
+               (fixes/mdc25) ANY MAP OF THE SESSION, not only its first (2026-12-23,
+               fixes/misc27): the first-map test (no map, none left) was lost with the
+               first drop, which leaves the refused name as the map ours left - so a
+               second refusal went back to ET's menu with no word of why. ET at its menu
+               after a refusal is the same dead end whatever came before (black23 M1b's
+               "ET's menu may start a map ours follows" needs ET drawn; with the reason
+               up instead, the next "map" typed starts as from the console). */
+            if (etl.refused_menu && Cvar_VariableInteger("map_fail_console") > 0) {
                 char why[MAX_QPATH * 2 + 64];
                 Q_snprintf(why, sizeof(why), "ET: %s", etl.hold_refused);
                 CL_MapLoadFailed(va("et/%s", etl.map), why, true);
@@ -4677,9 +4733,11 @@ void CL_ETL_Init(void)
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
     etl_fx_soft_add = Cvar_Get("etl_fx_soft_add", "0", 0);
+    etl_fx_add_numbers = Cvar_Get("etl_fx_add_numbers", "0", 0);
     etl_fx_soft_order = Cvar_Get("etl_fx_soft_order", "0", 0);
     etl_fx_nofog = Cvar_Get("etl_fx_nofog", "0", 0);
     etl_fx_stages = Cvar_Get("etl_fx_stages", "0", 0);
+    etl_fx_mip = Cvar_Get("etl_fx_mip", "0", 0);
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_model_preload = Cvar_Get("etl_model_preload", "0", 0);
     etl_follow_wait = Cvar_Get("etl_follow_wait", "0", 0);
@@ -4699,6 +4757,7 @@ void CL_ETL_Init(void)
     etl_dlights_hybrid = Cvar_Get("etl_dlights_hybrid", "0", 0);
     etl_dlights_log = Cvar_Get("etl_dlights_log", "0", 0);
     etl_decals_project = Cvar_Get("etl_decals_project", "0", 0);
+    etl_decals_scene = Cvar_Get("etl_decals_scene", "0", 0);
     Cvar_Get("etl_mdc_signed", "0", 0);     // (refresh/model_mdc.c, read at a model's load) - here so maps/et.cfg's mapcvar finds it
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);
     etl_hud_models = Cvar_Get("etl_hud_models", "0", 0);
