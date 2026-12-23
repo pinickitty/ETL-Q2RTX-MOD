@@ -153,6 +153,11 @@ typedef struct r_quad_s {
 // lays it, its picture + (1 - its picture) x what is behind (client etl.c etl_fx_soft_add; gl1_19)
 #define R_QUAD_SOFT_ADD 256
 #define R_QUAD_SRC_ALPHA 512
+// with R_QUAD_SOFT_ADD: the soft-added stack laid among the other effects at its place in the game's drawing
+// order (or depth), and left out of the map's fog as the game's nofog shaders are (etl_fx_soft_order; fx21)
+#define R_QUAD_SOFT_ORDER 1024
+// its shader is nofog: where it covers the pixel most, the effects there are left out of the map's fog (etl_fx_nofog; fx21)
+#define R_QUAD_NOFOG 2048
 
 #define DLIGHT_CUTOFF       64
 

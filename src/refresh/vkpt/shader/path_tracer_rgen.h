@@ -799,8 +799,13 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
 				if (transparent.a < -2.5)
 				{
-					update_payload_etsoft(ray_payload_effects, transparent.rgb);
-					update_payload_dominant(ray_payload_effects, clamp(1.0 - exp(-max(transparent.r, max(transparent.g, transparent.b))), 1e-3, 1.0), hitT, 0u);
+					// (fx21) -3.5: at its place, unfogged - etl_fx_soft_order
+					const bool ordered = transparent.a < -3.25;
+					if (ordered)
+						update_payload_etsoft_ordered(ray_payload_effects, transparent.rgb, sprite_order_t(primitiveID, hitT));
+					else
+						update_payload_etsoft(ray_payload_effects, transparent.rgb);
+					update_payload_dominant(ray_payload_effects, clamp(1.0 - exp(-max(transparent.r, max(transparent.g, transparent.b))), 1e-3, 1.0), hitT, ordered ? DOMINANT_NOFOG : 0u);
 					transparent = vec4(0);
 				}
 				// a Doom 3 added particle: summed in the display's values (pt_d3_glow)
@@ -830,7 +835,8 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				(!isProcedural && sbtOffset == SBTO_SPRITE) ? sprite_order_t(primitiveID, hitT) : hitT);
 			// pt_dlss_particle_layer 2 - see update_payload_dominant
 			update_payload_dominant(ray_payload_effects, transparent.a, hitT,
-				(!isProcedural && sbtOffset == SBTO_PARTICLE) ? uint(primitiveID / 2 + 1) : 0u);
+				(!isProcedural && sbtOffset == SBTO_PARTICLE) ? uint(primitiveID / 2 + 1) :
+				(!isProcedural && sbtOffset == SBTO_SPRITE) ? sprite_dominant_flags(primitiveID) : 0u);
 		}
 	}
 

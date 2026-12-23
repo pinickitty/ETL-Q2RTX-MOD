@@ -125,6 +125,18 @@ void update_payload_etsoft(inout RayPayloadEffects rp, vec3 v)
 	rp.d3_glow = packHalf4x16(sum);
 }
 
+/* (fx21, etl_fx_soft_order) the same, the stack's place kept in .w as 2 + the place of its
+   front card - sprite_order_t's: its place in GL1's drawing order, or its depth - for
+   et_soft_compose */
+void update_payload_etsoft_ordered(inout RayPayloadEffects rp, vec3 v, float place)
+{
+	vec4 sum = unpackHalf4x16(rp.d3_glow);
+	sum.rgb = min(sum.rgb + max(v, vec3(0)), vec3(64.0));
+	place = clamp(place, 0.0, 60000.0);
+	sum.w = 2.0 + (sum.w >= 1.5 ? min(sum.w - 2.0, place) : place);
+	rp.d3_glow = packHalf4x16(sum);
+}
+
 /* ... and the stack as the game's screen has it: S = 1 - (1 - s1)(1 - s2).. channel
    by channel, laid as S + (1 - S) x behind in the numbers of full light - here the
    colour S / a at the alpha a = S's brightest channel (one alpha a pixel): exact
@@ -164,13 +176,34 @@ vec3 d3_glow_radiance(in RayPayloadEffects rp)
 	return shown * (lum / lum_shown) * global_ubo.pt_d3_glow;
 }
 
+/* (fx21) the stack `et` laid with the other effects `t`. Without a place (.w 1):
+   in front of them all, as before. With one (etl_fx_soft_order): in front of
+   the effects behind its place and under those in front of it - the payload
+   keeps only the nearest and the farthest place of the others (distances), so
+   a stack between them is laid in proportion */
+vec4 et_soft_compose(in RayPayloadEffects rp, vec4 et, vec4 t)
+{
+	vec4 front = alpha_blend_premultiplied(et, t);
+	float w = unpackHalf4x16(rp.d3_glow).w;
+	if (w < 1.5 || t.a <= 0.0)
+		return front;
+	float place = w - 2.0;
+	vec2 d = unpackHalf2x16(rp.distances);
+	if (d.x <= 0.0 || place <= d.x)
+		return front;
+	vec4 back = alpha_blend_premultiplied(t, et);
+	if (place >= d.y)
+		return back;
+	return mix(front, back, clamp((place - d.x) / max(d.y - d.x, 1e-3), 0.0, 1.0));
+}
+
 vec4 get_payload_transparency(in RayPayloadEffects rp)
 {
 	vec4 t = unpackHalf4x16(rp.transparency);
 	t.rgb += d3_glow_radiance(rp);
 	vec4 et = et_soft_layer(rp);
 	if (et.a > 0.0)
-		t = alpha_blend_premultiplied(et, t);
+		t = et_soft_compose(rp, et, t);
 	return t;
 }
 
@@ -196,7 +229,7 @@ vec4 get_payload_transparency_with_fog(in RayPayloadEffects rp, float t_max)
 	accumulator.rgb += d3_glow_radiance(rp);
 	vec4 et = et_soft_layer(rp);
 	if (et.a > 0.0)
-		accumulator = alpha_blend_premultiplied(et, accumulator);
+		accumulator = et_soft_compose(rp, et, accumulator);
 	return accumulator;
 }
 

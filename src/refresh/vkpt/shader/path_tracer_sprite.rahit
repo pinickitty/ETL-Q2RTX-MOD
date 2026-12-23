@@ -44,8 +44,13 @@ void main()
 	if (transparency.a < -2.5)
 	{
 		// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
-		update_payload_etsoft(ray_payload, transparency.rgb);
-		update_payload_dominant(ray_payload, clamp(1.0 - exp(-max(transparency.r, max(transparency.g, transparency.b))), 1e-3, 1.0), gl_HitTEXT, 0u);
+		// (fx21) -3.5: at its place, unfogged (DOMINANT_NOFOG) - etl_fx_soft_order
+		const bool ordered = transparency.a < -3.25;
+		if (ordered)
+			update_payload_etsoft_ordered(ray_payload, transparency.rgb, sprite_order_t(gl_PrimitiveID, gl_HitTEXT));
+		else
+			update_payload_etsoft(ray_payload, transparency.rgb);
+		update_payload_dominant(ray_payload, clamp(1.0 - exp(-max(transparency.r, max(transparency.g, transparency.b))), 1e-3, 1.0), gl_HitTEXT, ordered ? DOMINANT_NOFOG : 0u);
 	}
 	else if (transparency.a < -1.5)
 	{
@@ -64,7 +69,7 @@ void main()
 	else if (transparency.a > 0)
 	{
 		update_payload_transparency(ray_payload, transparency, sprite_order_t(gl_PrimitiveID, gl_HitTEXT));
-		update_payload_dominant(ray_payload, transparency.a, gl_HitTEXT, 0u);
+		update_payload_dominant(ray_payload, transparency.a, gl_HitTEXT, sprite_dominant_flags(gl_PrimitiveID));
 	}
 
 	ignoreIntersectionEXT;

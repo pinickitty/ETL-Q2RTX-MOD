@@ -80,11 +80,14 @@ static cvar_t *etl_shader_clock;    // 1: Quake III shaders and deforms run on E
 static cvar_t *etl_close_limbo;     // 1: the limbo menu is closed when it is all ET draws
 static cvar_t *etl_input;           // 1: keys and the mouse go to ET's game while it plays
 static cvar_t *etl_fx_soft_add;     // 1: ET's soft-added effects (the flamethrower's fire) laid in the game's numbers - see etl_stage_blend
+static cvar_t *etl_fx_soft_order;   // 1: ... laid at their place among the other effects, unfogged - see etl_stage_blend
+static cvar_t *etl_fx_nofog;        // 1: an effect of a nofog shader left out of the map's fog where it covers the pixel most - see etl_stage_blend
 static cvar_t *etl_fx_preload;      // 1: effect shaders' pictures loaded when ET registers them (etl_fx_preload_new)
 static cvar_t *etl_2d_preload;      // 1: 2D shaders' pictures loaded when ET registers them (etl_2d_preload_new)
 static cvar_t *etl_model_preload;   // 1: the players' models and skins (HUD head too) loaded when ET registers them, 2: all its models and skins (etl_model_preload_new)
 static cvar_t *etl_follow_wait;     // 1: after ours asked ET's game for a map, the map it is leaving is not followed (etl_follow_world)
 static cvar_t *etl_load_hold;       // 1: ET's map load, the preloads and their textures inside ours' load (etl_load_hold_run)
+static cvar_t *etl_world_match;     // 1: ET's scene drawn only while its world is ours' map (etl_world_ours; on with etl_load_hold too)
 static cvar_t *etl_model_bodies;    // 1: the bodies made all at once behind the load, each .mdm fitted once (model_mdm.c), the pose kept
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
@@ -164,6 +167,8 @@ static struct {
     bool                hold_server;    // ... its server started on the map
     char                hold_refused[128];  // ... and the line that said so
     bool                refused_menu;   // ... and its client went to its menu: the world its scene still names is not followed
+    bool                world_other;    // etl_world_match: ET's scene is of another world than ours' map, not drawn
+    int                 world_other_frames;
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
     int                 models[ETL_MODEL_CACHE];
@@ -196,6 +201,7 @@ static struct {
         bool        rgb_entity, alpha_entity;   // rgbGen / alphaGen entity (else unstated: white, 1)
         bool        filter;     // with DECAL_DARKEN: blendfunc filter, a multiply (R_QUAD_FILTER)
         int         soft_add;   // GL_ONE (1) / GL_SRC_ALPHA (2) GL_ONE_MINUS_SRC_COLOR: a soft add (etl_fx_soft_add)
+        bool        nofog;      // its shader is nofog (etl_fx_nofog)
         int         gl_sort;    // GL1's sort for it (tr_shader.c SS_*): stated, or what FinishShader gives (GL1 ORDER)
         int         handle;     // ET's shader handle (its creation order in GL1), 0 not seen
     }                   fx[ETL_FX_SHADERS];
@@ -805,6 +811,7 @@ static bool etl_has_input(void);
 static void etl_release_keys(void);
 static void etl_2d_preload_new(void);
 static void etl_model_preload_new(void);
+static bool etl_world_check(void);
 
 /* ET's game went to another map by itself (the next one of its campaign or
    rotation, one picked in its menus): ours follows, and the engine is left
@@ -1499,6 +1506,12 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
         etl.skipped_shader++;
         return;
     }
+    // (etl_world_match) a brush model ours' world does not have
+    if (e->model_type == ETE_MODEL_BRUSH && etl_world_check() && e->model_name && e->model_name[0] == '*' &&
+        (!cl.bsp || atoi(e->model_name + 1) >= cl.bsp->nummodels)) {
+        etl.skipped_other++;
+        return;
+    }
     // a body: its bones as the game posed them, model space
     const float *joints = NULL;
     switch (e->model_type) {
@@ -1643,7 +1656,31 @@ stage is. Animated stages, tcMods and multi-stage looks are not followed.
    S + (1 - S) x behind in the numbers of full light (et_soft_layer; one alpha
    a pixel, S's brightest channel: exact where the stack is white). Then
    188 / 111.5 without, 196 / 122.5 with GL1's dlights. Only on a map with the
-   game's full light (pt_maxlight) and pt_q3_effect_numbers. 0 = as before. Live. */
+   game's full light (pt_maxlight) and pt_q3_effect_numbers. 0 = as before. Live.
+   ITS PLACE AND THE FOG (2026-12-23, review_day/fixes/fx21; etl_fx_soft_order,
+   needs etl_fx_soft_add). The stack was laid in front of every other effect
+   on the ray, whatever their depth, and the map's fog was laid over it with
+   the rest of the effects at the depth of the one covering the pixel most
+   (pt_fog_q3_effects). GL1 draws it at its place in the frame's drawing order
+   (GL1 ORDER below; by depth with pt_q3_effect_gl_order 0) - smoke drawn after
+   the fire covers it - and every soft-added shader of ET's is nofog
+   (flamethrowerFire.., nozzleflame.., twiltb2.., explode1.. in
+   scripts/_unsorted.shader): tr_shade.c turns the fog off for it, at any depth.
+   1: the stack keeps the place of its front card (update_payload_etsoft_ordered)
+   and is laid over the other effects in front of that place, under those
+   behind it (a stack between the nearest and the farthest of them: in
+   proportion, et_soft_compose), and where a soft card covers the pixel most
+   the layer is left out of the map's fog (store_particle_motion). 0 = as
+   before. Live.
+   NOFOG (fx21; etl_fx_nofog). Not only the soft adds: most of ET's effect
+   shaders are nofog - the black smoke over fire and explosions
+   (blacksmokeanim..), the smoke bomb's smokepuff, the explosion's
+   explode1anim.. - and GL1 draws them unfogged at any depth: railgun's fog, a
+   fire 1500 units off, its black smoke ring black in stock, light grey here.
+   1: a quad of a nofog shader (R_QUAD_NOFOG) that covers the pixel most leaves
+   the pixel's effects out of the map's fog (path_tracer_rgen.h, the sprite
+   any-hit: DOMINANT_NOFOG); a fogged card covering it most still fogs them
+   all, as before (one fog depth a pixel). 0 = as before. Live. */
 static int etl_stage_blend(const q3stage_t *stage, bool *black, bool *filter)
 {
     *black = *filter = false;
@@ -1710,7 +1747,7 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].soft_add = 0;
     etl.fx[index].rgbgen = Q3RGB_DEFAULT;
     etl.fx[index].alphagen = Q3ALPHAGEN_DEFAULT;
-    etl.fx[index].rain = etl.fx[index].filter = false;
+    etl.fx[index].rain = etl.fx[index].filter = etl.fx[index].nofog = false;
     etl.fx[index].rgb_entity = etl.fx[index].alpha_entity = true;     // no script: the colour given
     etl.fx[index].gl_sort = 3;      // (an implicit shader's picture: opaque, as the game sorts it)
     etl.fx[index].handle = 0;
@@ -1740,6 +1777,7 @@ static int etl_fx_shader(const char *name)
         bool black, filter;
         etl.fx[index].blend = etl_stage_blend(stage, &black, &filter);
         etl.fx[index].gl_sort = etl_gl_sort(sh);
+        etl.fx[index].nofog = sh->no_fog;
         etl.fx[index].filter = filter;
         if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE_MINUS_SRC_COLOR)
             etl.fx[index].soft_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
@@ -1889,7 +1927,10 @@ static r_quad_t *etl_new_quad(int fx, const unsigned char rgba[4])
     else if (q->blend == DECAL_DARKEN && etl.fx[fx].filter)
         q->flags = R_QUAD_FILTER;
     else if (q->blend == DECAL_ADD && etl.fx[fx].soft_add && etl_fx_soft_add->integer > 0)
-        q->flags = R_QUAD_SOFT_ADD | (etl.fx[fx].soft_add == 2 ? R_QUAD_SRC_ALPHA : 0);
+        q->flags = R_QUAD_SOFT_ADD | (etl.fx[fx].soft_add == 2 ? R_QUAD_SRC_ALPHA : 0) |
+                   (etl_fx_soft_order->integer > 0 ? R_QUAD_SOFT_ORDER : 0);
+    if (etl.fx[fx].nofog && etl_fx_nofog->integer > 0)
+        q->flags |= R_QUAD_NOFOG;
     return q;
 }
 
@@ -2482,18 +2523,69 @@ static void etl_add_dlight(const float *origin, float value, float radius, const
     etl.lights_total++;
 }
 
+/* ET'S SCENE ONLY IN ITS OWN WORLD (etl_world_match; review_day/fixes/hold21,
+   2026-12-23). ET's scene was drawn whatever world it was of. When ET's game
+   goes to a map by itself (its console's or menu's "devmap", the campaign's
+   next map) ours follows it on ET's first frame there (etl_follow_world), and
+   that frame - and every frame until ours' load starts - drew ET's new map's
+   entities in ours' old world. Its brush models are numbers in ITS map ("*72"):
+   in ours' world they are another model, or past its last one (no check in
+   R_RegisterModel: vkpt process_bsp_entity reads past bsp_mesh_world.models).
+   fixes/hold19 h2: the campaign's next map, battery's entities in oasis: a
+   crash. hold21 base_m1b: oasis, a map ET refuses (its world oasis'), then
+   "devmap fueldump" in ET's console: <result in INDEX>. 1 (or etl_load_hold 1)
+   = while ET's world is not ours' map, nothing of its scene is drawn or taken
+   (its view, entities, effects, lights, decals, preloads): ours' frame shows
+   the last view it had, no model, until ours is on that map; and a brush model
+   whose number ours' world does not have is not drawn (a loose map of ours
+   that is not ET's). A name compare a frame, nothing else. 0 = as before. */
+static bool etl_world_check(void)
+{
+    return etl_world_match->integer > 0 || etl_load_hold->integer > 0;
+}
+
+static bool etl_world_ours(const ete_scene_t *scene)
+{
+    char name[MAX_QPATH];
+    const char *base = scene->world ? scene->world : "";
+
+    if (!Q_strncasecmp(base, "maps/", 5))
+        base += 5;
+    COM_StripExtension(name, base, sizeof(name));
+    return name[0] && etl.map[0] && !Q_stricmp(name, etl.map);
+}
+
 void CL_ETL_RenderView(void)
 {
     if (!CL_ETL_Active())
         return;
 
     const ete_scene_t *scene = etl.api->scene();
-    const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
 
     if (scene && scene->world_serial != etl.world_serial) {
         etl.world_serial = scene->world_serial;
         etl_clear_models();
     }
+    // (etl_world_match) another world's scene: none of it
+    if (scene && scene->num_views > 0 && etl_world_check() && !etl_world_ours(scene)) {
+        if (!etl.world_other) {
+            Com_Printf("ET: its scene is of %s, ours is on %s: not drawn (etl_world_match)\n",
+                       scene->world && scene->world[0] ? scene->world : "no world", etl.map[0] ? etl.map : "no map");
+            etl.world_other = true;
+        }
+        etl.world_other_frames++;
+        scene = NULL;
+        if (etl_entities->integer) {
+            r_numentities = 0;
+            etl_num_joints = 0;
+            etl.num_quads = 0;
+        }
+    } else if (etl.world_other && scene && scene->num_views > 0) {
+        Com_Printf("ET: its scene is of ours' map again after %d frames not drawn\n", etl.world_other_frames);
+        etl.world_other = false;
+        etl.world_other_frames = 0;
+    }
+    const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
     if (scene) {
         etl_fx_preload_new();
         etl_2d_preload_new();
@@ -2525,6 +2617,13 @@ void CL_ETL_RenderView(void)
     }
     if (!etl.have_view)
         return;
+    if (!scene && etl.world_other) {
+        // (etl_world_match) the last view ours had, of its own world
+        VectorCopy(etl.view_origin, cl.refdef.vieworg);
+        VectorCopy(etl.view_angles, cl.refdef.viewangles);
+        AngleVectors(cl.refdef.viewangles, cl.v_forward, cl.v_right, cl.v_up);
+        return;
+    }
 
     VectorCopy(etl.view_origin, cl.refdef.vieworg);
     VectorCopy(etl.view_angles, cl.refdef.viewangles);
@@ -4138,6 +4237,8 @@ void CL_ETL_DrawCoronas(void)
     // not over a level shot being taken, nor a view the renderer moved
     if (CL_LevelshotActive() || cl.render_view_moved)
         return;
+    if (etl.world_other)    // (etl_world_match) its lamps are of another world
+        return;
     const ete_scene_t *scene = etl.api->scene();
     const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
     // the main view only: the limbo menu's small camera is drawn over the whole
@@ -4382,10 +4483,13 @@ void CL_ETL_Init(void)
     etl_effects = Cvar_Get("etl_effects", "1", 0);
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
     etl_fx_soft_add = Cvar_Get("etl_fx_soft_add", "0", 0);
+    etl_fx_soft_order = Cvar_Get("etl_fx_soft_order", "0", 0);
+    etl_fx_nofog = Cvar_Get("etl_fx_nofog", "0", 0);
     etl_2d_preload = Cvar_Get("etl_2d_preload", "0", 0);
     etl_model_preload = Cvar_Get("etl_model_preload", "0", 0);
     etl_follow_wait = Cvar_Get("etl_follow_wait", "0", 0);
     etl_load_hold = Cvar_Get("etl_load_hold", "0", 0);
+    etl_world_match = Cvar_Get("etl_world_match", "0", 0);
     etl.hold_old_world = -1;
     etl_model_bodies = Cvar_Get("etl_model_bodies", "0", 0);
     etl_dlights = Cvar_Get("etl_dlights", "1.5", 0);

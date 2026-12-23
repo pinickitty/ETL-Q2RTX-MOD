@@ -158,6 +158,8 @@ bool pt_tile_launch_none() { return pt_tile_launch_id.x == PT_TILE_NO_LAUNCH; }
 
 #define INSTANCE_DYNAMIC_FLAG        (1u << 31)
 #define PRIM_ID_MASK (~INSTANCE_DYNAMIC_FLAG)
+// (fx21) RayPayloadEffects.dominant_particle's top bit: the hit was a nofog card (etl_fx_soft_order)
+#define DOMINANT_NOFOG 0x80000000u
 
 #define GLOBAL_UBO_DESC_SET_IDX 1
 #include "global_ubo.h"
@@ -371,7 +373,7 @@ struct RayPayloadEffects {
    // pt_dlss_particle_layer 2: the most opaque single effect hit so far, whose motion the
    // layer's motion vector follows - update_payload_dominant. Particle index + 1, or 0 for
    // anything that stays put with the world (beams, sprites, explosions).
-   uint dominant_particle;
+   uint dominant_particle;     // | DOMINANT_NOFOG (fx21): a nofog card (ET's soft add, etl_fx_soft_order) - the layer left out of the map's fog
    float dominant_t;
    float dominant_alpha;
    // pt_decal_filter: what the darkening decals the ray went through multiply the

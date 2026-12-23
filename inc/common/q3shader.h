@@ -291,6 +291,7 @@ typedef struct q3shader_s {
     // (vkpt shader/masked_test.h q3_foliage_fade)
     float       distance_cull[3];
     bool        polygon_offset;     // polygonOffset: a decal lying on a wall
+    bool        no_fog;             // nofog: GL1 leaves the map's fog off it (tr_shade.c R_FogOff, no fog pass) - (fx21) etl_fx_nofog
 
     bool        deform_autosprite;  // autosprite / autosprite2
     bool        deform_autosprite2; // autosprite2: each quad turned round its long axis to face the eye

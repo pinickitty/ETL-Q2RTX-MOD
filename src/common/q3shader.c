@@ -1393,6 +1393,8 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             }
         } else if (!Q_stricmp(tok, "polygonoffset")) {
             s->polygon_offset = true;
+        } else if (!Q_stricmp(tok, "nofog")) {
+            s->no_fog = true;
         } else if (!Q_stricmp(tok, "distancecull")) {
             // Enemy Territory (its tr_shader.c): "distanceCull <inner> <outer>
             // <threshold>", read as the game reads it - a number left out is

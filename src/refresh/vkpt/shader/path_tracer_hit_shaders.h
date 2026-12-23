@@ -148,6 +148,13 @@ float sprite_order_t(int primitiveID, float hitT)
 	return order != 0u ? float(order) * 0.5 : hitT;
 }
 
+/* (fx21) a sprite's flag for update_payload_dominant: DOMINANT_NOFOG for a nofog
+   shader's (info.w bit 11, SPRITE_INFO_NOFOG: client etl.c etl_fx_nofog) */
+uint sprite_dominant_flags(int primitiveID)
+{
+	return (texelFetch(sprite_texure_buffer, (primitiveID / 2) * 2).w & 2048u) != 0u ? DOMINANT_NOFOG : 0u;
+}
+
 /* AN ENEMY TERRITORY FLASH ON THE SMOKE (pt_q3_gl1_smoke, global_ubo.h; light17):
    GL1's dlight factor at `at` - the sum over the GL1 dlights (q3_flash entries
    whose .w is below 0, first: q3stages.c q3_flash_upload) of colour x
@@ -332,7 +339,8 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 			s *= clamp(color.a * alpha, 0.0, 1.0);
 		if (max(s.r, max(s.g, s.b)) <= 1.0 / 512.0)
 			return vec4(0.0);
-		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), -3.0);
+		// (fx21) bit 10 (SPRITE_INFO_SOFT_ORDER, etl_fx_soft_order): -3.5 - laid at its place, unfogged
+		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), (info.w & 1024u) != 0u ? -3.5 : -3.0);
 	}
 
 	// info.w bit 0: the sprite is an additive corona - a rerelease misc_flare

@@ -1211,8 +1211,9 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 	{
 		const vec3 pos_curr = ray.origin + ray.direction * ray_payload_effects.dominant_t;
 		vec3 pos_prev = pos_curr;
-		if (ray_payload_effects.dominant_particle != 0u)
-			pos_prev -= particle_motion(int(ray_payload_effects.dominant_particle) - 1);
+		const uint dominant_particle = ray_payload_effects.dominant_particle & ~DOMINANT_NOFOG;
+		if (dominant_particle != 0u)
+			pos_prev -= particle_motion(int(dominant_particle) - 1);
 
 		vec2 screen_curr, screen_prev;
 		float distance_curr, distance_prev;
@@ -1228,7 +1229,8 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 	}
 	// the effect's depth, for the map's fog (above); worked out last, so that it
 	// is not held through the projections
-	motion.w = (ray_payload_effects.dominant_alpha > 0.0)
+	// (fx21) a nofog card covering the pixel most (etl_fx_soft_order): 0, the layer left out of the map's fog
+	motion.w = (ray_payload_effects.dominant_alpha > 0.0 && (ray_payload_effects.dominant_particle & DOMINANT_NOFOG) == 0u)
 		? min(ray_payload_effects.dominant_t * abs(dot(ray.direction, normalize(global_ubo.invV[2].xyz))), 65000.0) : 0.0;
 	imageStore(IMG_DLSS_PARTICLE_MOTION, ipos, motion);
 }
