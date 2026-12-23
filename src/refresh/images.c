@@ -38,6 +38,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "stb_image_write.h"
 
 #include <assert.h>
+#include <sys/stat.h>
 
 #define R_COLORMAP_PCX    "pics/colormap.pcx"
 
@@ -1189,6 +1190,522 @@ static image_t *lookup_image_file(const char *name,
 #define TRY_IMAGE_SRC_BASE      0   // any path, game dir included
 #define TRY_IMAGE_SRC_BASE_ONLY 2   // baseq2's own paths only
 
+/*
+=================================================================
+
+DECODED IMAGE CACHE AND PREFETCH (reload33, 2026-12-23)
+
+A map load spent most of its time decoding pictures: vid_restart's ~15 s map
+reload was about half stb_image and the pk3 reads under it (fixes/reload33's
+profile), every file read and decoded again just as the load before had.
+
+pt_image_cache <MB> (0 = off, as before): a decoded .tga/.jpg/.png file's
+pixels are kept in memory (malloc, outside the zone), up to that many MB, the
+least recently used dropped first. A later read of the same file - the same
+game path and search flags, resolving to the same file (FS_RealPath) with, for
+a loose file, the same time and size - is given a copy of them in place of the
+read and the decode. Only the file's own pixels, exactly as stb_image gives
+them, are kept: everything the renderer makes from them (mips, normal maps,
+materials, light colours) is made again as before.
+
+pt_image_prefetch 1 (needs pt_image_cache): the files a map's load read are
+listed in <gamedir>/imgcache/<map>.txt; the next load of that map - also the
+first of a new session - reads them all at its start, before its textures are
+asked for, and decodes them at once on the renderer's CPU workers (jobs.c) into
+the cache. A list entry the map no longer uses only costs its read.
+=================================================================
+*/
+
+unsigned char *IMG_DecodeSTB_MT(const unsigned char *raw, int len, bool allow16,
+                                int *w, int *h, int *channels, bool *is16);
+void IMG_FreeSTB_MT(void *p);
+
+typedef struct imgc_entry_s {
+    struct imgc_entry_s *hash_next;
+    char            name[MAX_IMAGE_PATH];   // the game path read, extension included
+    int             try_src;
+    int             realtype;               // FS_RealPath's answer then
+    char            real[MAX_OSPATH];
+    uint64_t        stamp;                  // a loose file's time and size then
+    int             width, height;
+    pixelformat_t   pixel_format;
+    bool            opaque;                 // three channels in the file
+    size_t          size;
+    byte            *pixels;                // malloc
+    uint64_t        last_use;
+    unsigned        listed;                 // imgc_list_clock when last listed
+} imgc_entry_t;
+
+#define IMGC_HASH   4096
+
+static cvar_t           *pt_image_cache;
+static cvar_t           *pt_image_prefetch;
+static imgc_entry_t     *imgc_hash[IMGC_HASH];
+static size_t           imgc_bytes;
+static unsigned         imgc_count;
+static uint64_t         imgc_tick;
+static unsigned         imgc_hits, imgc_misses;
+static uint64_t         imgc_hit_us;
+
+// the map the list is for, and the files it read (the prefetch list)
+static char             imgc_map[MAX_QPATH];
+static unsigned         imgc_list_clock = 1;
+static bool             imgc_list_dirty;
+static struct { int try_src; char name[MAX_IMAGE_PATH]; } *imgc_list;
+static int              imgc_list_count, imgc_list_alloc;
+
+static size_t imgc_limit(void)
+{
+    if (!pt_image_cache || pt_image_cache->integer <= 0)
+        return 0;
+    return (size_t)pt_image_cache->integer << 20;
+}
+
+static unsigned imgc_hash_name(const char *name, int try_src)
+{
+    unsigned h = 2166136261u ^ (unsigned)try_src;
+    for (; *name; name++) {
+        int c = Q_tolower(*name);
+        if (c == '\\')
+            c = '/';
+        h = (h ^ (unsigned)c) * 16777619u;
+    }
+    return h & (IMGC_HASH - 1);
+}
+
+static unsigned imgc_fs_flags(int try_src)
+{
+    if (try_src > 0)
+        return try_src == TRY_IMAGE_SRC_GAME ? FS_PATH_GAME : FS_PATH_BASE;
+    return 0;
+}
+
+// which file a read of (name) gives now: FS_REALPATH_NONE when it cannot say
+static int imgc_resolve(const char *name, int try_src, char *real, size_t size, uint64_t *stamp)
+{
+    int type = FS_RealPath(name, imgc_fs_flags(try_src), real, size);
+    *stamp = 0;
+    if (type == FS_REALPATH_DISK) {
+        struct stat st;
+        if (stat(real, &st))
+            return FS_REALPATH_NONE;
+        *stamp = ((uint64_t)st.st_mtime << 24) ^ (uint64_t)st.st_size;
+    }
+    return type;
+}
+
+static imgc_entry_t *imgc_find(const char *name, int try_src)
+{
+    for (imgc_entry_t *e = imgc_hash[imgc_hash_name(name, try_src)]; e; e = e->hash_next)
+        if (e->try_src == try_src && !FS_pathcmp(e->name, name))
+            return e;
+    return NULL;
+}
+
+static void imgc_remove(imgc_entry_t *e)
+{
+    imgc_entry_t **p = &imgc_hash[imgc_hash_name(e->name, e->try_src)];
+    while (*p && *p != e)
+        p = &(*p)->hash_next;
+    if (*p)
+        *p = e->hash_next;
+    imgc_bytes -= e->size;
+    imgc_count--;
+    IMG_FreeSTB_MT(e->pixels);
+    free(e);
+}
+
+// the found entry when it still stands for the file a read would give
+static imgc_entry_t *imgc_valid(const char *name, int try_src)
+{
+    imgc_entry_t *e = imgc_find(name, try_src);
+    char real[MAX_OSPATH];
+    uint64_t stamp;
+
+    if (!e)
+        return NULL;
+    if (imgc_resolve(name, try_src, real, sizeof(real), &stamp) != e->realtype ||
+        stamp != e->stamp || strcmp(real, e->real)) {
+        imgc_remove(e);
+        return NULL;
+    }
+    return e;
+}
+
+static int imgc_cmp_use(const void *a, const void *b)
+{
+    const imgc_entry_t *x = *(imgc_entry_t *const *)a, *y = *(imgc_entry_t *const *)b;
+    return x->last_use < y->last_use ? -1 : x->last_use > y->last_use;
+}
+
+// least recently used out until (limit) bytes are left
+static void imgc_trim(size_t limit)
+{
+    if (imgc_bytes <= limit || !imgc_count)
+        return;
+    imgc_entry_t **all = malloc(sizeof(*all) * imgc_count);
+    unsigned n = 0;
+    if (!all)
+        return;
+    for (int i = 0; i < IMGC_HASH; i++)
+        for (imgc_entry_t *e = imgc_hash[i]; e; e = e->hash_next)
+            all[n++] = e;
+    qsort(all, n, sizeof(*all), imgc_cmp_use);
+    for (unsigned i = 0; i < n && imgc_bytes > limit; i++)
+        imgc_remove(all[i]);
+    free(all);
+}
+
+static void imgc_list_add(imgc_entry_t *e)
+{
+    if (!imgc_map[0] || e->listed == imgc_list_clock)
+        return;
+    e->listed = imgc_list_clock;
+    if (imgc_list_count == imgc_list_alloc) {
+        int n = imgc_list_alloc ? imgc_list_alloc * 2 : 1024;
+        void *p = realloc(imgc_list, sizeof(*imgc_list) * n);
+        if (!p)
+            return;
+        imgc_list = p;
+        imgc_list_alloc = n;
+    }
+    imgc_list[imgc_list_count].try_src = e->try_src;
+    Q_strlcpy(imgc_list[imgc_list_count].name, e->name, sizeof(imgc_list[0].name));
+    imgc_list_count++;
+    imgc_list_dirty = true;
+}
+
+// (pixels, malloc'd) handed to the cache; NULL when not kept (then still the caller's)
+static imgc_entry_t *imgc_insert(const char *name, int try_src, int realtype, const char *real, uint64_t stamp,
+                                 int w, int h, pixelformat_t pf, bool opaque, size_t size, byte *pixels)
+{
+    const size_t limit = imgc_limit();
+    if (!limit || realtype == FS_REALPATH_NONE || size > limit / 4)
+        return NULL;
+    imgc_entry_t *old = imgc_find(name, try_src);
+    if (old)
+        imgc_remove(old);
+    imgc_entry_t *e = calloc(1, sizeof(*e));
+    if (!e)
+        return NULL;
+    Q_strlcpy(e->name, name, sizeof(e->name));
+    e->try_src = try_src;
+    e->realtype = realtype;
+    Q_strlcpy(e->real, real, sizeof(e->real));
+    e->stamp = stamp;
+    e->width = w;
+    e->height = h;
+    e->pixel_format = pf;
+    e->opaque = opaque;
+    e->size = size;
+    e->pixels = pixels;
+    e->last_use = ++imgc_tick;
+    unsigned hh = imgc_hash_name(name, try_src);
+    e->hash_next = imgc_hash[hh];
+    imgc_hash[hh] = e;
+    imgc_bytes += size;
+    imgc_count++;
+    // never (e) itself: it is the newest, and at most a quarter of the limit
+    if (imgc_bytes > limit)
+        imgc_trim(limit - limit / 8);
+    return e;
+}
+
+static size_t imgc_pixel_bytes(int w, int h, pixelformat_t pf)
+{
+    return (size_t)w * h * (pf == PF_R16_UNORM ? 2 : 4);
+}
+
+// _try_image_format's read and decode answered from the cache
+static bool imgc_take(imageformat_t fmt, image_t *image, int try_src, byte **pic)
+{
+    if (fmt < IM_TGA || !imgc_limit())
+        return false;
+    const uint64_t t0 = Sys_Microseconds();
+    imgc_entry_t *e = imgc_valid(image->name, try_src);
+    if (!e)
+        return false;
+    byte *copy = IMG_AllocPixels(e->size);
+    memcpy(copy, e->pixels, e->size);
+    *pic = copy;
+    image->upload_width = image->width = e->width;
+    image->upload_height = image->height = e->height;
+    image->pixel_format = e->pixel_format;
+    if (e->opaque)
+        image->flags |= IF_OPAQUE;
+    e->last_use = ++imgc_tick;
+    imgc_list_add(e);
+    imgc_hits++;
+    imgc_hit_us += Sys_Microseconds() - t0;
+    return true;
+}
+
+// a file just read and decoded the ordinary way: a copy kept
+static void imgc_keep(imageformat_t fmt, const image_t *image, int try_src, const byte *pic)
+{
+    char real[MAX_OSPATH];
+    uint64_t stamp;
+
+    if (fmt < IM_TGA || !imgc_limit() || !pic)
+        return;
+    imgc_misses++;
+    const size_t size = imgc_pixel_bytes(image->width, image->height, image->pixel_format);
+    if (!size)
+        return;
+    int type = imgc_resolve(image->name, try_src, real, sizeof(real), &stamp);
+    byte *copy = malloc(size);
+    if (!copy)
+        return;
+    memcpy(copy, pic, size);
+    imgc_entry_t *e = imgc_insert(image->name, try_src, type, real, stamp, image->width, image->height,
+                                  image->pixel_format, (image->flags & IF_OPAQUE) != 0, size, copy);
+    if (!e) {
+        free(copy);
+        return;
+    }
+    imgc_list_add(e);
+}
+
+static void imgc_list_path(char *buf, size_t size, const char *map)
+{
+    Q_concat(buf, size, "imgcache/", map, ".txt");
+}
+
+static void imgc_list_save(void)
+{
+    char path[MAX_QPATH];
+
+    if (!imgc_map[0] || !imgc_list_dirty || !imgc_list_count)
+        return;
+    imgc_list_dirty = false;
+    if (!pt_image_prefetch || !pt_image_prefetch->integer)
+        return;
+    size_t size = (size_t)imgc_list_count * (MAX_IMAGE_PATH + 8) + 64, len = 0;
+    char *text = malloc(size);
+    if (!text)
+        return;
+    len += Q_snprintf(text + len, size - len, "// pt_image_prefetch: files %s read\n", imgc_map);
+    for (int i = 0; i < imgc_list_count && len < size; i++)
+        len += Q_snprintf(text + len, size - len, "%d %s\n", imgc_list[i].try_src, imgc_list[i].name);
+    imgc_list_path(path, sizeof(path), imgc_map);
+    int ret = FS_WriteFile(path, text, min(len, size));
+    if (ret < 0)
+        Com_WPrintf("Image prefetch: couldn't write %s: %s\n", path, Q_ErrorString(ret));
+    free(text);
+}
+
+typedef struct {
+    int             try_src;
+    char            name[MAX_IMAGE_PATH];
+    int             realtype;
+    char            real[MAX_OSPATH];
+    uint64_t        stamp;
+    fs_location_t   loc;            // read on the worker (FS_ReadLocated) ...
+    byte            *raw;           // ... or here first, the ordinary way, when it cannot be located
+    int             rawlen;
+    bool            allow16;
+    // out
+    byte            *pixels;
+    int             w, h, channels;
+    bool            is16, read_failed;
+    uint64_t        read_us, us;
+} imgc_job_t;
+
+static void imgc_decode_job(void *ctx, int index)
+{
+    imgc_job_t *j = (imgc_job_t *)ctx + index;
+    const uint64_t t0 = Sys_Microseconds();
+    byte *raw = j->raw;
+    int rawlen = j->rawlen;
+
+    if (!raw) {
+        raw = malloc(j->loc.length ? j->loc.length : 1);
+        if (!raw || FS_ReadLocated(&j->loc, raw) < 0) {
+            free(raw);
+            j->read_failed = true;
+            return;
+        }
+        rawlen = (int)j->loc.length;
+    }
+    const uint64_t t1 = Sys_Microseconds();
+    j->pixels = IMG_DecodeSTB_MT(raw, rawlen, j->allow16, &j->w, &j->h, &j->channels, &j->is16);
+    if (raw != j->raw)
+        free(raw);
+    j->read_us = t1 - t0;
+    j->us = Sys_Microseconds() - t1;
+}
+
+static imageformat_t imgc_format_of(const char *name)
+{
+    size_t len = strlen(name);
+    if (len < 5 || name[len - 4] != '.')
+        return IM_MAX;
+    for (imageformat_t fmt = IM_TGA; fmt < IM_MAX; fmt++)
+        if (!Q_stricmp(name + len - 3, img_loaders[fmt].ext))
+            return fmt;
+    return IM_MAX;
+}
+
+/* A map's load begins (the renderer's begin registration): the last map's list
+   saved, and with pt_image_prefetch this map's listed files found here, then
+   read and decoded on (parallel_for)'s (threads) threads, into the cache. */
+void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *, int), void *), int threads)
+{
+    char path[MAX_QPATH];
+
+    if (Q_stricmp(map, imgc_map)) {
+        imgc_list_save();
+        Q_strlcpy(imgc_map, map, sizeof(imgc_map));
+        imgc_list_count = 0;
+        imgc_list_dirty = false;
+        imgc_list_clock++;
+    }
+    imgc_hits = imgc_misses = 0;
+    imgc_hit_us = 0;
+    if (!imgc_limit() || !pt_image_prefetch || !pt_image_prefetch->integer || !parallel_for)
+        return;
+
+    imgc_list_path(path, sizeof(path), map);
+    char *text = NULL;
+    int len = FS_LoadFile(path, (void **)&text);
+    if (!text)
+        return;
+
+    const uint64_t t0 = Sys_Microseconds();
+    int lines = 0;
+    for (int i = 0; i < len; i++)
+        lines += text[i] == '\n';
+    imgc_job_t *jobs = calloc(lines + 1, sizeof(*jobs));
+    int nj = 0, listed = 0, cached = 0, missing = 0, here = 0, decoded = 0, failed = 0;
+    size_t read_bytes = 0, pixel_bytes = 0;
+    uint64_t read_us = 0, work_us = 0;
+    const bool allow16 = supports_extended_pixel_format();
+    char *s = text, *end = text + len;
+
+    while (jobs && s < end && nj <= lines) {
+        char *eol = memchr(s, '\n', end - s);
+        if (!eol)
+            eol = end;
+        *eol = 0;
+        char *line = s;
+        s = eol + 1;
+        if (line[0] < '0' || line[0] > '9')
+            continue;
+        int try_src = atoi(line);
+        char *name = strchr(line, ' ');
+        if (!name || !*++name || strlen(name) >= MAX_IMAGE_PATH || imgc_format_of(name) == IM_MAX)
+            continue;
+        listed++;
+        if (imgc_valid(name, try_src)) {
+            cached++;
+            continue;
+        }
+        imgc_job_t *j = &jobs[nj];
+        j->try_src = try_src;
+        Q_strlcpy(j->name, name, sizeof(j->name));
+        j->allow16 = allow16;
+        j->realtype = imgc_resolve(name, try_src, j->real, sizeof(j->real), &j->stamp);
+        if (j->realtype == FS_REALPATH_NONE) {
+            missing++;
+            continue;
+        }
+        if (FS_LocateFile(name, imgc_fs_flags(try_src), &j->loc) < 0) {
+            // (not where a worker can read it: read here)
+            j->rawlen = FS_LoadFileFlags(name, (void **)&j->raw, imgc_fs_flags(try_src));
+            if (!j->raw) {
+                missing++;
+                continue;
+            }
+            here++;
+        }
+        read_bytes += j->raw ? (size_t)j->rawlen : (size_t)j->loc.length;
+        nj++;
+    }
+    const uint64_t t1 = Sys_Microseconds();
+    if (nj)
+        parallel_for(nj, imgc_decode_job, jobs);
+    const uint64_t t2 = Sys_Microseconds();
+    for (int i = 0; i < nj; i++) {
+        imgc_job_t *k = &jobs[i];
+        if (k->raw)
+            FS_FreeFile(k->raw);
+        read_us += k->read_us;
+        work_us += k->us;
+        if (!k->pixels) {
+            failed++;
+            continue;
+        }
+        const pixelformat_t pf = k->is16 ? PF_R16_UNORM : PF_R8G8B8A8_UNORM;
+        const size_t size = imgc_pixel_bytes(k->w, k->h, pf);
+        if (imgc_insert(k->name, k->try_src, k->realtype, k->real, k->stamp, k->w, k->h, pf, k->channels == 3, size, k->pixels)) {
+            decoded++;
+            pixel_bytes += size;
+        } else {
+            IMG_FreeSTB_MT(k->pixels);
+            failed++;
+        }
+    }
+    free(jobs);
+    FS_FreeFile(text);
+    Com_Printf("Image prefetch: %d of %d listed files decoded (%d already kept, %d gone, %d failed, %d read on the main thread), "
+               "found in %.0f ms; %.0f MB read and %.0f MB of pixels made in %.0f ms on %d threads (%.0f ms reading, %.0f ms "
+               "decoding); %.0f ms in all, %u files / %.0f MB kept\n",
+               decoded, listed, cached, missing, failed, here, (t1 - t0) / 1000.0, read_bytes / 1048576.0,
+               pixel_bytes / 1048576.0, (t2 - t1) / 1000.0, threads, read_us / 1000.0, work_us / 1000.0,
+               (Sys_Microseconds() - t0) / 1000.0, imgc_count, imgc_bytes / 1048576.0);
+}
+
+/* A file's own bytes through the same cache (pt_image_cache): the physical
+   sky's DDS pictures (precomputed_sky.c), ~100 MB inflated from
+   q2rtx_media.pkz at every renderer start - ~0.6 s of a vid_restart. As
+   FS_LoadFile: the buffer is the caller's, freed with FS_FreeFile. */
+#define IMGC_RAW    (-1)
+
+int IMG_LoadFileCached(const char *name, void **buf)
+{
+    *buf = NULL;
+    if (!imgc_limit())
+        return FS_LoadFile(name, buf);
+    imgc_entry_t *e = imgc_valid(name, IMGC_RAW);
+    if (e) {
+        byte *copy = Z_TagMalloc(e->size + 1, TAG_FILESYSTEM);
+        memcpy(copy, e->pixels, e->size);
+        copy[e->size] = 0;
+        e->last_use = ++imgc_tick;
+        *buf = copy;
+        return (int)e->size;
+    }
+    const int len = FS_LoadFile(name, buf);
+    if (*buf && len > 0) {
+        char real[MAX_OSPATH];
+        uint64_t stamp;
+        const int type = imgc_resolve(name, IMGC_RAW, real, sizeof(real), &stamp);
+        byte *copy = malloc(len);
+        if (copy) {
+            memcpy(copy, *buf, len);
+            if (!imgc_insert(name, IMGC_RAW, type, real, stamp, len, 1, PF_R8G8B8A8_UNORM, false, len, copy))
+                free(copy);
+        }
+    }
+    return len;
+}
+
+// how the cache did for this load, for its timing line
+void IMG_CacheReport(void)
+{
+    if (!imgc_limit())
+        return;
+    Com_Printf("Image cache: %u files given from memory (%.0f ms), %u decoded from their files; %u files / %.0f MB kept (pt_image_cache %d MB)\n",
+               imgc_hits, imgc_hit_us / 1000.0, imgc_misses, imgc_count, imgc_bytes / 1048576.0, pt_image_cache->integer);
+    imgc_hits = imgc_misses = 0;
+    imgc_hit_us = 0;
+}
+
+static void imgc_cache_changed(cvar_t *self)
+{
+    imgc_trim(imgc_limit());
+}
+
 // Pics whose baseq2 copy wins over a game dir's copy of the same name. The
 // rerelease's pics/i_health.pcx is the classic cross with its palette entry
 // changed from red to green; the red one is wanted on the HUD in every game.
@@ -1214,15 +1731,21 @@ static int _try_image_format(imageformat_t fmt, image_t *image, int try_src, byt
     int fs_flags = 0;
     if (try_src > 0)
         fs_flags = try_src == TRY_IMAGE_SRC_GAME ? FS_PATH_GAME : FS_PATH_BASE;
-    len = FS_LoadFileFlags(image->name, (void **)&data, fs_flags);
-    if (!data) {
-        return len;
+    if (imgc_take(fmt, image, try_src, pic)) {
+        ret = Q_ERR_SUCCESS;    // the pixels of this very file, kept from an earlier read (pt_image_cache)
+    } else {
+        len = FS_LoadFileFlags(image->name, (void **)&data, fs_flags);
+        if (!data) {
+            return len;
+        }
+
+        // decompress the image
+        ret = img_loaders[fmt].load(data, len, image, pic);
+
+        FS_FreeFile(data);
+        if (ret >= 0)
+            imgc_keep(fmt, image, try_src, *pic);
     }
-
-    // decompress the image
-    ret = img_loaders[fmt].load(data, len, image, pic);
-
-    FS_FreeFile(data);
 
     image->filepath[0] = 0;
     if (ret >= 0) {
@@ -3495,6 +4018,11 @@ void IMG_Init(void)
     r_texture_formats->changed = r_texture_formats_changed;
     r_texture_formats_changed(r_texture_formats);
 
+    // the decoded image cache and the map's prefetch (see IMG_PrefetchMap)
+    pt_image_cache = Cvar_Get("pt_image_cache", "0", 0);
+    pt_image_cache->changed = imgc_cache_changed;
+    pt_image_prefetch = Cvar_Get("pt_image_prefetch", "0", 0);
+
     r_screenshot_format = Cvar_Get("gl_screenshot_format", "png", CVAR_ARCHIVE);
     r_screenshot_async = Cvar_Get("gl_screenshot_async", "1", 0);
     r_screenshot_quality = Cvar_Get("gl_screenshot_quality", "100", CVAR_ARCHIVE);
@@ -3514,6 +4042,7 @@ void IMG_Init(void)
 
 void IMG_Shutdown(void)
 {
+    imgc_list_save();   // what this map has read so far, for its next load
     Cmd_Deregister(img_cmd);
     r_numImages = 0;
 }

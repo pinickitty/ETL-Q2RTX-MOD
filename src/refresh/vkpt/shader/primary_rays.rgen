@@ -1770,6 +1770,14 @@ main()
 				   depth-hacked card over both (review_day/fixes/flame).
 				   pt_view_weapon_over_world 2 = passed over, as before (A/B). */
 				vec3 glow = vec3(0);
+				/* (fog33, pt_q3_layer_add_numbers with pt_view_weapon_flash_on_top 3) the cards'
+				   numbers summed, as GL1 adds card after card (GL_ONE GL_ONE) to the screen's
+				   numbers - their light summed and made numbers once came out short of that
+				   where two or three cards of the flash cross (a light 0.5 + 0.5 in numbers is
+				   0.69, not 1): no pale core. Handed on as the light of that sum (held at 1) */
+				const bool glow_numbers = global_ubo.pt_q3_layer_add_numbers > 0.0 && global_ubo.pt_view_weapon_flash_on_top > 2.5
+					&& global_ubo.pt_q3_effect_layer_in_numbers > 0.0 && global_ubo.pt_maxlight > 0.0;
+				vec3 glow_n = vec3(0);
 				for (int i = 0; i < 6; i++)
 				{
 					trace_geometry_ray(gun, true, AS_FLAG_VIEWER_WEAPON);
@@ -1785,10 +1793,17 @@ main()
 						break;
 					}
 					if (own && kind == MATERIAL_KIND_TRANSPARENT && global_ubo.pt_view_weapon_over_world < 1.5)
-						glow += view_weapon_card_glow(get_hit_triangle(ray_payload_geometry),
+					{
+						const vec3 card = view_weapon_card_glow(get_hit_triangle(ray_payload_geometry),
 							get_hit_barycentric(ray_payload_geometry), ray.direction);
+						glow += card;
+						if (glow_numbers)
+							glow_n += linear_to_srgb(clamp(card / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0)));
+					}
 					gun.t_min = ray_payload_geometry.hit_distance + 0.01;
 				}
+				if (glow_numbers && any(greaterThan(glow, vec3(0))))
+					glow = srgb_to_linear(min(glow_n, vec3(1.0))) * global_ubo.pt_maxlight;
 				if (any(greaterThan(glow, vec3(0))))
 					view_weapon_glow = uvec2(packHalf2x16(glow.rg), packHalf2x16(vec2(glow.b, 0.0)));
 				/* The effects (particles, sparks, smoke) only up to the world's hit
@@ -2035,7 +2050,29 @@ main()
 				   blue: the pale core GL1 shows) and, where no effect is in front, the
 				   glow is added as light (as 1). 2 laid it as an alpha-over and took
 				   the dust out from under a strong flash: deeper orange, no core. */
-				if (global_ubo.pt_view_weapon_flash_on_top > 2.5 && global_ubo.pt_maxlight > 0.0)
+				/* (fog33) pt_q3_layer_add_numbers: the flash handed over as the numbers it adds -
+				   the effects' own numbers (their light over their alpha and full light, x the
+				   alpha) plus s, the part within the alpha as light at that alpha and the part
+				   past it as numbers x full light, which compositing.comp adds to the picture's
+				   numbers (q3_layer_in_numbers); with no effect in front, all of s so */
+				if (global_ubo.pt_view_weapon_flash_on_top > 2.5 && global_ubo.pt_maxlight > 0.0 && global_ubo.pt_q3_layer_add_numbers > 0.0
+					&& global_ubo.pt_q3_effect_layer_in_numbers > 0.0)
+				{
+					const float white = global_ubo.pt_maxlight;
+					const vec3 s = clamp(linear_to_srgb(clamp(g / white, vec3(0.0), vec3(1.0))), vec3(0.0), vec3(1.0));
+					const float a = clamp(effects.a, 0.0, 1.0);
+					if (a > 1.0 / 512.0)
+					{
+						const vec3 c = clamp(effects.rgb / (a * white), vec3(0.0), vec3(1.0));
+						const vec3 x = max(effects.rgb - c * (a * white), vec3(0.0));
+						const vec3 p = linear_to_srgb(c) * a + s;
+						const vec3 inside = min(p, vec3(a));
+						effects.rgb = srgb_to_linear(inside / a) * (a * white) + (p - inside) * white + x;
+					}
+					else
+						effects.rgb += s * white;
+				}
+				else if (global_ubo.pt_view_weapon_flash_on_top > 2.5 && global_ubo.pt_maxlight > 0.0)
 				{
 					const vec3 s = clamp(linear_to_srgb(clamp(g / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0))), vec3(0.0), vec3(1.0));
 					const vec3 b = linear_to_srgb(clamp(effects.rgb / global_ubo.pt_maxlight, vec3(0.0), vec3(1.0)));
@@ -2438,14 +2475,29 @@ main()
 		MaterialInfo glass_info = get_material_info(triangle.material_id);
 		if (glass_info.alpha_glass)
 		{
-			if (alpha_glass_solid(glass_info, tex_coord, tex_coord_x, tex_coord_y, -1))
+			/* (pt_glass_marks, global_ubo.h) a mark on the pane: the pane there is its own
+			   texel times the marks' multiply - already in primary_base_color - and solid,
+			   as GL1 draws the hole on the opaque pane; else the hole was lost to the glass */
+			const bool marked = global_ubo.pt_glass_marks > 0.0 && decal_tint != 0xffffffffu
+				&& max(unpackUnorm4x8(decal_tint).r, max(unpackUnorm4x8(decal_tint).g, unpackUnorm4x8(decal_tint).b)) < global_ubo.pt_glass_marks;
+			if (marked || alpha_glass_solid(glass_info, tex_coord, tex_coord_x, tex_coord_y, -1))
 				triangle.material_id = (triangle.material_id & ~MATERIAL_KIND_MASK) | MATERIAL_KIND_REGULAR;
 			else
 				primary_base_color = vec3(clamp(glass_info.base_factor, 0.0, 1.0));
 		}
 	}
 
-	imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness));
+	/* (pt_q3_mark_fog) the darkening marks' multiply on this pixel's albedo, kept for
+	   the map's fog (q3_compose.glsl q3_compose_fog) in .y as -(1 + it): a roughness
+	   (0..1, what every other writer leaves there) means none */
+	float rough_mark = primary_roughness;
+	if (global_ubo.pt_q3_mark_fog > 0.0 && decal_tint != 0xffffffffu)
+	{
+		const float m = dot(unpackUnorm4x8(decal_tint).rgb, vec3(1.0 / 3.0));
+		if (m < 0.999)
+			rough_mark = -(1.0 + m);
+	}
+	imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness, rough_mark, primary_roughness, primary_roughness));
 
 	vec3 primary_albedo, primary_base_reflectivity;
 	get_reflectivity(primary_base_color.rgb, primary_metallic, primary_albedo, primary_base_reflectivity);

@@ -172,6 +172,17 @@ int FS_LastModified(char const * file, uint64_t * last_modified);
 #define FS_REALPATH_PACK    2
 int FS_RealPath(const char *path, unsigned flags, char *out, size_t size);
 
+// where a read of (path) would find its bytes, for FS_ReadLocated on another thread (files.c)
+typedef struct {
+    char        ospath[MAX_OSPATH];
+    int64_t     offset;         // where the bytes start in it
+    int64_t     stored;         // how many are there (deflated or not)
+    int64_t     length;         // the file's own length
+    bool        deflated;
+} fs_location_t;
+int FS_LocateFile(const char *path, unsigned flags, fs_location_t *loc);
+int FS_ReadLocated(const fs_location_t *loc, void *buf);
+
 #define FS_ReallocList(list, count) \
     Z_Realloc(list, ALIGN(count, MIN_LISTED_FILES) * sizeof(void *))
 

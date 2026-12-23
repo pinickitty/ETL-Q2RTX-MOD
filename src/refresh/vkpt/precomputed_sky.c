@@ -256,7 +256,8 @@ VkResult UploadImage(void* FirstPixel, size_t total_size, unsigned int Width, un
 bool LoadImageFromDDS(const char* FileName, uint32_t Binding, struct ImageGPUInfo* Info, const char* DebugName)
 {
 	unsigned char* data = NULL;
-	int len = FS_LoadFile(FileName, (void**)&data);
+	// (kept in memory for the next renderer start with pt_image_cache)
+	int len = IMG_LoadFileCached(FileName, (void**)&data);
 
 	if (!data)
 	{

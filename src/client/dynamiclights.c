@@ -72,6 +72,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "common/q3shader.h"
 #include "format/bsp3.h"       // Q3_SURF_SKY: the map file read again for its lightmaps (CL_ETBakeFill)
 #include <float.h>
+#include <SDL_atomic.h>
+#include <SDL_thread.h>     // cl_et_load_threads (et_parallel_for)
 
 // cdynamiclight_t lives in client.h now, because the light editor adopts these
 // and has to see them. Read the comment on the typedef there first.
@@ -820,6 +822,114 @@ static bool et_grid_sees_sky(const vec3_t p, const vec3_t way, const float *sun_
     return false;
 }
 
+/* THE FILL LIGHT ON SEVERAL THREADS (cl_et_load_threads, reload33 2026-12-23).
+   The two fills below were the largest part of an ET map's first load after
+   its pictures: etl_supply's 332 thousand grid points looked at with up to 15
+   rays each (CL_ETGridFill, ~1.8 s) and 42 million lightmap samples gathered
+   six ways (CL_ETBakeFill, ~1.8 s), all on the main thread. Both are made of
+   independent pieces: a grid point's rays (a layer of points a piece) and the
+   six ways of the bake, each into its own sums. With cl_et_load_threads n > 1
+   they run on n threads made for the call, and give the same numbers: a
+   point's rays are the same rays, traced with CM_PointTraceReentrant (the
+   point case of CM_BoxTrace, without its file statics), and each way's sums
+   are added in the same order as before. 0 or 1 = the main thread alone. */
+static cvar_t *cl_et_load_threads;
+
+typedef void (*et_job_fn)(void *ctx, int index);
+typedef struct {
+    et_job_fn       fn;
+    void            *ctx;
+    int             count;
+    SDL_atomic_t    next;
+} et_jobs_t;
+
+static int SDLCALL et_job_thread(void *data)
+{
+    et_jobs_t *j = data;
+    for (int i; (i = SDL_AtomicAdd(&j->next, 1)) < j->count; )
+        j->fn(j->ctx, i);
+    return 0;
+}
+
+static int et_load_threads(void)
+{
+    if (!cl_et_load_threads)
+        cl_et_load_threads = Cvar_Get("cl_et_load_threads", "0", 0);
+    return max(1, min(cl_et_load_threads->integer, 32));
+}
+
+// fn(ctx, 0 .. count - 1) on et_load_threads() threads, the main thread one of them
+static void et_parallel_for(int count, et_job_fn fn, void *ctx)
+{
+    SDL_Thread *threads[32];
+    et_jobs_t j = { fn, ctx, count };
+    int made = 0;
+
+    SDL_AtomicSet(&j.next, 0);
+    for (int k = 1; k < min(et_load_threads(), count); k++)
+        if ((threads[made] = SDL_CreateThread(et_job_thread, "et fill", &j)) != NULL)
+            made++;
+    et_job_thread(&j);
+    for (int k = 0; k < made; k++)
+        SDL_WaitThread(threads[k], NULL);
+}
+
+// et_ray_sky for any thread
+static bool et_ray_sky_mt(const vec3_t from, const vec3_t dir)
+{
+    trace_t tr;
+    vec3_t end;
+
+    VectorMA(from, 16384.0f, dir, end);
+    CM_PointTraceReentrant(&tr, from, end, cl.bsp->nodes, MASK_SOLID);
+    if (tr.startsolid || tr.allsolid)
+        return false;
+    return tr.fraction >= 1.0f || (tr.surface && (tr.surface->flags & SURF_SKY));
+}
+
+// et_grid_sees_sky for any thread: the same rays in the same order
+static bool et_grid_sees_sky_mt(const vec3_t p, const vec3_t way, const float *sun_dir)
+{
+    static const vec3_t up = { 0.f, 0.f, 1.f };
+
+    if (et_ray_sky_mt(p, up) || et_ray_sky_mt(p, way) || (sun_dir && et_ray_sky_mt(p, sun_dir)))
+        return true;
+    for (int i = 0; i < 12; i++) {
+        const float a = (float)M_PI * (i / 4.f + ((i & 4) ? 0.125f : 0.f)), e = (i < 8) ? 0.785f : 0.35f;
+        vec3_t d = { cosf(e) * cosf(a * (i < 8 ? 1.f : 2.f)), cosf(e) * sinf(a * (i < 8 ? 1.f : 2.f)), sinf(e) };
+        if (et_ray_sky_mt(p, d))
+            return true;
+    }
+    return false;
+}
+
+// CL_ETGridFill's sky test of every lit point, a layer of the grid a job: 2 = sees the sky, 1 = does not
+typedef struct {
+    const bsp_t     *bsp;
+    const float     *sun_dir;
+    byte            *sees;
+} et_grid_sky_job_t;
+
+static void et_grid_sky_layer(void *ctx, int z)
+{
+    const et_grid_sky_job_t *j = ctx;
+    const int *nb = j->bsp->q3_lightgrid_bounds;
+    const float *org = j->bsp->q3_lightgrid_origin, *size = j->bsp->q3_lightgrid_size;
+    size_t i = (size_t)z * nb[0] * nb[1];
+
+    for (int y = 0; y < nb[1]; y++)
+        for (int x = 0; x < nb[0]; x++, i++) {
+            const byte *g = et_grid_at(j->bsp, x, y, z);
+            vec3_t p, d;
+
+            if (!g || !et_grid_light(g))
+                continue;
+            VectorSet(p, org[0] + x * size[0], org[1] + y * size[1], org[2] + z * size[2]);
+            et_grid_dir(g, d);
+            j->sees[i] = et_grid_sees_sky_mt(p, d, j->sun_dir) ? 2 : 1;
+        }
+}
+
 /* The fill light's pictures as they were made, kept for a renderer restart
    (AFTER A RENDERER RESTART, below): the renderer frees its own copy with
    itself, and baking them again costs seconds (etl_warbell 7.6 s). A copy of
@@ -962,6 +1072,13 @@ static void CL_ETGridFill(const bsp_t *bsp)
     }
     // each lit point: indoors (1) or out (2)
     memset(where, 0, n);
+    // (with cl_et_load_threads, every point's answer first, on the threads)
+    byte *sees = NULL;
+    if (et_load_threads() > 1) {
+        et_grid_sky_job_t job = { bsp, have_sun ? sun_dir : NULL, Z_Mallocz(n) };
+        et_parallel_for(nb[2], et_grid_sky_layer, &job);
+        sees = job.sees;
+    }
     for (int z = 0; z < nb[2]; z++)
         for (int y = 0; y < nb[1]; y++)
             for (int x = 0; x < nb[0]; x++, i++) {
@@ -989,7 +1106,7 @@ static void CL_ETGridFill(const bsp_t *bsp)
                                    et_ray_sky(p, list_up), et_ray_sky(p, d), have_sun ? et_ray_sky(p, sun_dir) : -1, round);
                     }
                 }
-                if (et_grid_sees_sky(p, d, have_sun ? sun_dir : NULL)) {
+                if (sees ? sees[i] == 2 : et_grid_sees_sky(p, d, have_sun ? sun_dir : NULL)) {
                     where[i] = 2;
                     outdoors++;
                 } else {
@@ -1066,6 +1183,7 @@ static void CL_ETGridFill(const bsp_t *bsp)
     for (size_t o = 0; o < n; o++)
         open[o] = (where[o] == 2) ? 255 : 0;
     Z_Free(where);
+    Z_Free(sees);
 
     // points in a wall take what the points next to them have, twice over
     for (int k = 0; k < 3; k++)
@@ -1613,6 +1731,133 @@ static void et_bake_place_models(const bsp_t *bsp, const byte *file, const int *
     }
 }
 
+/* One way of CL_ETBakeFill's six: every lit surface gathered into sums of its
+   own, then made its picture. Reads the file and the lightmaps only, so the six
+   can run at once (cl_et_load_threads). */
+typedef struct {
+    const et_bake_t     *b;             // the volume; each way gathers into its own copy
+    const byte          *file;
+    const int           *ofs;
+    int                 num_shaders, num_verts, num_indexes, num_surfaces;
+    const et_bake_place_t *place;
+    const byte          **lms;
+    const int           *lm_w, *lm_h;
+    const bool          *two_sided_shader;
+    int                 num_two_sided;
+    bool                own_out;
+    float               least;
+    int                 layers_x, W, H;
+    struct {
+        float           *acc;           // the way's sums, made by the caller (the zone is the main thread's)
+        byte            *px;            // the way's picture, likewise; et_fill_image takes it
+        size_t          known, samples;
+        int             used, corners, curves;
+    } way[6];
+} et_bake_job_t;
+
+static void et_bake_way(void *ctx, int d)
+{
+    et_bake_job_t *j = ctx;
+    const byte *file = j->file;
+    const int *ofs = j->ofs;
+    et_bake_t b = *j->b;
+    int used = 0, corners = 0, curves = 0;
+    size_t known = 0;
+
+    b.way = d;
+    b.samples = 0;
+    b.acc = j->way[d].acc;
+    memset(b.acc, 0, b.n * 4 * sizeof(float));
+    for (int s = 0; s < j->num_surfaces; s++) {
+        const byte *sf = file + ofs[13] + (size_t)s * 104;
+        const int shader = et_rdi(sf), type = et_rdi(sf + 8);
+        const int first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16), first_index = et_rdi(sf + 20), nindexes = et_rdi(sf + 24);
+        const int lm = et_rdi(sf + 28);
+
+        if (!et_bake_lit(sf, file + ofs[1], j->num_shaders, j->num_verts) || j->place[s].left_out)
+            continue;
+
+        if (lm < 0) {
+            // (as bsp_q3.c chooses them: flat faces and triangle models, not curves or foliage)
+            if (j->own_out && (type == 1 || type == 3)) {
+                char name[65];
+                memcpy(name, file + ofs[1] + (size_t)shader * 72, 64);
+                name[64] = 0;
+                if (BSP_Q3_OwnLight(Q3Shader_Find(name), lm))
+                    continue;
+            }
+            b.lm = NULL;
+            corners++;
+        } else {
+            if (!j->lms[lm])
+                continue;
+            b.lm = j->lms[lm];
+            b.lm_w = j->lm_w[lm];
+            b.lm_h = j->lm_h[lm];
+        }
+
+        b.two_sided = shader < j->num_two_sided && j->two_sided_shader[shader];
+        VectorCopy(j->place[s].shift, b.shift);
+        const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
+        if (type == 2) {
+            const int pw = et_rdi(sf + 96), ph = et_rdi(sf + 100);
+            if (pw < 2 || ph < 2 || (int64_t)pw * ph > nverts)
+                continue;
+            if (cl_et_bake_curves->integer && pw >= 3 && ph >= 3 && (pw & 1) && (ph & 1)) {
+                // a curve: where it is drawn, three by three control points at a time
+                for (int y = 0; y + 2 < ph; y += 2)
+                    for (int x = 0; x + 2 < pw; x += 2)
+                        et_bake_curve_piece(&b, verts + ((size_t)y * pw + x) * 44, (size_t)pw * 44);
+                curves++;
+            } else {
+                // a curve by its control points, as a mesh (cl_et_bake_curves 0, or a net the game does not draw)
+                for (int y = 0; y + 1 < ph; y++)
+                    for (int x = 0; x + 1 < pw; x++) {
+                        const byte *q = verts + (size_t)(y * pw + x) * 44;
+                        et_bake_triangle(&b, q, q + 44, q + (size_t)pw * 44);
+                        et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
+                    }
+            }
+        } else {
+            if (first_index < 0 || nindexes < 3 || first_index > j->num_indexes - nindexes)
+                continue;
+            const byte *idx = file + ofs[11] + (size_t)first_index * 4;
+            for (int t = 0; t + 2 < nindexes; t += 3) {
+                const int i0 = et_rdi(idx + t * 4), i1 = et_rdi(idx + t * 4 + 4), i2 = et_rdi(idx + t * 4 + 8);
+                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= nverts || i1 >= nverts || i2 >= nverts)
+                    continue;
+                et_bake_triangle(&b, verts + (size_t)i0 * 44, verts + (size_t)i1 * 44, verts + (size_t)i2 * 44);
+            }
+        }
+        used++;
+    }
+
+    const int W = j->W, H = j->H;
+    byte *px = j->way[d].px;
+
+    memset(px, 0, (size_t)W * H * 4);
+    for (int z = 0; z < b.nb[2]; z++) {
+        const int ox = (z % j->layers_x) * b.nb[0], oy = (z / j->layers_x) * b.nb[1];
+        for (int y = 0; y < b.nb[1]; y++) {
+            byte *row = px + 4 * ((size_t)ox + (size_t)(oy + y) * W);
+            const float *from = b.acc + ((size_t)y * b.nb[0] + (size_t)z * b.nb[0] * b.nb[1]) * 4;
+            for (int x = 0; x < b.nb[0]; x++) {
+                if (from[x * 4 + 3] <= j->least)
+                    continue;
+                for (int c = 0; c < 3; c++)
+                    row[x * 4 + c] = (byte)max(0.f, min(255.f, from[x * 4 + c] / from[x * 4 + 3] * 255.f + 0.5f));
+                row[x * 4 + 3] = 255;
+                known++;
+            }
+        }
+    }
+    j->way[d].known = known;
+    j->way[d].samples = b.samples;
+    j->way[d].used = used;
+    j->way[d].corners = corners;
+    j->way[d].curves = curves;
+}
+
 static void CL_ETBakeFill(const bsp_t *bsp)
 {
     static int serial;
@@ -1734,118 +1979,63 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     if (!Q_strncasecmp(base, "maps/et/", 8))
         memmove(base + 5, base + 8, strlen(base + 8) + 1);
 
-    b.acc = Z_Malloc(b.n * 4 * sizeof(float));
     int used = 0, pictures = 0, corners = 0, curves = 0;
     // the layers side by side, as the light grid's are; a way with a fiftieth of a cell's face of surface counts
     const float least = 0.02f / (b.inv[0] * b.inv[1]);
     qhandle_t images[6];
     size_t known = 0;
 
-    serial++;
-    for (int d = 0; d < 6; d++) {
-    b.way = d;
-    memset(b.acc, 0, b.n * 4 * sizeof(float));
+    // the lightmaps of the lit surfaces, all read before the ways are gathered (the
+    // same ones the first way read as it came to them)
     for (int s = 0; s < num_surfaces; s++) {
         const byte *sf = file + ofs[13] + (size_t)s * 104;
-        const int shader = et_rdi(sf), type = et_rdi(sf + 8);
-        const int first_vert = et_rdi(sf + 12), nverts = et_rdi(sf + 16), first_index = et_rdi(sf + 20), nindexes = et_rdi(sf + 24);
         const int lm = et_rdi(sf + 28);
 
-        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts) || place[s].left_out)
+        if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts) || place[s].left_out || lm < 0 || lm_tried[lm])
             continue;
-
-        if (lm < 0) {
-            // (as bsp_q3.c chooses them: flat faces and triangle models, not curves or foliage)
-            if (own_out && (type == 1 || type == 3)) {
-                char name[65];
-                memcpy(name, file + ofs[1] + (size_t)shader * 72, 64);
-                name[64] = 0;
-                if (BSP_Q3_OwnLight(Q3Shader_Find(name), lm))
-                    continue;
-            }
-            b.lm = NULL;
-            if (!d)
-                corners++;
+        lm_tried[lm] = true;
+        if (lm < internal) {
+            lms[lm] = Z_Malloc(128 * 128 * 3);
+            memcpy(lms[lm], file + ofs[14] + (size_t)lm * 128 * 128 * 3, 128 * 128 * 3);
+            lm_w[lm] = lm_h[lm] = 128;
         } else {
-        if (!lm_tried[lm]) {
-            lm_tried[lm] = true;
-            if (lm < internal) {
-                lms[lm] = Z_Malloc(128 * 128 * 3);
-                memcpy(lms[lm], file + ofs[14] + (size_t)lm * 128 * 128 * 3, 128 * 128 * 3);
-                lm_w[lm] = lm_h[lm] = 128;
-            } else {
-                lms[lm] = et_read_tga(va("%s/lm_%04d.tga", base, lm), &lm_w[lm], &lm_h[lm]);
-            }
-            if (lms[lm])
-                pictures++;
+            lms[lm] = et_read_tga(va("%s/lm_%04d.tga", base, lm), &lm_w[lm], &lm_h[lm]);
         }
-        if (!lms[lm])
-            continue;
-        b.lm = lms[lm];
-        b.lm_w = lm_w[lm];
-        b.lm_h = lm_h[lm];
-        }
+        if (lms[lm])
+            pictures++;
+    }
 
-        b.two_sided = shader < (int)q_countof(two_sided_shader) && two_sided_shader[shader];
-        VectorCopy(place[s].shift, b.shift);
-        const byte *verts = file + ofs[10] + (size_t)first_vert * 44;
-        if (type == 2) {
-            const int pw = et_rdi(sf + 96), ph = et_rdi(sf + 100);
-            if (pw < 2 || ph < 2 || (int64_t)pw * ph > nverts)
-                continue;
-            if (cl_et_bake_curves->integer && pw >= 3 && ph >= 3 && (pw & 1) && (ph & 1)) {
-                // a curve: where it is drawn, three by three control points at a time
-                for (int y = 0; y + 2 < ph; y += 2)
-                    for (int x = 0; x + 2 < pw; x += 2)
-                        et_bake_curve_piece(&b, verts + ((size_t)y * pw + x) * 44, (size_t)pw * 44);
-                if (!d)
-                    curves++;
-            } else {
-                // a curve by its control points, as a mesh (cl_et_bake_curves 0, or a net the game does not draw)
-                for (int y = 0; y + 1 < ph; y++)
-                    for (int x = 0; x + 1 < pw; x++) {
-                        const byte *q = verts + (size_t)(y * pw + x) * 44;
-                        et_bake_triangle(&b, q, q + 44, q + (size_t)pw * 44);
-                        et_bake_triangle(&b, q + 44, q + (size_t)(pw + 1) * 44, q + (size_t)pw * 44);
-                    }
-            }
-        } else {
-            if (first_index < 0 || nindexes < 3 || first_index > num_indexes - nindexes)
-                continue;
-            const byte *idx = file + ofs[11] + (size_t)first_index * 4;
-            for (int t = 0; t + 2 < nindexes; t += 3) {
-                const int i0 = et_rdi(idx + t * 4), i1 = et_rdi(idx + t * 4 + 4), i2 = et_rdi(idx + t * 4 + 8);
-                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= nverts || i1 >= nverts || i2 >= nverts)
-                    continue;
-                et_bake_triangle(&b, verts + (size_t)i0 * 44, verts + (size_t)i1 * 44, verts + (size_t)i2 * 44);
-            }
-        }
-        if (!d)
-            used++;
+    et_bake_job_t job = {
+        .b = &b, .file = file, .ofs = ofs, .num_shaders = num_shaders, .num_verts = num_verts, .num_indexes = num_indexes,
+        .num_surfaces = num_surfaces, .place = place, .lms = (const byte **)lms, .lm_w = lm_w, .lm_h = lm_h,
+        .two_sided_shader = two_sided_shader, .num_two_sided = (int)q_countof(two_sided_shader), .own_out = own_out,
+        .least = least, .layers_x = layers_x, .W = W, .H = H
+    };
+    // (a surface lit at its own corners is looked up by its shader, which only the main thread may do)
+    const bool threaded = et_load_threads() > 1 && !own_out;
+    for (int d = 0; d < 6; d++) {
+        // (one way at a time: one set of sums, as before)
+        job.way[d].acc = (threaded || !d) ? Z_Malloc(b.n * 4 * sizeof(float)) : job.way[0].acc;
+        job.way[d].px = Z_Malloc((size_t)W * H * 4);
     }
-    {
-        byte *px = Z_Malloc((size_t)W * H * 4);
+    if (threaded)
+        et_parallel_for(6, et_bake_way, &job);
+    else
+        for (int d = 0; d < 6; d++)
+            et_bake_way(&job, d);
 
-        memset(px, 0, (size_t)W * H * 4);
-        for (int z = 0; z < b.nb[2]; z++) {
-            const int ox = (z % layers_x) * b.nb[0], oy = (z / layers_x) * b.nb[1];
-            for (int y = 0; y < b.nb[1]; y++) {
-                byte *row = px + 4 * ((size_t)ox + (size_t)(oy + y) * W);
-                const float *from = b.acc + ((size_t)y * b.nb[0] + (size_t)z * b.nb[0] * b.nb[1]) * 4;
-                for (int x = 0; x < b.nb[0]; x++) {
-                    if (from[x * 4 + 3] <= least)
-                        continue;
-                    for (int c = 0; c < 3; c++)
-                        row[x * 4 + c] = (byte)max(0.f, min(255.f, from[x * 4 + c] / from[x * 4 + 3] * 255.f + 0.5f));
-                    row[x * 4 + 3] = 255;
-                    known++;
-                }
-            }
-        }
-        images[d] = et_fill_image(va("**etbake%d_%d**", d, serial), W, H, px);
+    serial++;
+    b.samples = 0;
+    for (int d = 0; d < 6; d++) {
+        if (threaded || !d)
+            Z_Free(job.way[d].acc);
+        b.samples += job.way[d].samples;
+        known += job.way[d].known;
+        images[d] = et_fill_image(va("**etbake%d_%d**", d, serial), W, H, job.way[d].px);
     }
-    }
-    Z_Free(b.acc);
+    used = job.way[0].used;
+    corners = job.way[0].corners;
+    curves = job.way[0].curves;
     Z_Free(place);
     FS_FreeFile(file);
     for (int i = 0; i < ET_BAKE_MAX_LIGHTMAPS; i++)

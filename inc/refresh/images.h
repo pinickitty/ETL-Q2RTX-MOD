@@ -146,6 +146,12 @@ void IMG_FreeUnused(void);
 void IMG_FreeAll(void);
 void IMG_Init(void);
 void IMG_Shutdown(void);
+// pt_image_cache / pt_image_prefetch (images.c): a map load's start, with the
+// renderer's parallel-for, and the cache's line for the load's end
+void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *, int), void *), int threads);
+void IMG_CacheReport(void);
+// FS_LoadFile, kept in that cache too
+int IMG_LoadFileCached(const char *name, void **buf);
 void IMG_GetPalette(void);
 int IMG_LoadColormap(byte *pixels);
 byte *IMG_LoadGlowMap(const image_t *image, int *width, int *height, bool *from_light);

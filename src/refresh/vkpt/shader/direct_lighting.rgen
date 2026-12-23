@@ -1053,7 +1053,8 @@ direct_lighting_restir(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq,
 	{
 		imageStore(IMG_PT_NORMAL, ipos, vec4(normal, 0));
 		imageStore(IMG_PT_ALBEDO, ipos, vec4(primary_albedo, 0));
-		imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness));
+		imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness, global_ubo.pt_q3_mark_fog > 0.0
+			? imageLoad(IMG_PT_ROUGHNESS, ipos).y : primary_roughness, primary_roughness, primary_roughness));   // (pt_q3_mark_fog: primary_rays' .y kept)
 
 		// Specular albedo takes the specular reflectance (F0), not the diffuse albedo -
 		// see the Specular Albedo Calculation appendix of the RR integration guide.
@@ -1183,7 +1184,8 @@ direct_lighting(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq, out ve
 	if(!mirror_model_guides)
 	{
 		imageStore(IMG_PT_ALBEDO, ipos, vec4(primary_albedo, gl1_hidden));
-		imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness));
+		imageStore(IMG_PT_ROUGHNESS, ipos, vec4(primary_roughness, global_ubo.pt_q3_mark_fog > 0.0
+			? imageLoad(IMG_PT_ROUGHNESS, ipos).y : primary_roughness, primary_roughness, primary_roughness));   // (pt_q3_mark_fog: primary_rays' .y kept)
 		imageStore(IMG_PT_NORMAL, ipos, vec4(normal, 0));
 	}
 	
@@ -1358,7 +1360,8 @@ sparse_inactive_pixel(ivec2 ipos)
 
 	imageStore(IMG_PT_NORMAL, ipos, vec4(normal, 0));
 	imageStore(IMG_PT_ALBEDO, ipos, vec4(primary_albedo, 0));
-	imageStore(IMG_PT_ROUGHNESS, ipos, vec4(metal_rough.y));
+	imageStore(IMG_PT_ROUGHNESS, ipos, vec4(metal_rough.y, global_ubo.pt_q3_mark_fog > 0.0
+		? imageLoad(IMG_PT_ROUGHNESS, ipos).y : metal_rough.y, metal_rough.y, metal_rough.y));   // (pt_q3_mark_fog: primary_rays' .y kept)
 	imageStore(IMG_PT_SPECULAR_ALBEDO, ipos, vec4(EnvBRDFApprox2(primary_base_reflectivity, square(metal_rough.y), dot(normal, view_direction.xyz)), 0));
 }
 

@@ -14014,6 +14014,11 @@ vkpt_begin_registration(const char *name)
 		vkpt_device_wait_idle();
 	Com_LoadMark("renderer idle");
 
+	// the last map's picture list saved; this map's pictures read and decoded
+	// on the CPU workers before its textures are asked for (pt_image_prefetch)
+	IMG_PrefetchMap(name, vkpt_parallel_for, vkpt_parallel_threads());
+	Com_LoadMark("image prefetch");
+
 	// The blood section's base tracks this map's peak model primitive count, so
 	// it must not inherit the last one's - a big map followed by a small one
 	// would otherwise leave the gap open for the rest of the session.

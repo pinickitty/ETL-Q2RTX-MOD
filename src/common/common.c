@@ -944,7 +944,7 @@ under way (a vid_restart's registration) is ignored; a load that never draws a
 world (a cinematic) is simply begun again by the next one. Main thread only.
 ===============
 */
-#define MAX_LOAD_MARKS  24
+#define MAX_LOAD_MARKS  48
 
 static struct {
     const char  *what;

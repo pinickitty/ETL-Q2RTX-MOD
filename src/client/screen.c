@@ -4753,6 +4753,7 @@ void SCR_UpdateScreen(void)
         if (Cvar_VariableInteger("pt_build_cold") > 0)
             Cvar_Set("pt_build_cold", "0");
         Com_LoadFinish("first world frame");
+        IMG_CacheReport();
     }
 
     recursive--;

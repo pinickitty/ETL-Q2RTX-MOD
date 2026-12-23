@@ -79,6 +79,32 @@ void update_payload_filter(inout RayPayloadEffects rp, vec3 m)
 	rp.decal_filter = packUnorm4x8(vec4(total / k, 1.0 - (k - 1.0) / 3.0));
 }
 
+/* (fog33) ONE BLENDED CARD OVER ANOTHER IN THE SCREEN'S NUMBERS (pt_q3_effect_stack_numbers,
+   global_ubo.h): `top` over `bottom` (premultiplied light) as GL1 blends them - each to the
+   numbers of full light (its light over its alpha and full light, clipped there: what is
+   over that stays light, added on top), over in numbers, made light again at the sum's
+   alpha. Exact for any stack of cards within full light, as the layer is then laid over
+   the picture in numbers (compositing.comp q3_layer_in_numbers). */
+bool q3_stack_in_numbers()
+{
+	return global_ubo.pt_q3_effect_stack_numbers > 0.0 && global_ubo.pt_q3_effect_numbers > 0.0
+		&& global_ubo.pt_q3_effect_layer_in_numbers > 0.0 && global_ubo.pt_maxlight > 0.0;
+}
+
+vec4 q3_over_in_numbers(vec4 top, vec4 bottom)
+{
+	if (top.a <= 1.0 / 512.0 || bottom.a <= 1.0 / 512.0 || top.a >= 1.0)
+		return alpha_blend_premultiplied(top, bottom);
+	const float white = global_ubo.pt_maxlight;
+	const vec3 ct = clamp(top.rgb / (top.a * white), vec3(0.0), vec3(1.0));
+	const vec3 cb = clamp(bottom.rgb / (bottom.a * white), vec3(0.0), vec3(1.0));
+	const vec3 xt = max(top.rgb - ct * (top.a * white), vec3(0.0));
+	const vec3 xb = max(bottom.rgb - cb * (bottom.a * white), vec3(0.0));
+	const float a = top.a + (1.0 - top.a) * bottom.a;
+	const vec3 n = linear_to_srgb(ct) * top.a + (1.0 - top.a) * linear_to_srgb(cb) * bottom.a;
+	return vec4(srgb_to_linear(clamp(n / a, vec3(0.0), vec3(1.0))) * (a * white) + xt + (1.0 - top.a) * xb, a);
+}
+
 void update_payload_transparency(inout RayPayloadEffects rp, vec4 color, float hitT)
 {
 	vec4 accumulated_color = unpackHalf4x16(rp.transparency);
@@ -93,7 +119,8 @@ void update_payload_transparency(inout RayPayloadEffects rp, vec4 color, float h
 		{
 			blend_fogs(rp, hitT, distances.x, accumulated_color);
 		}
-		accumulated_color = alpha_blend_premultiplied(color, accumulated_color);
+		accumulated_color = q3_stack_in_numbers() ? q3_over_in_numbers(color, accumulated_color)
+			: alpha_blend_premultiplied(color, accumulated_color);
 		distances.x = hitT;
 	}
 	else
@@ -102,7 +129,8 @@ void update_payload_transparency(inout RayPayloadEffects rp, vec4 color, float h
 		{
 			blend_fogs(rp, distances.y, hitT, accumulated_color);
 		}
-		accumulated_color = alpha_blend_premultiplied(accumulated_color, color);
+		accumulated_color = q3_stack_in_numbers() ? q3_over_in_numbers(accumulated_color, color)
+			: alpha_blend_premultiplied(accumulated_color, color);
 	}
 	
 	distances.y = max(distances.y, hitT);

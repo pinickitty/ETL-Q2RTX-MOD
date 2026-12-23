@@ -2891,10 +2891,17 @@ void CL_RestartRefresh(bool total)
 
     S_StopAllSounds();
 
+    // a restart in a game reloads its map: timed as a map load (Com_LoadFinish
+    // at the first world frame), its renderer's stop and start as their own parts
+    if (cls_state >= ca_loading && cls_state <= ca_active && !Com_LoadActive())
+        Com_LoadBegin();
+
     if (total) {
         IN_Shutdown();
         CL_ShutdownRefresh();
+        Com_LoadMark("renderer down");
         CL_InitRefresh();
+        Com_LoadMark("renderer up");
         IN_Init();
     } else {
         UI_Shutdown();

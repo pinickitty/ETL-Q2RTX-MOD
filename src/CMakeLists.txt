@@ -313,6 +313,7 @@ SET(SRC_REFRESH
 	refresh/model_mdc.c
 	refresh/model_mdm.c
 	refresh/stb/stb.c
+	refresh/stb/stb_mt.c
 )
 
 

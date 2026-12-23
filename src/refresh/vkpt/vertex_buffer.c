@@ -3595,10 +3595,32 @@ void vkpt_model_vbo_set_instance_flags(int index)
 	vbo->geom_masked.sbt_offset = SBTO_MASKED;
 }
 
+/* ONE STAGING BUFFER FOR ALL THE MODELS OF AN UPLOAD (pt_model_upload_shared,
+   reload33 2026-12-23). Each model got a host-visible staging buffer of its own
+   - a vkAllocateMemory and, after the wait, a vkFreeMemory each: an ET map's
+   first frame uploads ~600 models, and those two calls were most of the ~0.9 s
+   its upload took on the CPU besides the GPU's wait (etl_supply). 1 = one
+   buffer for the lot, each model's bytes at its own place in it, copied from
+   there; the same bytes reach the same model buffers. 0 = as before. */
+static cvar_t *cvar_pt_model_upload_shared;
+
+typedef struct {
+	int		index;
+	size_t	offset, size;
+} model_staging_t;
+
 VkResult
 vkpt_vertex_buffer_upload_models()
 {
 	bool any_models_to_upload = false;
+
+	if (!cvar_pt_model_upload_shared)
+		cvar_pt_model_upload_shared = Cvar_Get("pt_model_upload_shared", "0", 0);
+	const bool shared = cvar_pt_model_upload_shared->integer > 0;
+	model_staging_t *staged = NULL;
+	int num_staged = 0;
+	size_t shared_size = 0;
+	BufferResource_t shared_staging = { 0 };
 
 	for (int i = 0; i < MAX_RMODELS; i++)
 	{
@@ -3644,6 +3666,16 @@ vkpt_vertex_buffer_upload_models()
 			(model_is_static ? accel_usage : 0),
 			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
+		if (shared) {
+			// (its place in the one staging buffer, written once all are counted)
+			if (!staged)
+				staged = Z_Malloc(MAX_RMODELS * sizeof(*staged));
+			staged[num_staged].index = i;
+			staged[num_staged].offset = shared_size;
+			staged[num_staged].size = staging_size;
+			num_staged++;
+			shared_size += (staging_size + 15) & ~(size_t)15;
+		} else
 		buffer_create(&vbo->staging_buffer, staging_size,
 			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -3666,29 +3698,48 @@ vkpt_vertex_buffer_upload_models()
 			create_model_blas(&vbo->geom_transparent, vbo->buffer.buffer, name);
 		}
 
+		if (!shared) {
 		uint8_t* staging_data = buffer_map(&vbo->staging_buffer);
 		vkpt_model_vbo_stage(i, staging_data, vbo->staging_buffer.size);
 		buffer_unmap(&vbo->staging_buffer);
+		}
 
 		vkpt_model_vbo_mark_uploaded(i, vbo->buffer.buffer != VK_NULL_HANDLE);
 		any_models_to_upload = true;
+	}
+
+	if (num_staged)
+	{
+		buffer_create(&shared_staging, shared_size,
+			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		uint8_t* staging_data = buffer_map(&shared_staging);
+		for (int k = 0; k < num_staged; k++)
+			vkpt_model_vbo_stage(staged[k].index, staging_data + staged[k].offset, staged[k].size);
+		buffer_unmap(&shared_staging);
 	}
 
 	if (any_models_to_upload)
 	{
 		VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
 
-		for (int i = 0; i < MAX_RMODELS; i++)
+		for (int i = 0, k = 0; i < MAX_RMODELS; i++)
 		{
 			model_vbo_t* vbo = model_vertex_data + i;
+			const bool in_shared = k < num_staged && staged[k].index == i;
 
-			if (vbo->staging_buffer.buffer)
+			if (vbo->staging_buffer.buffer || in_shared)
 			{
 				VkBufferCopy copyRegion = {
-					.size = vbo->staging_buffer.size
+					.srcOffset = in_shared ? staged[k].offset : 0,
+					.size = in_shared ? staged[k].size : vbo->staging_buffer.size
 				};
 
-				vkCmdCopyBuffer(cmd_buf, vbo->staging_buffer.buffer, vbo->buffer.buffer, 1, &copyRegion);
+				vkCmdCopyBuffer(cmd_buf, in_shared ? shared_staging.buffer : vbo->staging_buffer.buffer,
+					vbo->buffer.buffer, 1, &copyRegion);
+				if (in_shared)
+					k++;
 
 				/* THE BARRIER IS UNCONDITIONAL NOW, AND IT USED TO BE INSIDE
 				   `if (vbo->is_static)`.
@@ -3729,12 +3780,16 @@ vkpt_vertex_buffer_upload_models()
 		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
 		vkpt_queue_wait_idle(qvk.queue_graphics);
 
-		for (int i = 0; i < MAX_RMODELS; i++)
+		for (int i = 0, k = 0; i < MAX_RMODELS; i++)
 		{
 			model_vbo_t* vbo = model_vertex_data + i;
+			const bool in_shared = k < num_staged && staged[k].index == i;
 
-			if (vbo->staging_buffer.buffer)
+			if (vbo->staging_buffer.buffer || in_shared)
 			{
+				if (in_shared)
+					k++;
+				else
 				buffer_destroy(&vbo->staging_buffer);
 
 				// Just uploaded - create the descriptor, but after vkQueueWaitIdle:
@@ -3742,9 +3797,12 @@ vkpt_vertex_buffer_upload_models()
 				write_model_vbo_descriptor(i, vbo->buffer.buffer, vbo->buffer.size);
 			}
 		}
+		if (shared_staging.buffer)
+			buffer_destroy(&shared_staging);
 		// a map load's models: their buffers, BLASes and the wait for both
 		Com_LoadMark("model upload");
 	}
+	Z_Free(staged);
 
 	return VK_SUCCESS;
 }

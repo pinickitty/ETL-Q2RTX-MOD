@@ -1554,7 +1554,35 @@ build_face_splits(bsp_t *bsp)
    polygons are collected separately and were still reading the texture's
    material. The surface looked right and lit the room the old colour. */
 static pbr_material_t*
+face_effective_material_lookup(bsp_t *bsp, const mface_t *surf);
+
+/* THE ANSWER KEPT FOR EACH FACE (pt_mesh_material_memo, reload33 2026-12-23).
+   Seven passes of the world mesh's build ask each face's material, and a face
+   with an instance hash asked MAT_FindInstance every time: its instance name
+   printed and looked up in two sorted tables of names - ~0.3 s of etl_supply's
+   ~1.9 s world mesh, at every load and vid_restart. The answer cannot change
+   within one build (the map's material tables are fixed by then, and an
+   instance once made is found again), so 1 keeps it for the rest of the build.
+   0 = asked each time, as before. */
+static pbr_material_t **s_face_material_memo;
+static byte *s_face_material_known;
+
+static pbr_material_t*
 face_effective_material(bsp_t *bsp, const mface_t *surf)
+{
+	const ptrdiff_t face_index = surf - bsp->faces;
+
+	if (!s_face_material_memo || face_index < 0 || face_index >= bsp->numfaces)
+		return face_effective_material_lookup(bsp, surf);
+	if (!s_face_material_known[face_index]) {
+		s_face_material_memo[face_index] = face_effective_material_lookup(bsp, surf);
+		s_face_material_known[face_index] = 1;
+	}
+	return s_face_material_memo[face_index];
+}
+
+static pbr_material_t*
+face_effective_material_lookup(bsp_t *bsp, const mface_t *surf)
 {
 	if (!surf->texinfo || !surf->texinfo->material)
 		return NULL;
@@ -4801,6 +4829,12 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	Z_Free(s_face_split);
 	s_face_split = build_face_splits(bsp);
 
+	// each face's material, kept for the passes below (pt_mesh_material_memo)
+	if (Cvar_Get("pt_mesh_material_memo", "0", 0)->integer > 0 && bsp->numfaces > 0) {
+		s_face_material_memo = Z_Mallocz(bsp->numfaces * sizeof(*s_face_material_memo));
+		s_face_material_known = Z_Mallocz(bsp->numfaces);
+	}
+
 	// Read by get_surf_light_style, for the faces and the light polys alike.
 	collect_styled_lights(bsp);
 
@@ -4962,6 +4996,10 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	s_face_split = NULL;
 	Z_Free(s_deform_faces);
 	s_deform_faces = NULL;
+	Z_Free(s_face_material_memo);
+	s_face_material_memo = NULL;
+	Z_Free(s_face_material_known);
+	s_face_material_known = NULL;
 
 	free_styled_lights();
 }

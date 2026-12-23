@@ -1195,13 +1195,33 @@ vec3 q3_gl1_fog_glow(vec3 dir, float depth)
 	return m * 0.25 * global_ubo.pt_q3_gl1_fog;
 }
 
+/* (fog33) A DARKENING MARK UNDER THE FOG (pt_q3_mark_fog, global_ubo.h): the mark's
+   multiply on the pixel's albedo (primary_rays.rgen, IMG_PT_ROUGHNESS .y as -(1 + m)),
+   1 where there is none, and the fog's share in a straight line with the depth
+   (q3_whole_map_fog_lin's `lin`). Set by q3_compose_fog for its blend; 1 and 0 elsewhere. */
+float q3_mark_m = 1.0, q3_mark_lin = 0.0;
+
 vec3 q3_compose_fog_blend(vec3 final_color, vec3 mean, float fog_f, vec3 fog_color)
 {
 	float white = max(global_ubo.pt_maxlight, 1e-3);
 	vec3 was = clamp(mean / white, vec3(0.0), vec3(64.0));
 	vec3 fog = clamp(fog_color * global_ubo.pt_fog_q3_level / white, vec3(0.0), vec3(64.0));
 	vec3 fog_n = min(vec3(linear_to_srgb(fog.r), linear_to_srgb(fog.g), linear_to_srgb(fog.b)) * (vec3(1.0) + q3_fog_gl1), vec3(1.0)) * fog_f;
-	vec3 n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b)) * (1.0 - fog_f) + fog_n;
+	vec3 was_n = vec3(linear_to_srgb(was.r), linear_to_srgb(was.g), linear_to_srgb(was.b));
+	/* (pt_q3_mark_fog) GL1's order: the wall and its fog pass, then the mark over both,
+	   its alpha x (1 - lin) (tr_shade_calc.c RB_CalcModulateAlphasByFog). The mark's
+	   multiply in the screen's numbers is its albedo multiply to 1 / the power it was
+	   made light with (etl_decals_ink_power); the wall without it is the pixel over that
+	   (held at a tenth: a black core's wall is not known, and only the faded part of the
+	   mark needs it). Nothing changes where the fog is 0. */
+	if (q3_mark_m < 1.0 && global_ubo.pt_q3_mark_fog > 0.0)
+	{
+		const float ms = pow(clamp(q3_mark_m, 0.0, 1.0), 1.0 / global_ubo.pt_q3_mark_fog);
+		const float g = 1.0 - (1.0 - ms) * (1.0 - clamp(q3_mark_lin, 0.0, 1.0));
+		was_n = was_n / max(ms, 0.1) * g;
+		fog_n *= g;
+	}
+	vec3 n = was_n * (1.0 - fog_f) + fog_n;
 	vec3 blended = vec3(srgb_to_linear(n.r), srgb_to_linear(n.g), srgb_to_linear(n.b)) * white;
 	// (a line from the fog alone, at no light, through the mean's own blend)
 	vec3 bare = vec3(srgb_to_linear(fog_n.r), srgb_to_linear(fog_n.g), srgb_to_linear(fog_n.b)) * white;
@@ -1233,8 +1253,25 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
 			if (fog_f > 0.0)
 			{
 				q3_fog_gl1 = q3_gl1_fog_glow(normalize(fog_dir), fog_depth);
+				// (pt_q3_mark_fog) a darkening mark here, and the fog's straight-line share
+				if (global_ubo.pt_q3_mark_fog > 0.0)
+				{
+					const float y = imageLoad(IMG_PT_ROUGHNESS, ipos).y;
+					if (y < -0.5)
+					{
+						vec3 lin_color;
+						if (far_dist > fog_depth)
+							q3_whole_map_fog_at(far_dist * abs(dot(normalize(fog_dir), normalize(global_ubo.invV[2].xyz))),
+								false, 0.0, lin_color, q3_mark_lin);
+						else
+							q3_whole_map_fog_lin(normalize(fog_dir), fog_depth, lin_color, q3_mark_lin);
+						q3_mark_m = clamp(-y - 1.0, 0.0, 1.0);
+					}
+				}
 				const vec3 fogged = q3_compose_fog_blend(final_color, mean, fog_f, fog_color);
 				q3_fog_gl1 = vec3(0.0);
+				q3_mark_m = 1.0;
+				q3_mark_lin = 0.0;
 				return fogged;
 			}
 		}

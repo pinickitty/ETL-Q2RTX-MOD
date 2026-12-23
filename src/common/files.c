@@ -2507,6 +2507,114 @@ done:
     return len;
 }
 
+/*
+================
+FS_LocateFile / FS_ReadLocated
+
+Where the file a FS_LoadFileFlags of (path) with (flags) would read lies on
+disk - a loose file, or an entry of a pak or zip, stored or deflated - so that
+another thread can read it with FS_ReadLocated: its own FILE, its own inflate,
+malloc'd memory; nothing of the file system's state is touched there. For the
+renderer's picture prefetch (images.c IMG_PrefetchMap, pt_image_prefetch).
+Main thread only, as any lookup. A gzipped loose file is not located (it would
+need gzread): the caller reads that one the ordinary way.
+================
+*/
+int FS_LocateFile(const char *path, unsigned flags, fs_location_t *loc)
+{
+    file_t *file;
+    qhandle_t f;
+    int64_t len;
+    int ret = Q_ERR_SUCCESS;
+
+    memset(loc, 0, sizeof(*loc));
+    if (!fs_searchpaths)
+        return Q_ERR(EAGAIN);
+    file = alloc_handle(&f);
+    if (!file)
+        return Q_ERR(EMFILE);
+    file->mode = (flags & ~FS_MODE_MASK) | FS_MODE_READ | FS_FLAG_LOADFILE;
+    len = expand_open_file_read(file, path);
+    if (len < 0)
+        return len;
+    if (len > MAX_LOADFILE) {
+        ret = Q_ERR(EFBIG);
+        goto done;
+    }
+    loc->length = len;
+    switch (file->type) {
+    case FS_REAL:
+        if (FS_RealPath(path, flags, loc->ospath, sizeof(loc->ospath)) != FS_REALPATH_DISK)
+            ret = Q_ERR(ENOENT);
+        loc->offset = 0;
+        loc->stored = len;
+        break;
+    case FS_PAK:
+        Q_strlcpy(loc->ospath, file->pack->filename, sizeof(loc->ospath));
+        loc->offset = file->entry->filepos;
+        loc->stored = len;
+        break;
+#if USE_ZLIB
+    case FS_ZIP:
+        Q_strlcpy(loc->ospath, file->pack->filename, sizeof(loc->ospath));
+        loc->offset = file->entry->filepos;
+        loc->stored = file->entry->complen;
+        loc->deflated = true;
+        break;
+#endif
+    default:
+        ret = Q_ERR(ENOSYS);
+        break;
+    }
+done:
+    FS_CloseFile(f);
+    return ret;
+}
+
+// the located file's bytes into (buf), loc->length of them; any thread
+int FS_ReadLocated(const fs_location_t *loc, void *buf)
+{
+    FILE *fp = fopen(loc->ospath, "rb");
+    int ret = Q_ERR_SUCCESS;
+
+    if (!fp)
+        return Q_ERRNO;
+    if (os_fseek(fp, loc->offset, SEEK_SET)) {
+        ret = Q_ERRNO;
+    } else if (!loc->deflated) {
+        if (fread(buf, 1, loc->length, fp) != (size_t)loc->length)
+            ret = Q_ERR_UNEXPECTED_EOF;
+    } else {
+#if USE_ZLIB
+        byte *in = malloc(loc->stored ? loc->stored : 1);
+        z_stream z;
+
+        memset(&z, 0, sizeof(z));
+        if (!in || inflateInit2(&z, -MAX_WBITS) != Z_OK) {
+            ret = Q_ERR(ENOMEM);
+        } else {
+            if (fread(in, 1, loc->stored, fp) != (size_t)loc->stored) {
+                ret = Q_ERR_UNEXPECTED_EOF;
+            } else {
+                z.next_in = in;
+                z.avail_in = (uInt)loc->stored;
+                z.next_out = buf;
+                z.avail_out = (uInt)loc->length;
+                int r = inflate(&z, Z_FINISH);
+                if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || z.total_out != (uLong)loc->length)
+                    ret = Q_ERR_INFLATE_FAILED;
+            }
+            inflateEnd(&z);
+        }
+        free(in);
+#else
+        ret = Q_ERR(ENOSYS);
+#endif
+    }
+    fclose(fp);
+    return ret;
+}
+
 static int write_and_close(const void *data, size_t len, qhandle_t f)
 {
     int ret1 = FS_Write(data, len, f);
