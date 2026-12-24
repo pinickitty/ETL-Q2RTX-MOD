@@ -39,6 +39,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 #include <assert.h>
 #include <sys/stat.h>
+#if defined(__GLIBC__)
+#include <malloc.h>     // malloc_trim (the image cache)
+#endif
 
 #define R_COLORMAP_PCX    "pics/colormap.pcx"
 
@@ -1234,9 +1237,11 @@ typedef struct imgc_entry_s {
     byte            *pixels;                // malloc
     uint64_t        last_use;
     unsigned        listed;                 // imgc_list_clock when last listed
+    unsigned        wanted;                 // imgc_list_clock when on the loading map's prefetch list
 } imgc_entry_t;
 
 #define IMGC_HASH   4096
+#define IMGC_RAW    (-1)    // IMG_LoadFileCached's: a file's own bytes
 
 static cvar_t           *pt_image_cache;
 static cvar_t           *pt_image_prefetch;
@@ -1280,16 +1285,27 @@ static unsigned imgc_fs_flags(int try_src)
     return 0;
 }
 
-// which file a read of (name) gives now: FS_REALPATH_NONE when it cannot say
+/* which file a read of (name) gives now: FS_REALPATH_NONE when it cannot say.
+   (stamp) is the time and size of the file on disk that holds it: the loose
+   file, or - load35 2026-12-23 - the pk3 / pak it is in (FS_RealPath names the
+   pack), so a pack rebuilt under the same name (a mapper's new build of his
+   map's pk3, then fs_restart or the map again) is read and decoded afresh, not
+   given its old pixels from memory. Before, a pack's entries had stamp 0 and
+   were trusted by the pack's path alone until the game was restarted. One
+   stat() per lookup (~2000 a map load: ~2 ms). */
 static int imgc_resolve(const char *name, int try_src, char *real, size_t size, uint64_t *stamp)
 {
     int type = FS_RealPath(name, imgc_fs_flags(try_src), real, size);
     *stamp = 0;
-    if (type == FS_REALPATH_DISK) {
+    if (type == FS_REALPATH_DISK || type == FS_REALPATH_PACK) {
         struct stat st;
         if (stat(real, &st))
             return FS_REALPATH_NONE;
         *stamp = ((uint64_t)st.st_mtime << 24) ^ (uint64_t)st.st_size;
+#if defined(__linux__)
+        // (sub-second time: a pk3 rebuilt twice within a second, same size)
+        *stamp ^= (uint64_t)st.st_mtim.tv_nsec << 1;
+#endif
     }
     return type;
 }
@@ -1546,15 +1562,19 @@ static imageformat_t imgc_format_of(const char *name)
     return IM_MAX;
 }
 
+static unsigned imgc_drop_other_maps(size_t *bytes);
+
 /* A map's load begins (the renderer's begin registration): the last map's list
    saved, and with pt_image_prefetch this map's listed files found here, then
    read and decoded on (parallel_for)'s (threads) threads, into the cache. */
 void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *, int), void *), int threads)
 {
     char path[MAX_QPATH];
+    bool map_changed = false;   // another map's load than the last one's
 
     if (Q_stricmp(map, imgc_map)) {
         imgc_list_save();
+        map_changed = imgc_map[0] != 0;
         Q_strlcpy(imgc_map, map, sizeof(imgc_map));
         imgc_list_count = 0;
         imgc_list_dirty = false;
@@ -1596,7 +1616,9 @@ void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *,
         if (!name || !*++name || strlen(name) >= MAX_IMAGE_PATH || imgc_format_of(name) == IM_MAX)
             continue;
         listed++;
-        if (imgc_valid(name, try_src)) {
+        imgc_entry_t *have = imgc_valid(name, try_src);
+        if (have) {
+            have->wanted = imgc_list_clock;
             cached++;
             continue;
         }
@@ -1621,6 +1643,16 @@ void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *,
         read_bytes += j->raw ? (size_t)j->rawlen : (size_t)j->loc.length;
         nj++;
     }
+    // another map's: what this map's list does not name, let go before its own
+    // pictures come in (ANOTHER MAP'S PICTURES DROPPED AT A MAP CHANGE)
+    if (map_changed) {
+        size_t bytes;
+        const uint64_t t = Sys_Microseconds();
+        const unsigned n = imgc_drop_other_maps(&bytes);
+        if (n)
+            Com_Printf("Image prefetch: another map's %u files / %.0f MB let go (%.0f ms)\n", n, bytes / 1048576.0,
+                       (Sys_Microseconds() - t) / 1000.0);
+    }
     const uint64_t t1 = Sys_Microseconds();
     if (nj)
         parallel_for(nj, imgc_decode_job, jobs);
@@ -1637,7 +1669,9 @@ void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *,
         }
         const pixelformat_t pf = k->is16 ? PF_R16_UNORM : PF_R8G8B8A8_UNORM;
         const size_t size = imgc_pixel_bytes(k->w, k->h, pf);
-        if (imgc_insert(k->name, k->try_src, k->realtype, k->real, k->stamp, k->w, k->h, pf, k->channels == 3, size, k->pixels)) {
+        imgc_entry_t *e = imgc_insert(k->name, k->try_src, k->realtype, k->real, k->stamp, k->w, k->h, pf, k->channels == 3, size, k->pixels);
+        if (e) {
+            e->wanted = imgc_list_clock;
             decoded++;
             pixel_bytes += size;
         } else {
@@ -1659,8 +1693,6 @@ void IMG_PrefetchMap(const char *map, void (*parallel_for)(int, void (*)(void *,
    sky's DDS pictures (precomputed_sky.c), ~100 MB inflated from
    q2rtx_media.pkz at every renderer start - ~0.6 s of a vid_restart. As
    FS_LoadFile: the buffer is the caller's, freed with FS_FreeFile. */
-#define IMGC_RAW    (-1)
-
 int IMG_LoadFileCached(const char *name, void **buf)
 {
     *buf = NULL;
@@ -1688,6 +1720,44 @@ int IMG_LoadFileCached(const char *name, void **buf)
         }
     }
     return len;
+}
+
+/* ANOTHER MAP'S PICTURES DROPPED AT A MAP CHANGE (load35, 2026-12-23). The
+   cache kept every map's pictures up to its cap, so a map rotation grew the
+   game by up to pt_image_cache MB on top of the ~1.2-1.7 GB of the map being
+   played (fixes/reload33 REVIEW C, fault 3). When another map than the last
+   one begins to load and has a prefetch list, whatever is not on that list (or
+   already read for it) is let go before its pictures are decoded: the last
+   map's own pictures. Pictures both maps use stay; a vid_restart or a reload of
+   the same map keeps all; the physical sky's raw files (IMGC_RAW: the
+   renderer's, not the map's) stay. Done there, inside the load (~50-80 ms of
+   frees for ~500 files), never at a frame. A map with no list yet (its first
+   visit) drops nothing: the cap (pt_image_cache) bounds it, and its next change
+   drops by its own list. The price: going back to the last map reads its
+   pictures again - on its list's 8 threads, ~1 s, as a new session does. */
+static unsigned imgc_drop_other_maps(size_t *bytes)
+{
+    unsigned n = 0;
+    *bytes = 0;
+    for (int i = 0; i < IMGC_HASH; i++) {
+        imgc_entry_t *e = imgc_hash[i];
+        while (e) {
+            imgc_entry_t *next = e->hash_next;
+            if (e->try_src != IMGC_RAW && e->listed != imgc_list_clock && e->wanted != imgc_list_clock) {
+                *bytes += e->size;
+                imgc_remove(e);
+                n++;
+            }
+            e = next;
+        }
+    }
+#if defined(__GLIBC__)
+    // (the pictures' memory back to the system: freed blocks under glibc's
+    // grown mmap threshold stay in the heap otherwise)
+    if (n)
+        malloc_trim(0);
+#endif
+    return n;
 }
 
 // how the cache did for this load, for its timing line

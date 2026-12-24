@@ -144,6 +144,13 @@ typedef struct mface_s {
     float           q3_turn_pivot[3];
     float           q3_turn_front;
 
+    // a Quake III map's: 1 when the file's surface the triangle is of gives a
+    // plane (its lightmapVecs[2] not zero: a flat face or flat meta surface),
+    // 0 for a curve, a mesh, terrain. GL1 keeps an explosion's mark off a
+    // surface turned downward only when it has that plane (tr_decals.c
+    // R_ProjectDecalOntoSurface; client etl.c etl_decals_clip)
+    byte            q3_planar;
+
     // BSPX DECOUPLED_LM, which is where the rerelease's maps keep all their
     // lighting: the lightmap's own size, and u = DotProduct(point, lm_axis[0])
     // + lm_axis[0][3] in luxels, one sample at each whole u from 0 to

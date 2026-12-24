@@ -1202,6 +1202,10 @@ q3_game_far_clip(vec3 dir, float t_max)
 	return t_max;
 }
 
+/* (core35) this pixel's layer holds the own gun's flash as numbers to add
+   (pt_q3_layer_add_numbers 2): store_particle_motion marks it */
+bool q3_flash_numbers = false;
+
 void
 store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 {
@@ -1243,6 +1247,12 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 			* (1.0 - clamp(unpackHalf4x16(ray_payload_effects.transparency).a, 0.0, 1.0)), 0.0, 1.0);
 		motion.z = (motion.z > 0.5) ? 1.0 + share : -share;
 	}
+	/* (core35, pt_q3_layer_add_numbers 2) the own gun's flash handed over here as the
+	   numbers it adds: marked in .z, + 8 (compositing.comp takes the 8 off and adds
+	   what the layer holds past its alpha to the picture's numbers here only;
+	   checkerboard_interleave.comp's fill reads .z without it) */
+	if (q3_flash_numbers)
+		motion.z += 8.0;
 	imageStore(IMG_DLSS_PARTICLE_MOTION, ipos, motion);
 }
 
@@ -1644,6 +1654,7 @@ main()
 	// VIEW WEAPON OVER THE WORLD (below): the glow of the gun's see-through parts
 	// it met (half floats), added at the end; and where the effects stop (< 0: the hit)
 	uvec2 view_weapon_glow = uvec2(0);
+	q3_flash_numbers = false;
 	float effects_t_max = -1.0;
 	{
 		int cull_mask = PRIMARY_RAY_CULL_MASK;
@@ -2071,6 +2082,7 @@ main()
 					}
 					else
 						effects.rgb += s * white;
+					q3_flash_numbers = global_ubo.pt_q3_layer_add_numbers > 1.5;
 				}
 				else if (global_ubo.pt_view_weapon_flash_on_top > 2.5 && global_ubo.pt_maxlight > 0.0)
 				{

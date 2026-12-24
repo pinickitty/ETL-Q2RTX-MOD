@@ -337,6 +337,74 @@ void VID_UpdateGamma(const byte *table)
     }
 }
 
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <errno.h>
+#include <unistd.h>
+
+// whether the X server of $DISPLAY takes a connection now (its local socket,
+// abstract then on disk, as libxcb tries them): "" = it does, else why not
+static const char *vid_x11_probe(void)
+{
+    static char why[128];
+    const char *d = getenv("DISPLAY");
+    int n;
+
+    if (!d || !*d)
+        return "DISPLAY not set";
+    if (d[0] != ':' || sscanf(d + 1, "%d", &n) != 1)
+        return "";      // (a remote display: not probed)
+    for (int abstract = 1; abstract >= 0; abstract--) {
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof(a));
+        a.sun_family = AF_UNIX;
+        int len = Q_snprintf(a.sun_path + abstract, sizeof(a.sun_path) - abstract, "/tmp/.X11-unix/X%d", n) + abstract;
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            Q_snprintf(why, sizeof(why), "socket: %s", strerror(errno));
+            return why;
+        }
+        int r = connect(fd, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + len);
+        int e = errno;
+        close(fd);
+        if (r == 0)
+            return "";
+        Q_snprintf(why, sizeof(why), "connect %s%s: %s", abstract ? "@" : "", a.sun_path + abstract, strerror(e));
+    }
+    return why;
+}
+#endif
+
+/* SDL VIDEO THAT CAME UP WITHOUT THE DISPLAY (load35, 2026-12-23). SDL 2.26
+   tries its drivers in turn and takes the first that starts: when X11's
+   XOpenDisplay fails, the next to start is "offscreen" (no availability
+   check), which has no Vulkan - and the window then fails with "Vulkan support
+   is ... not available in current SDL video driver (offscreen)", FATAL: VID_Init
+   failed, the game gone (fixes/reload33 c5d_memo0, at a vid_restart: VID_Shutdown
+   quits SDL video, VID_Init starts it again and must reach the X server again).
+   A display that refused one connection for a moment is not a reason to quit:
+   unless a driver was asked for (SDL_VIDEODRIVER), video that came up as
+   offscreen or dummy while $DISPLAY / $WAYLAND_DISPLAY is set is taken down
+   and started again, every 250 ms for up to 10 s, and each time says why. */
+static bool vid_sdl_headless_driver(void)
+{
+    const char *drv = SDL_GetCurrentVideoDriver();
+    const char *asked = SDL_getenv("SDL_VIDEODRIVER");
+
+    if (asked && *asked)
+        return false;
+    if (!drv || (Q_stricmp(drv, "offscreen") && Q_stricmp(drv, "dummy")))
+        return false;
+#if defined(__linux__)
+    const char *x = getenv("DISPLAY"), *w = getenv("WAYLAND_DISPLAY");
+    return (x && *x) || (w && *w);
+#else
+    return true;
+#endif
+}
+
 static int VID_SDL_InitSubSystem(void)
 {
     int ret;
@@ -344,11 +412,32 @@ static int VID_SDL_InitSubSystem(void)
     if (SDL_WasInit(SDL_INIT_VIDEO))
         return 0;
 
-    ret = SDL_InitSubSystem(SDL_INIT_VIDEO);
-    if (ret == -1)
-        Com_EPrintf("Couldn't initialize SDL video: %s\n", SDL_GetError());
-
-    return ret;
+    const unsigned t0 = Sys_Milliseconds();
+    for (int attempt = 1; ; attempt++) {
+        ret = SDL_InitSubSystem(SDL_INIT_VIDEO);
+        if (ret == -1) {
+            Com_EPrintf("Couldn't initialize SDL video: %s\n", SDL_GetError());
+            return ret;
+        }
+        if (!vid_sdl_headless_driver()) {
+            if (attempt > 1)
+                Com_WPrintf("SDL video: \"%s\" after %d tries, %u ms\n", SDL_GetCurrentVideoDriver(), attempt,
+                            Sys_Milliseconds() - t0);
+            return 0;
+        }
+#if defined(__linux__)
+        const char *why = vid_x11_probe();
+#else
+        const char *why = "";
+#endif
+        Com_WPrintf("SDL video came up as \"%s\", not on the display (DISPLAY %s; %s), try %d\n",
+                    SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", getenv("DISPLAY") ? getenv("DISPLAY") : "unset",
+                    *why ? why : "its socket answers; a full client table refuses only at the X setup", attempt);
+        if (Sys_Milliseconds() - t0 > 10000)
+            return 0;   // (as before: the window will say what is wrong)
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        Sys_Sleep(250);
+    }
 }
 
 static int VID_SDL_EventFilter(void *userdata, SDL_Event *event)

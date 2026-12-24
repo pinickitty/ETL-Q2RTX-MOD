@@ -4257,6 +4257,11 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
         out->q3_turn = tri->turn;
         VectorCopy(tri->turn_pivot, out->q3_turn_pivot);
         out->q3_turn_front = tri->turn_front;
+        out->q3_planar = 0;
+        if (tri->surface >= 0 && tri->surface < L.numsurfaces) {
+            const float *pn = L.surfaces[tri->surface].lightmapVecs[2];
+            out->q3_planar = LittleFloat(pn[0]) != 0 || LittleFloat(pn[1]) != 0 || LittleFloat(pn[2]) != 0;
+        }
         out->uv_mapped = true;
         triangle_uv_axis(tri, false, out->uv_axis);
         // (THE LIGHTMAP AT EACH FACE: the page + 1, and its mapping as the texture's)

@@ -368,7 +368,11 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 		if (global_ubo.pt_decal_filter != 0)
 		{
 			vec3 shown = pow(clamp(color.rgb, vec3(0), vec3(1)), vec3(1.0 / 2.2)) * clamp(alpha, 0.0, 1.0);
-			return vec4(pow(vec3(1.0) - clamp(shown, vec3(0), vec3(1)), vec3(2.2)), -1.0);
+			/* (client etl.c etl_decals_burn_power, clip35) an ET scorch: the power it is made light with in
+			   the tint's low byte x 50 - every other quad and sprite writes 255 there (2.2 as before) */
+			const uint kb = info.z & 0xffu;
+			const float kp = (info.z != 0u && kb != 0u && kb != 255u) ? float(kb) / 50.0 : 2.2;
+			return vec4(pow(vec3(1.0) - clamp(shown, vec3(0), vec3(1)), vec3(kp)), -1.0);
 		}
 		return vec4(0.0, 0.0, 0.0, clamp(luminance(color.rgb) * alpha, 0.0, 1.0));
 	}

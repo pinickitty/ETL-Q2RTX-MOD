@@ -90,6 +90,8 @@ void mean_light(ivec2 ipos, vec3 normal, float most_lf, float most_hf, inout vec
 }
 
 vec3 q3_layer_add_n = vec3(0.0);
+// (core35, pt_q3_layer_add_numbers 2) the pixel holds the own gun's flash as numbers to add
+bool q3_layer_flash = false;
 
 /* pt_q3_effect_layer_in_numbers (global_ubo.h): what the game's framebuffer shows for a
    layer of premultiplied numbers `n` at alpha `a` over the light `b`, in the numbers of
@@ -122,7 +124,12 @@ vec4 q3_layer_in_numbers(vec4 layer, vec3 behind, float soft)
 	/* (fog33) pt_q3_layer_add_numbers: what the layer holds past its alpha - all of it at
 	   alpha 0 - is an added glow (GL_ONE GL_ONE), added to the picture's numbers (as
 	   numbers x full light: primary_rays.rgen VIEW WEAPON OVER THE WORLD), not as light */
+	/* (core35) 2: only where primary_rays handed the own gun's flash over as numbers
+	   (the mark in the layer's motion .z) - every other glow's light past its alpha
+	   (an explosion's core, the flamethrower's flame, sparks, tracers) stays light,
+	   as before; 1 took them all as numbers */
 	const bool add_numbers = global_ubo.pt_q3_layer_add_numbers > 0.0 && white > 0.0
+		&& (global_ubo.pt_q3_layer_add_numbers < 1.5 || q3_layer_flash)
 		&& all(greaterThanEqual(layer.rgb, vec3(-1e6))) && all(lessThan(layer.rgb, vec3(1e6)))
 		&& (a > 1.0 / 512.0 || any(greaterThan(layer.rgb, vec3(0.0))));
 	if (!add_numbers && (!(white > 0.0) || a <= 1.0 / 512.0 || (a >= 1.0 && !(soft > 0.0))
@@ -351,14 +358,24 @@ main()
 	   this picture as the game lays them, in the numbers of full light, at the picture's
 	   mean (fogged as the colour is). Only where the eye's surface is the whole pixel:
 	   a split's two fields are put together after this pass. */
-	if(layer_numbers && (fx_layer.a > 1.0 / 512.0 || (global_ubo.pt_q3_layer_add_numbers > 0.0 && any(greaterThan(fx_layer.rgb, vec3(0.0)))))
+	// (core35) the own flash's mark (primary_rays.rgen store_particle_motion: .z + 8)
+	float layer_z = 0.0;
+	if (layer_numbers && (global_ubo.pt_q3_soft_through > 0.0 || global_ubo.pt_q3_layer_add_numbers > 1.5))
+	{
+		layer_z = imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).z;
+		q3_layer_flash = global_ubo.pt_q3_layer_add_numbers > 1.5 && layer_z > 6.5;
+		if (layer_z > 6.5)
+			layer_z -= 8.0;
+	}
+	if(layer_numbers && (fx_layer.a > 1.0 / 512.0 || (global_ubo.pt_q3_layer_add_numbers > 0.0
+		&& (global_ubo.pt_q3_layer_add_numbers < 1.5 || q3_layer_flash) && any(greaterThan(fx_layer.rgb, vec3(0.0)))))
 		&& bitCount(checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
 	{
 		const vec3 behind = q3_compose_fog(ipos, mean_color, mean_color);
 		float soft = 0.0;
 		if (global_ubo.pt_q3_soft_through > 0.0)
 		{
-			const float z = imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).z;
+			const float z = layer_z;
 			soft = (z >= 0.5) ? z - 1.0 : -z;
 		}
 		vec4 laid = q3_layer_in_numbers(vec4(fx_layer.rgb / STORAGE_SCALE_HDR, fx_layer.a), behind, soft);

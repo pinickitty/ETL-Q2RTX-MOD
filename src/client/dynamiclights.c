@@ -1745,6 +1745,7 @@ typedef struct {
     const bool          *two_sided_shader;
     int                 num_two_sided;
     bool                own_out;
+    const bool          *own_skip;      // own_out: the surface lit at its own corners, left out (found on the main thread)
     float               least;
     int                 layers_x, W, H;
     struct {
@@ -1779,13 +1780,8 @@ static void et_bake_way(void *ctx, int d)
 
         if (lm < 0) {
             // (as bsp_q3.c chooses them: flat faces and triangle models, not curves or foliage)
-            if (j->own_out && (type == 1 || type == 3)) {
-                char name[65];
-                memcpy(name, file + ofs[1] + (size_t)shader * 72, 64);
-                name[64] = 0;
-                if (BSP_Q3_OwnLight(Q3Shader_Find(name), lm))
-                    continue;
-            }
+            if (j->own_out && j->own_skip[s])
+                continue;
             b.lm = NULL;
             corners++;
         } else {
@@ -2011,8 +2007,28 @@ static void CL_ETBakeFill(const bsp_t *bsp)
         .two_sided_shader = two_sided_shader, .num_two_sided = (int)q_countof(two_sided_shader), .own_out = own_out,
         .least = least, .layers_x = layers_x, .W = W, .H = H
     };
-    // (a surface lit at its own corners is looked up by its shader, which only the main thread may do)
-    const bool threaded = et_load_threads() > 1 && !own_out;
+    /* cl_et_bake_own: which surfaces are lit at their own corners, found here
+       (Q3Shader_Find and the cvars are the main thread's) for every way - the
+       six used to stay on one thread on such a map (load35, 2026-12-23) */
+    bool *own_skip = NULL;
+    if (own_out) {
+        own_skip = Z_Mallocz(num_surfaces ? num_surfaces : 1);
+        for (int s = 0; s < num_surfaces; s++) {
+            const byte *sf = file + ofs[13] + (size_t)s * 104;
+            const int shader = et_rdi(sf), type = et_rdi(sf + 8), lm = et_rdi(sf + 28);
+            // (as bsp_q3.c chooses them: flat faces and triangle models, not curves or foliage)
+            if (lm >= 0 || (type != 1 && type != 3) || shader < 0 || shader >= num_shaders)
+                continue;
+            if (!et_bake_lit(sf, file + ofs[1], num_shaders, num_verts) || place[s].left_out)
+                continue;
+            char name[65];
+            memcpy(name, file + ofs[1] + (size_t)shader * 72, 64);
+            name[64] = 0;
+            own_skip[s] = BSP_Q3_OwnLight(Q3Shader_Find(name), lm);
+        }
+    }
+    job.own_skip = own_skip;
+    const bool threaded = et_load_threads() > 1;
     for (int d = 0; d < 6; d++) {
         // (one way at a time: one set of sums, as before)
         job.way[d].acc = (threaded || !d) ? Z_Malloc(b.n * 4 * sizeof(float)) : job.way[0].acc;
@@ -2036,6 +2052,7 @@ static void CL_ETBakeFill(const bsp_t *bsp)
     used = job.way[0].used;
     corners = job.way[0].corners;
     curves = job.way[0].curves;
+    Z_Free(own_skip);
     Z_Free(place);
     FS_FreeFile(file);
     for (int i = 0; i < ET_BAKE_MAX_LIGHTMAPS; i++)

@@ -128,11 +128,14 @@ static cvar_t *etl_decals_ink_power; // (etl_decals_ink) the power its (1 - alph
 static cvar_t *etl_decals_movers;    // 1: a mark on a brush model (a door, a lift) kept on it and moved with it - see MARKS ON MOVERS (review_day/fixes/ink31)
 static cvar_t *etl_splash;           // 1: ET's flat splash (RT_SPLASH: a water impact's ripple rings) drawn - see THE RIPPLE ON THE WATER (review_day/fixes/glass33)
 static cvar_t *etl_decals_clip;      // 1: a mark cut to the surfaces it is projected on, none on nomarks ones, as GL1 - see MARKS CUT TO THEIR SURFACES (review_day/fixes/glass33)
+static cvar_t *etl_decals_clip_raw;  // (test) 1: etl_decals_clip's pieces as ff651445 made them - a quad for every cut triangle, none merged (clip35)
+static cvar_t *etl_decals_burn_power; // >0: an ET darkening mark (GL_ZERO GL_ONE_MINUS_SRC_COLOR: the explosions' scorch) made light with this power, not 2.2 - see THE SCORCH'S STRENGTH (clip35)
 static cvar_t *etl_decals_scene;     // 1: a decal for one scene only (the shadow blobs) kept apart from the marks, which then last their life - see MARKS LAST THEIR LIFE
 static cvar_t *etl_decals_project;   // 1: a four-point decal (the players' shadow blobs) is put down where ET projects it - see ET's decals
 static cvar_t *etl_dlights_log;      // (debug) >0: this many frames, every dlight the game hands over, logged - see FLASH LIGHT
 static cvar_t *etl_dlights_gl1_smooth; // ... 1: worked at every pixel, not at a triangle's corners as GL1 does - see FLASH LIGHT, GL1
 static cvar_t *etl_dlights_hybrid;   // with etl_dlights_gl1: 1 the GL1 dlight traced too, kept off the eye's own surface; 2 its shine kept there - see FLASH LIGHT, HYBRID
+static cvar_t *etl_dlights_gl1_own;  // with etl_dlights_gl1 0: a ball dlight within this many units of the eye (the player's own muzzle flash) laid as GL1's - see FLASH LIGHT, THE OWN FLASH AS GL1
 static cvar_t *etl_dlights_directed; // ... a light from a way (a thunder's flash) as the game lays it on every surface, this strength (1 the game's); 0 a ball light - see LIGHTNING
 
 typedef enum {
@@ -277,6 +280,7 @@ static struct {
 
     // etl_show
     unsigned            show_time;
+    unsigned            clip_shown;     // (clip35) etl_show: the cut marks' line, once a second
     unsigned            order_shown;    // cls.realtime: GL1 ORDER's last line
     int                 drawn, skipped_type[ETE_MODEL_MDX + 1], skipped_kind[ETE_ENT_PORTAL + 1];
     int                 skipped_shader, skipped_load, skipped_other, frames;
@@ -336,6 +340,8 @@ typedef struct {
     float       corner[4][3];   // r_quad_t's order (a fan's quad: 0, i, i+1, i+2)
     float       st[4][2];
     float       alpha;          // GL1's fade over the projection's back half, this piece's mean
+    float       pd;             // (clip35) GL1's colour factor: the projection's cosine with the face (1: a scorch)
+    float       normal[3];      // (clip35) its face's normal (in the brush model's space on one): seen from behind it is not drawn
     int         bmodel;         // 0: on the world; n: on brush model *n, the corners in its own space
 } etl_decal_frag_t;
 static etl_decal_frag_t etl_frag_pool[ETL_FRAG_POOL];
@@ -719,6 +725,8 @@ static void etl_reload_same_map(void)
     etl.active = true;
 }
 
+static bool etl_clip_build(void);
+
 void CL_ETL_MapLoaded(void)
 {
     const char *name;
@@ -726,6 +734,10 @@ void CL_ETL_MapLoaded(void)
 
     etl_clear_models();
     etl.active = false;
+    /* (clip35) etl_decals_clip's grid of the world's faces made with the map (in its load), not at the map's
+       first mark - that frame took 14-44 ms longer (glass33's review). Turned on later in play: at the next mark */
+    if (etl_decals_clip->integer > 0 && cl.bsp && cl.bsp->q3 && cl.bsp->et)
+        etl_clip_build();
 
     // our world loaded again under the map ET plays (vid_restart): not a new start
     if (was_active && etl_restart_keep->integer && !etl.following[0] && etl_game->integer &&
@@ -1427,6 +1439,30 @@ bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
    LIGHTNING) and a model with its own light (etl_model_light) has it in its
    directed light; the intensity x this (1 = the game's, at most 4). 0 = a
    ball light, as before. */
+/* FLASH LIGHT, THE OWN FLASH AS GL1 (2026-12-23, review_day/fixes/core35;
+   etl_dlights_gl1_own). The set MG42's pale flash core in stock is not the
+   flash card (f_machinegun: animMap, blendfunc GL_ONE GL_ONE, no rgbGen - at
+   most 183 153 95 of 255; two or three crossing cards stay yellow-orange): it
+   is the muzzle flash's dlight (radius 320, intensity ~1.25-1.5), which GL1
+   multiplies the floor and the dust's ground by (1 + it) in the screen's
+   numbers, under the card - with r_dynamiclight 0 stock has no pale core at
+   all (0.4 core px a flash frame, box L 54.5 where it is 75.9 with it; ours,
+   card alone, 53.5-54.6). Our traced flash light lifts the box to 59.5 only.
+   etl_dlights_gl1 lays EVERY dlight as GL1 (explosions, the flamethrower,
+   others' flashes: still the user's choice). Above 0, with etl_dlights_gl1 0:
+   only a ball dlight within this many units of the eye - the player's own gun's
+   flash, as etl_dlights_carried tells it - goes to the renderer as GL1's (x1,
+   not traced, a model's directed light gets it too); every other stays traced.
+   0 = as before (one compare a light). */
+static float etl_gl1_scale(const float *origin, const float *eye)
+{
+    if (etl_dlights_gl1->value > 0)
+        return etl_dlights_gl1->value;
+    if (etl_dlights_gl1_own->value > 0 && Distance(origin, eye) < etl_dlights_gl1_own->value)
+        return 1.f;
+    return 0.f;
+}
+
 static void etl_take_lightning(const ete_scene_t *scene, const ete_view_t *view)
 {
     const float strength = min(etl_dlights_directed->value, 4.f);
@@ -1457,16 +1493,20 @@ static void etl_take_lightning(const ete_scene_t *scene, const ete_view_t *view)
     // the ball dlights GL1 adds to a model's directed light (FLASH LIGHT, GL1): not one
     // with a shader of its own (tr_light.c R_SetupEntityLighting)
     etl.num_gl1 = 0;
-    for (int i = 0; etl_dlights->value > 0 && etl_dlights_gl1->value > 0 && i < view->num_lights && etl.num_gl1 < 32; i++) {
+    for (int i = 0; etl_dlights->value > 0 && (etl_dlights_gl1->value > 0 || etl_dlights_gl1_own->value > 0)
+         && i < view->num_lights && etl.num_gl1 < 32; i++) {
         if (view->first_light + i >= scene->num_lights)
             break;
         const ete_light_t *l = &scene->lights[view->first_light + i];
         if ((l->flags & ETE_DLIGHT_DIRECTED) || l->radius <= 0.f || l->intensity <= 0.f || l->shader > 0)
             continue;
+        const float gl1 = etl_gl1_scale(l->origin, view->origin);   // (etl_dlights_gl1_own: the own flash alone)
+        if (gl1 <= 0.f)
+            continue;
         VectorCopy(l->origin, etl.gl1[etl.num_gl1][0]);
         etl.gl1[etl.num_gl1][0][3] = l->radius;
         VectorCopy(l->color, etl.gl1[etl.num_gl1][1]);
-        etl.gl1[etl.num_gl1][1][3] = l->intensity * etl_dlights_gl1->value;
+        etl.gl1[etl.num_gl1][1][3] = l->intensity * gl1;
         etl.num_gl1++;
     }
 }
@@ -2779,7 +2819,7 @@ static bool etl_projector_make(etl_projector_t *dp, int num_points, const float 
 }
 
 // one piece (a convex polygon on face normal n) as quads of a fan, 0.25 off the face; false: no room
-static bool etl_clip_emit(const etl_projector_t *dp, int n, const float pts[][3], const float normal[3], float alpha, int axis, int *count)
+static bool etl_clip_emit(const etl_projector_t *dp, int n, const float pts[][3], const float normal[3], float alpha, float pd, int axis, int *count)
 {
     for (int i = 1; i + 1 < n; i += 2) {
         if (*count >= ETL_DECAL_FRAGS)
@@ -2815,13 +2855,233 @@ static bool etl_clip_emit(const etl_projector_t *dp, int n, const float pts[][3]
             fr->st[k][1] = t;
         }
         fr->alpha = alpha;
+        fr->pd = pd;
+        VectorCopy(normal, fr->normal);
         fr->bmodel = dp->bmodel;
     }
     return true;
 }
 
+/* THE PIECES MERGED (2026-12-23, review_day/fixes/clip35). Each cut triangle was a piece of its own: a
+   scorch (r 64-128) on supply's wall corner was 234-237 quads every frame of its life, against the frame's
+   ETL_MAX_QUADS 4096 shared with the marks' further stages and every other mark, and the ring of
+   ETL_FRAG_POOL (69 such scorches filled it). The pieces on one plane with one fade (a scorch's is its
+   plane's distance; a hole's slab) are one polygon cut by the same planes: two of them are joined while
+   what they make stays convex - their hull no bigger than the two (so a T-junction between them does not
+   stop it), at most ETL_CLIP_VERTS corners - then drawn as the quads of its fan. Their (s, t) come from
+   the corners, so nothing moves. Curves, meshes and terrain (a plane a triangle) keep their pieces.
+   etl_decals_clip_raw 1: none joined, no share, the old square back when the ring wrote over its pieces,
+   explosions kept off every face turned down - as ff651445 (a test). */
+#define ETL_CLIP_POLYS  1024
 typedef struct {
-    int     met, near, facing, cut;
+    float   v[ETL_CLIP_VERTS][3];
+    int     n;
+    float   normal[3], dist;
+    float   alpha, pd;
+    int     axis;
+    int     proj;           // its projector in etl_clip_projs (0 the world's, then a brush model's each)
+} etl_clip_poly_t;
+static etl_clip_poly_t etl_clip_polys[ETL_CLIP_POLYS];
+static int etl_clip_npolys;
+#define ETL_CLIP_PROJS  64
+static etl_projector_t etl_clip_projs[ETL_CLIP_PROJS];
+static int etl_clip_nprojs;
+
+static bool etl_clip_poly_add(int n, const float pts[][3], const float normal[3], float alpha, float pd, int axis)
+{
+    if (etl_clip_npolys >= ETL_CLIP_POLYS || n < 3 || n > ETL_CLIP_VERTS)
+        return false;
+    etl_clip_poly_t *p = &etl_clip_polys[etl_clip_npolys++];
+    memcpy(p->v, pts, sizeof(float) * 3 * n);
+    p->n = n;
+    VectorCopy(normal, p->normal);
+    p->dist = DotProduct(pts[0], normal);
+    p->alpha = alpha;
+    p->pd = pd;
+    p->axis = axis;
+    p->proj = etl_clip_nprojs - 1;
+    return true;
+}
+
+// the corners of a polygon on normal n with its collinear and repeated ones left out: how many are left
+static int etl_clip_simplify(int n, float v[][3], const float normal[3])
+{
+    for (bool again = true; again && n >= 3;) {
+        again = false;
+        for (int k = 0; k < n; k++) {
+            const float *a = v[(k + n - 1) % n], *b = v[k], *c = v[(k + 1) % n];
+            vec3_t e1, e2, x;
+            VectorSubtract(b, a, e1);
+            VectorSubtract(c, b, e2);
+            CrossProduct(e1, e2, x);
+            const float l1 = VectorLength(e1), l2 = VectorLength(e2);
+            if (l1 < 0.02f || l2 < 0.02f || fabsf(DotProduct(x, normal)) < 1e-4f * l1 * l2) {
+                memmove(v[k], v[k + 1], sizeof(float) * 3 * (n - 1 - k));
+                n--;
+                again = true;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+// a polygon's area (corners on one plane)
+static float etl_clip_area(int n, const float v[][3])
+{
+    vec3_t sum = { 0, 0, 0 };
+    for (int k = 1; k + 1 < n; k++) {
+        vec3_t e1, e2, x;
+        VectorSubtract(v[k], v[0], e1);
+        VectorSubtract(v[k + 1], v[0], e2);
+        CrossProduct(e1, e2, x);
+        VectorAdd(sum, x, sum);
+    }
+    return 0.5f * VectorLength(sum);
+}
+
+static int etl_clip_hull_cmp(const void *pa, const void *pb)
+{
+    const float *a = pa, *b = pb;
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
+}
+
+/* polygon b joined onto a when what they make is convex - their convex hull no bigger than the two together (so they
+   touch and leave no gap; a T-junction on their common edge does not matter): true and a is that hull, wound as a was */
+static bool etl_clip_join(etl_clip_poly_t *a, const etl_clip_poly_t *b)
+{
+    const float area = etl_clip_area(a->n, (const float (*)[3])a->v) + etl_clip_area(b->n, (const float (*)[3])b->v);
+    // the plane's own axes, from a's first corner
+    vec3_t u, w;
+    MakeNormalVectors(a->normal, u, w);
+    float p[2 * ETL_CLIP_VERTS][5];     // u, w, and the corner
+    int n = 0;
+    for (int k = 0; k < a->n; k++, n++) {
+        p[n][0] = DotProduct(a->v[k], u); p[n][1] = DotProduct(a->v[k], w);
+        VectorCopy(a->v[k], &p[n][2]);
+    }
+    for (int k = 0; k < b->n; k++, n++) {
+        p[n][0] = DotProduct(b->v[k], u); p[n][1] = DotProduct(b->v[k], w);
+        VectorCopy(b->v[k], &p[n][2]);
+    }
+    qsort(p, n, sizeof(p[0]), etl_clip_hull_cmp);
+    // Andrew's monotone chain (counter-clockwise in (u, w))
+    int h[4 * ETL_CLIP_VERTS], m = 0;
+#define ETL_HULL_TURN(o, x, y) ((p[x][0] - p[o][0]) * (p[y][1] - p[o][1]) - (p[x][1] - p[o][1]) * (p[y][0] - p[o][0]))
+    for (int i = 0; i < n; i++) {
+        while (m >= 2 && ETL_HULL_TURN(h[m - 2], h[m - 1], i) <= 1e-3f)
+            m--;
+        h[m++] = i;
+    }
+    for (int i = n - 2, lo = m + 1; i >= 0; i--) {
+        while (m >= lo && ETL_HULL_TURN(h[m - 2], h[m - 1], i) <= 1e-3f)
+            m--;
+        h[m++] = i;
+    }
+#undef ETL_HULL_TURN
+    m--;                    // the first again at the end
+    if (m < 3 || m > ETL_CLIP_VERTS)
+        return false;
+    float out[ETL_CLIP_VERTS][3];
+    for (int k = 0; k < m; k++)
+        VectorCopy(&p[h[k]][2], out[k]);
+    m = etl_clip_simplify(m, out, a->normal);
+    if (m < 3)
+        return false;
+    const float hull = etl_clip_area(m, (const float (*)[3])out);
+    if (hull > area * 1.002f + 0.05f)
+        return false;       // a gap or a notch: not convex together
+    // wound as a was (its corners turn about its normal one way)
+    vec3_t e1, e2, x, y;
+    VectorSubtract(a->v[1], a->v[0], e1);
+    VectorSubtract(a->v[2], a->v[1], e2);
+    CrossProduct(e1, e2, x);
+    VectorSubtract(out[1], out[0], e1);
+    VectorSubtract(out[2], out[1], e2);
+    CrossProduct(e1, e2, y);
+    if (DotProduct(x, a->normal) * DotProduct(y, a->normal) < 0)
+        for (int k = 0; k < m / 2; k++) {
+            vec3_t t;
+            VectorCopy(out[k], t);
+            VectorCopy(out[m - 1 - k], out[k]);
+            VectorCopy(t, out[m - 1 - k]);
+        }
+    memcpy(a->v, out, sizeof(float) * 3 * m);
+    a->n = m;
+    return true;
+}
+
+/* A MARK'S SHARE OF THE FRAME (clip35). An explosion's scorch on a corner with grass tufts and rocks round it (misc_model
+   meshes: a plane a triangle, nothing to join; GL1 puts the scorch on every one of their triangles that faces any way) was
+   293 polygons, 236 joined, more than 256 quads: drawn as its old square. GL1 keeps 1024 pieces for the whole world and
+   drops the oldest. Here a mark keeps at most ETL_DECAL_CAP quads, its biggest polygons first (area x fade): what is left
+   out is the smallest slivers on the meshes. 20 such scorches with every hole in view stay inside ETL_MAX_QUADS. */
+#define ETL_DECAL_CAP   96
+static int etl_clip_dropped;        // the polygons left out of the mark being placed
+
+static float etl_clip_poly_weight(const etl_clip_poly_t *a)
+{
+    return etl_clip_area(a->n, (const float (*)[3])a->v) * a->alpha;
+}
+
+static int etl_clip_poly_cmp(const void *pa, const void *pb)
+{
+    const float a = etl_clip_poly_weight(pa), b = etl_clip_poly_weight(pb);
+    return a < b ? 1 : a > b ? -1 : 0;
+}
+
+// the collected polygons joined where they can be (not with etl_decals_clip_raw) and put down as pieces
+static bool etl_clip_flush(int *count)
+{
+    const int n0 = etl_clip_npolys;
+    if (etl_decals_clip_raw->integer <= 0) {
+        for (int i = 0; i < etl_clip_npolys; i++) {
+            etl_clip_poly_t *a = &etl_clip_polys[i];
+            for (int j = i + 1; j < etl_clip_npolys; j++) {
+                const etl_clip_poly_t *b = &etl_clip_polys[j];
+                if (a->proj != b->proj || a->axis != b->axis || DotProduct(a->normal, b->normal) < 0.9999f || fabsf(a->dist - b->dist) > 0.05f ||
+                    fabsf(a->alpha - b->alpha) > 0.004f || fabsf(a->pd - b->pd) > 0.004f || !etl_clip_join(a, b))
+                    continue;
+                etl_clip_polys[j] = etl_clip_polys[--etl_clip_npolys];
+                j = i;          // a grew: every other one again
+            }
+        }
+    }
+    bool ok = true;
+    if (etl_decals_clip_raw->integer <= 0) {
+        // the mark's share: its biggest polygons while they fit
+        int quads = *count;
+        for (int i = 0; i < etl_clip_npolys; i++)
+            quads += (etl_clip_polys[i].n - 1) / 2;
+        if (quads > ETL_DECAL_CAP) {
+            qsort(etl_clip_polys, etl_clip_npolys, sizeof(etl_clip_polys[0]), etl_clip_poly_cmp);
+            quads = *count;
+            int kept = 0;
+            for (int i = 0; i < etl_clip_npolys; i++) {
+                const int q = (etl_clip_polys[i].n - 1) / 2;
+                if (quads + q > ETL_DECAL_CAP) {
+                    etl_clip_dropped++;
+                    continue;
+                }
+                quads += q;
+                etl_clip_polys[kept++] = etl_clip_polys[i];
+            }
+            etl_clip_npolys = kept;
+        }
+    }
+    for (int i = 0; i < etl_clip_npolys && ok; i++) {
+        const etl_clip_poly_t *a = &etl_clip_polys[i];
+        ok = etl_clip_emit(&etl_clip_projs[a->proj], a->n, (const float (*)[3])a->v, a->normal, a->alpha, a->pd, a->axis, count);
+    }
+    if (etl_show->integer > 2)
+        Com_Printf("ET:   %d polygons joined into %d, %d pieces, %d left out (share)\n", n0, etl_clip_npolys, *count, etl_clip_dropped);
+    etl_clip_npolys = 0;
+    etl_clip_nprojs = 0;
+    return ok;
+}
+
+typedef struct {
+    int     met, near, facing, cut, planar;
 } etl_clip_stats_t;
 
 // the projector onto one face (in the projector's space): false when the pieces do not fit
@@ -2840,8 +3100,11 @@ static bool etl_clip_face(const etl_projector_t *dp, const mface_t *f, int *coun
     }
     st->near++;
     const float *n = f->plane->normal;
-    // the faces turned away (GL1: the projector's front plane against the face's)
-    if (DotProduct(dp->planes[0], n) < -0.0001f)
+    // the faces turned away (GL1: the projector's front plane against the face's) - for an explosion's
+    // (omnidirectional: planes[0] faces up) only on a surface with a plane, as GL1 tests it there and not
+    // on its triangles (a curve, a mesh, terrain take a scorch facing down as well)
+    const float facing = DotProduct(dp->planes[0], n);
+    if ((!dp->omni || f->q3_planar || etl_decals_clip_raw->integer > 0) && facing < -0.0001f)
         return true;
     const float pd = DotProduct(dp->center, n) - f->plane->dist;
     if (fabsf(pd) >= dp->radius)
@@ -2857,13 +3120,14 @@ static bool etl_clip_face(const etl_projector_t *dp, const mface_t *f, int *coun
     if (np < 3)
         return true;
     st->cut++;
+    st->planar += f->q3_planar;
     if (dp->omni) {
         const float alpha = 1.0f - fabsf(pd) / dp->radius;
         if (alpha <= 0)
             return true;
         const float an[3] = { fabsf(n[0]), fabsf(n[1]), fabsf(n[2]) };
         const int axis = an[2] >= an[0] && an[2] >= an[1] ? 2 : an[0] >= an[1] && an[0] >= an[2] ? 0 : 1;
-        return etl_clip_emit(dp, np, (const float (*)[3])pts[pp], n, alpha, axis, count);
+        return etl_clip_poly_add(np, (const float (*)[3])pts[pp], n, alpha, 1.0f, axis);
     }
     /* GL1's fade: 2 x (distance to the back plane) / depth, at most 1 - whole in the front half;
        the back half in two slabs, each at its corners' mean */
@@ -2899,7 +3163,7 @@ static bool etl_clip_face(const etl_projector_t *dp, const mface_t *f, int *coun
         }
         if (alpha <= 0)
             continue;
-        if (!etl_clip_emit(dp, m, (const float (*)[3])slab[sp], n, alpha, 0, count))
+        if (!etl_clip_poly_add(m, (const float (*)[3])slab[sp], n, alpha, min(max(facing, 0.0f), 1.0f), 0))
             return false;
     }
     return true;
@@ -2912,13 +3176,16 @@ static int etl_decal_clip(const ete_scene_t *scene, const ete_decal_t *d)
     if (!cl.bsp || !cl.bsp->q3 || d->projection[3] <= 0 || !etl_clip_build())
         return -1;
     const uint64_t t0 = Sys_Microseconds();
+    etl_clip_npolys = etl_clip_nprojs = 0;
     etl_projector_t dp;
     if (!etl_projector_make(&dp, d->num_points, d->points, d->projection))
         return -1;
+    etl_clip_projs[etl_clip_nprojs++] = dp;
 
     const bsp_t *bsp = cl.bsp;
     int count = 0;
     etl_clip_stats_t st = { 0 };
+    etl_clip_dropped = 0;
     if (++etl_clip.stamp == 0x7fffffff) {
         memset(etl_clip.seen, 0, sizeof(int) * etl_clip.numfaces);
         etl_clip.stamp = 1;
@@ -2935,8 +3202,13 @@ static int etl_decal_clip(const ete_scene_t *scene, const ete_decal_t *d)
                 if (etl_clip.seen[fi] == etl_clip.stamp)
                     continue;
                 etl_clip.seen[fi] = etl_clip.stamp;
-                if (!etl_clip_face(&dp, &bsp->faces[fi], &count, &st))
+                if (!etl_clip_face(&dp, &bsp->faces[fi], &count, &st)) {
+                    if (etl_show->integer > 1)
+                        Com_Printf("ET: mark %s at %.0f %.0f %.0f: more than %d polygons, drawn as before\n", d->shader_name,
+                                   d->points[0][0], d->points[0][1], d->points[0][2], ETL_CLIP_POLYS);
+                    etl_clip_npolys = etl_clip_nprojs = 0;
                     return -1;
+                }
             }
         }
     // each brush model in the scene (a breakable pane, a door): the projector taken into its space
@@ -2969,15 +3241,27 @@ static int etl_decal_clip(const ete_scene_t *scene, const ete_decal_t *d)
         if (apart)
             continue;
         mp.bmodel = mn;
+        if (etl_clip_nprojs >= ETL_CLIP_PROJS)
+            break;
+        etl_clip_projs[etl_clip_nprojs++] = mp;
         const int first = (int)(m->firstface - bsp->faces);
         for (int fi = max(first, 0); fi < first + m->numfaces && fi < bsp->numfaces; fi++)
-            if ((etl_clip.ok[fi] & ETL_CLIP_TAKES) && !etl_clip_face(&mp, &bsp->faces[fi], &count, &st))
+            if ((etl_clip.ok[fi] & ETL_CLIP_TAKES) && !etl_clip_face(&mp, &bsp->faces[fi], &count, &st)) {
+                etl_clip_npolys = etl_clip_nprojs = 0;
                 return -1;
+            }
+    }
+    // all of them together: joined, the mark's share kept (its biggest), put down
+    if (!etl_clip_flush(&count)) {
+        if (etl_show->integer > 1)
+            Com_Printf("ET: mark %s at %.0f %.0f %.0f: more than %d pieces, drawn as before\n", d->shader_name,
+                       d->points[0][0], d->points[0][1], d->points[0][2], ETL_DECAL_FRAGS);
+        return -1;
     }
     if (etl_show->integer > 1)
-        Com_Printf("ET: mark %s (%d points, depth %.0f) at %.0f %.0f %.0f: %d faces met, %d near, %d facing it, %d cut -> %d pieces, %u us\n",
+        Com_Printf("ET: mark %s (%d points, depth %.0f) at %.0f %.0f %.0f: %d faces met, %d near, %d facing it, %d cut (%d of a flat surface) -> %d pieces (%d smallest polygons left out), %u us\n",
                    d->shader_name, d->num_points, d->projection[3], d->points[0][0], d->points[0][1], d->points[0][2],
-                   st.met, st.near, st.facing, st.cut, count, (unsigned)(Sys_Microseconds() - t0));
+                   st.met, st.near, st.facing, st.cut, st.planar, count, etl_clip_dropped, (unsigned)(Sys_Microseconds() - t0));
     if (etl_show->integer > 2)
         for (int f = 0; f < count; f++)
             Com_Printf("ET:   piece %d on *%d alpha %.2f: (%.1f %.1f %.1f) (%.1f %.1f %.1f) (%.1f %.1f %.1f) (%.1f %.1f %.1f) st %.2f %.2f / %.2f %.2f\n",
@@ -3206,8 +3490,8 @@ static void etl_take_decals(const ete_scene_t *scene)
                 continue;
             }
         }
+        dec.frag_first = etl_frag_head;     // (clip35) also for 0 pieces: unset, the ring test read junk and drew the square
         if (dec.nfrag > 0) {
-            dec.frag_first = etl_frag_head;
             for (int f = 0; f < dec.nfrag; f++)
                 etl_frag_pool[(etl_frag_head + f) % ETL_FRAG_POOL] = etl_clip_frags[f];
             etl_frag_head += dec.nfrag;
@@ -3220,10 +3504,53 @@ static void etl_take_decals(const ete_scene_t *scene)
     }
 }
 
+/* (clip35) the scene's brush model entities by their model number, found once a frame: a mark's pieces on a brush
+   model looked theirs up by name (snprintf + strcmp over the scene) for every piece every frame */
+#define ETL_BM_LOOKUP 1024
+static const ete_entity_t *etl_bm_ent[ETL_BM_LOOKUP];
+static int etl_bm_stamp[ETL_BM_LOOKUP], etl_bm_frame;
+
+static void etl_bm_index(const ete_scene_t *scene)
+{
+    if (++etl_bm_frame == 0x7fffffff) {
+        memset(etl_bm_stamp, 0, sizeof(etl_bm_stamp));
+        etl_bm_frame = 1;
+    }
+    for (int k = 0; k < scene->num_entities; k++) {
+        const ete_entity_t *e = &scene->entities[k];
+        if (e->model_type != ETE_MODEL_BRUSH || !e->model_name || e->model_name[0] != '*')
+            continue;
+        const int m = atoi(e->model_name + 1);
+        char name[16];
+        Q_snprintf(name, sizeof(name), "*%d", m);
+        if (m > 0 && m < ETL_BM_LOOKUP && etl_bm_stamp[m] != etl_bm_frame && !strcmp(name, e->model_name)) {
+            etl_bm_ent[m] = e;          // the first with that name, as the search by name found
+            etl_bm_stamp[m] = etl_bm_frame;
+        }
+    }
+}
+
+static const ete_entity_t *etl_bm_find(const ete_scene_t *scene, int bmodel)
+{
+    if (bmodel > 0 && bmodel < ETL_BM_LOOKUP)
+        return etl_bm_stamp[bmodel] == etl_bm_frame ? etl_bm_ent[bmodel] : NULL;
+    char name[16];
+    Q_snprintf(name, sizeof(name), "*%d", bmodel);
+    for (int k = 0; k < scene->num_entities; k++)
+        if (scene->entities[k].model_type == ETE_MODEL_BRUSH && scene->entities[k].model_name &&
+            !strcmp(scene->entities[k].model_name, name))
+            return &scene->entities[k];
+    return NULL;
+}
+
 static void etl_add_decals(const ete_scene_t *scene)
 {
     // (etl_decals_scene) this scene's own first - the newest - then the kept ones
     const int n = etl.num_scene_decals + etl.num_decals_kept;
+    const bool clip = etl_decals_clip->integer > 0;
+    if (clip)
+        etl_bm_index(scene);
+    int marks_drawn = 0, pieces_drawn = 0, quads0 = etl.num_quads, dropped = 0;
     for (int i = 0; i < n; i++) {
         etl_decal_t *d = i < etl.num_scene_decals ? &etl_scene_decals[i] :
             &etl_decals[(etl.decal_next - 1 - (i - etl.num_scene_decals) + ETL_MAX_DECALS) % ETL_MAX_DECALS];
@@ -3239,41 +3566,82 @@ static void etl_add_decals(const ete_scene_t *scene)
         } else if (cls.realtime > d->fade_start) {
             fade = (float)(d->end - cls.realtime) / (float)max(d->end - d->fade_start, 1u);
         }
+        // (etl_decals_clip) its pieces on the surfaces it was cut to, each its own (s, t) and fade
+        const bool cut = clip && d->nfrag >= 0 && i >= etl.num_scene_decals &&
+                         etl_frag_head - d->frag_first <= ETL_FRAG_POOL;
+        /* (clip35) a cut mark whose pieces newer ones wrote over is gone, as GL1's oldest pieces go when its
+           MAX_WORLD_DECALS are used up - not its old square again (uncut, unfaded) */
+        if (clip && d->nfrag > 0 && !cut && i >= etl.num_scene_decals && etl_decals_clip_raw->integer <= 0)
+            continue;
+        if (cut && !d->nfrag)
+            continue;
         // (etl_decals_movers) on a brush model: where the model is now, and not while it is not in the scene
+        // (clip35: a cut mark's pieces each say where they lie - those on the world stay when the model goes)
         const ete_entity_t *mover = NULL;
-        if (d->bmodel > 0) {
-            char name[16];
-            Q_snprintf(name, sizeof(name), "*%d", d->bmodel);
-            for (int k = 0; k < scene->num_entities && !mover; k++)
-                if (scene->entities[k].model_type == ETE_MODEL_BRUSH && scene->entities[k].model_name &&
-                    !strcmp(scene->entities[k].model_name, name))
-                    mover = &scene->entities[k];
+        if (d->bmodel > 0 && !(cut && etl_decals_clip_raw->integer <= 0)) {
+            if (clip) {
+                mover = etl_bm_find(scene, d->bmodel);
+            } else {
+                char name[16];
+                Q_snprintf(name, sizeof(name), "*%d", d->bmodel);
+                for (int k = 0; k < scene->num_entities && !mover; k++)
+                    if (scene->entities[k].model_type == ETE_MODEL_BRUSH && scene->entities[k].model_name &&
+                        !strcmp(scene->entities[k].model_name, name))
+                        mover = &scene->entities[k];
+            }
             if (!mover)
                 continue;
         }
-        // (etl_decals_clip) its pieces on the surfaces it was cut to, each its own (s, t) and fade
-        const bool cut = etl_decals_clip->integer > 0 && d->nfrag >= 0 && i >= etl.num_scene_decals &&
-                         etl_frag_head - d->frag_first <= ETL_FRAG_POOL;
-        if (cut && !d->nfrag)
-            continue;
+        if (cut)
+            marks_drawn++;
         const int pieces = cut ? d->nfrag : 1;
         for (int f = 0; f < pieces; f++) {
             const etl_decal_frag_t *fr = cut ? &etl_frag_pool[(d->frag_first + f) % ETL_FRAG_POOL] : NULL;
             // a piece on a brush model: where the model is now, and not while it is not in the scene
             const ete_entity_t *on = NULL;
             if (fr && fr->bmodel > 0) {
-                char name[16];
-                Q_snprintf(name, sizeof(name), "*%d", fr->bmodel);
-                for (int k = 0; k < scene->num_entities && !on; k++)
-                    if (scene->entities[k].model_type == ETE_MODEL_BRUSH && scene->entities[k].model_name &&
-                        !strcmp(scene->entities[k].model_name, name))
-                        on = &scene->entities[k];
+                on = etl_bm_find(scene, fr->bmodel);
                 if (!on)
                     continue;
             }
-            r_quad_t *q = etl_new_quad(fx, d->rgba);
-            if (!q)
-                return;
+            /* (clip35) A PIECE SEEN FROM BEHIND. GL1 draws a mark's polygons with its shader's culling - the mark
+               shaders leave it at the default, the back faces culled - so a piece is seen only from the side its
+               face looks to. Ours were seen from both: a panzerfaust under supply's grated floor (1665 -448 183)
+               scorched the grate's upper face and the scorch showed from below through it, black over the light
+               panel (centre 48 levels darker; the game: nothing). Not with etl_decals_clip_raw. */
+            if (fr && etl_decals_clip_raw->integer <= 0) {
+                vec3_t n, at, to;
+                if (on) {
+                    for (int a = 0; a < 3; a++) {
+                        n[a] = fr->normal[0] * on->axis[0][a] + fr->normal[1] * on->axis[1][a] + fr->normal[2] * on->axis[2][a];
+                        at[a] = on->origin[a] + fr->corner[0][0] * on->axis[0][a] + fr->corner[0][1] * on->axis[1][a] +
+                                fr->corner[0][2] * on->axis[2][a];
+                    }
+                } else {
+                    VectorCopy(fr->normal, n);
+                    VectorCopy(fr->corner[0], at);
+                }
+                VectorSubtract(etl.view_origin, at, to);
+                if (DotProduct(n, to) <= 0)
+                    continue;
+            }
+            /* (clip35) a piece's colour as GL1 gives its vertices (ProjectDecalOntoWinding): the mark's x the
+               projection's cosine with the face, and for a blended mark (glass_mrk's cracks: GL_SRC_ALPHA
+               GL_ONE_MINUS_SRC_ALPHA, rgbGen vertex) x its fade as well, which GL1 puts in both - the fade in
+               the alpha below is the rest. A shader that takes no vertex colour ignores it (etl_new_quad) */
+            byte rgba[4] = { d->rgba[0], d->rgba[1], d->rgba[2], d->rgba[3] };
+            if (fr && etl_decals_clip_raw->integer <= 0) {
+                const float c = fr->pd * (etl.fx[fx].blend == DECAL_BLEND && !etl.fx[fx].black ? fr->alpha : 1.0f);
+                for (int k = 0; k < 3; k++)
+                    rgba[k] = (byte)min(max((int)(rgba[k] * c + 0.5f), 0), 255);
+            }
+            r_quad_t *q = etl_new_quad(fx, rgba);
+            if (!q) {
+                dropped = 1;
+                break;
+            }
+            if (fr)
+                pieces_drawn++;
             float piece_fade = fade;
             if (on) {
                 for (int k = 0; k < 4; k++)
@@ -3324,8 +3692,27 @@ static void etl_add_decals(const ete_scene_t *scene)
                 const float k = etl_decals_ink_power->value;
                 q->rgba = ((uint32_t)(k > 0 ? min(max((int)(k * 50 + 0.5f), 1), 255) : 110) << 24) | 255;
             }
+            /* THE SCORCH'S STRENGTH (2026-12-23, review_day/fixes/clip35; etl_decals_burn_power). An ET
+               darkening mark (burn_med_mrk: GL_ZERO GL_ONE_MINUS_SRC_COLOR, rgbGen exactVertex - the
+               explosions' scorch) takes the wall's numbers times 1 - its picture x its fade. Here it is a
+               multiply of the albedo by (1 - that) to the power 2.2 (pt_decal_filter), and the lit wall goes
+               to the screen through the tone curve, whose toe is steeper than 1/2.2 - the scorch came out
+               darker than the game's, as the bullet hole did before etl_decals_ink_power (far29, ink31). >0:
+               that power instead, handed to the shader in the tint's low byte (x 50; ordinary quads 255).
+               0 = as before. Live. */
+            if (etl_decals_burn_power->value > 0 && d->end && q->blend == DECAL_DARKEN && !(q->flags & (R_QUAD_FILTER | R_QUAD_INK)))
+                q->rgba = (q->rgba & ~0xffu) | (uint32_t)min(max((int)(etl_decals_burn_power->value * 50 + 0.5f), 1), 254);
             etl_quad_fade[etl.num_quads - 1] = piece_fade;
         }
+        if (dropped)
+            break;
+    }
+    // (clip35) etl_show 1: once a second, what the cut marks cost this frame
+    if (clip && etl_show->integer > 0 && cls.realtime - etl.clip_shown >= 1000) {
+        etl.clip_shown = cls.realtime;
+        Com_Printf("ET: marks %d kept, %d cut drawn as %d pieces, %d quads for marks this frame (of %d), ring %u, %s\n",
+                   etl.num_decals_kept, marks_drawn, pieces_drawn, etl.num_quads - quads0, ETL_MAX_QUADS,
+                   etl_frag_head, dropped ? "SOME LEFT OUT (no quads left)" : "none left out");
     }
 }
 
@@ -3455,7 +3842,8 @@ static void etl_add_dlight(const float *origin, float value, float radius, const
        its shine on the eye's surface kept. Beside it, on the vkpt side
        (global_ubo.h): pt_q3_gl1_shadow its shadow on the multiply (one ray),
        pt_q3_gl1_fog the fog over a pixel lit by it, pt_q3_gl1_smoke the smoke. */
-    const bool gl1 = etl_dlights_gl1->value > 0 && radius > 0;
+    const float gl1_scale = etl_gl1_scale(origin, cl.refdef.vieworg);   // (etl_dlights_gl1_own)
+    const bool gl1 = gl1_scale > 0 && radius > 0;
     // the player's own flash (FLASH LIGHT): no farther than etl_dlights_own_dist
     // on its line from the eye, and off the first surface that line meets
     const bool own = etl_dlights_carried->value > 0 && Distance(lo, cl.refdef.vieworg) < etl_dlights_carried->value;
@@ -3510,7 +3898,7 @@ static void etl_add_dlight(const float *origin, float value, float radius, const
     if (own)
         V_SetLightCarried();
     if (gl1) {
-        V_SetLightGL1(origin, value / radius * etl_dlights_gl1->value, radius, etl_dlights_gl1_smooth->integer > 0);
+        V_SetLightGL1(origin, value / radius * gl1_scale, radius, etl_dlights_gl1_smooth->integer > 0);
         if (etl_dlights_hybrid->integer > 0)
             V_SetLightGL1Hybrid(min(etl_dlights_hybrid->integer, 2));
     }
@@ -5524,6 +5912,7 @@ void CL_ETL_Init(void)
     etl_dlights_gl1 = Cvar_Get("etl_dlights_gl1", "0", 0);
     etl_dlights_gl1_smooth = Cvar_Get("etl_dlights_gl1_smooth", "0", 0);
     etl_dlights_hybrid = Cvar_Get("etl_dlights_hybrid", "0", 0);
+    etl_dlights_gl1_own = Cvar_Get("etl_dlights_gl1_own", "0", 0);
     etl_dlights_log = Cvar_Get("etl_dlights_log", "0", 0);
     etl_decals_project = Cvar_Get("etl_decals_project", "0", 0);
     etl_decals_scene = Cvar_Get("etl_decals_scene", "0", 0);
@@ -5531,6 +5920,8 @@ void CL_ETL_Init(void)
     etl_decals_ink_power = Cvar_Get("etl_decals_ink_power", "0", 0);
     etl_decals_movers = Cvar_Get("etl_decals_movers", "0", 0);
     etl_decals_clip = Cvar_Get("etl_decals_clip", "0", 0);
+    etl_decals_clip_raw = Cvar_Get("etl_decals_clip_raw", "0", 0);
+    etl_decals_burn_power = Cvar_Get("etl_decals_burn_power", "0", 0);
     etl_splash = Cvar_Get("etl_splash", "0", 0);
     Cvar_Get("etl_mdc_signed", "0", 0);     // (refresh/model_mdc.c, read at a model's load) - here so maps/et.cfg's mapcvar finds it
     etl_draw2d = Cvar_Get("etl_draw2d", "1", 0);

@@ -1003,10 +1003,27 @@ static void make_pvs_symmetric(bsp_t* bsp)
 	}
 }
 
+/* THE SECOND-ORDER PVS NOT MADE AGAIN FOR THE SAME MAP (pt_world_pvs_keep, load35
+   2026-12-23). A Quake III / ET / Quake 1 / Doom 3 map is never loaded with a
+   patched PVS from maps/pvs/ (only BSP_Load's Quake II path reads that file), so
+   every build of its world mesh patched the PVS through glass and water,
+   multiplied it out into pvs2 (build_pvs2: a row OR per visible cluster, ~0.2-0.5
+   s) and wrote maps/[et/]pvs/<map>.bin - at a vid_restart too, on the very
+   bsp_t the last build had done all that to (the client and the collision map
+   hold it, so BSP_Load gives the same one back), and with the old pvs2 matrix
+   left allocated (a leak of visrowsize x clusters bytes per vid_restart).
+   1: when this build patched nothing (every patch it would make is already in
+   the PVS: patches only ever add bits) and the bsp_t already has its pvs2 from
+   the last build, that pvs2 is the one build_pvs2 would make again - kept, and
+   the file not written again. Otherwise made as before, the old matrix freed
+   first. 0 = as before. */
+static bool s_pvs_patched_this_build;
+
 static void build_pvs2(bsp_t* bsp)
 {
 	size_t matrix_size = bsp->visrowsize * bsp->vis->numclusters;
 
+	Z_Free(bsp->pvs2_matrix);
 	bsp->pvs2_matrix = Z_Mallocz(matrix_size);
 
 	for (int cluster = 0; cluster < bsp->vis->numclusters; cluster++)
@@ -2678,7 +2695,10 @@ collect_surfaces(uint32_t *prim_ctr, bsp_mesh_t *wm, bsp_t *bsp, int model_idx, 
 	}
 
 	if (any_pvs_patches)
+	{
 		make_pvs_symmetric(bsp);
+		s_pvs_patched_this_build = true;
+	}
 }
 
 /*
@@ -4784,6 +4804,15 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	else if (strcmp(map_name, "demo3") == 0)
 		full_game_map_name = "base3";
 
+	// a face's material kept by the last build (pt_mesh_material_memo) let go
+	// first: a Com_Error inside a build leaves it set, and this build - with the
+	// cvar at 0, or another map - would read its answers (load35, 2026-12-23)
+	Z_Free(s_face_material_memo);
+	s_face_material_memo = NULL;
+	Z_Free(s_face_material_known);
+	s_face_material_known = NULL;
+	s_pvs_patched_this_build = false;
+
 	load_sky_and_lava_clusters(wm, full_game_map_name);
 	vkpt_cameras_load(wm, full_game_map_name);
 	vkpt_cameras_load_q3(wm, bsp);	// a Quake III map's portals
@@ -4915,7 +4944,8 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 #endif
 
 
-	if (!bsp->pvs_patched)
+	if (!bsp->pvs_patched && !(bsp->pvs2_matrix && !s_pvs_patched_this_build &&
+		Cvar_Get("pt_world_pvs_keep", "0", 0)->integer > 0))
 	{
 		build_pvs2(bsp);
 
