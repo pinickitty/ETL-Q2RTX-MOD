@@ -226,6 +226,8 @@ static bool validate_info_cvar(const char *s)
 // and if so, enforce any restrictions on the cvar value as defined by flags
 static void get_engine_cvar(cvar_t *var, const char *var_value, int flags)
 {
+    const bool was_custom = var->flags & (CVAR_CUSTOM | CVAR_WEAK);
+
     if (var->flags & (CVAR_CUSTOM | CVAR_WEAK)) {
         // update default string if cvar was set from command line
         Z_Free(var->default_string);
@@ -252,6 +254,11 @@ static void get_engine_cvar(cvar_t *var, const char *var_value, int flags)
     // some flags are not saved
     var->flags &= ~(CVAR_GAME | CVAR_CUSTOM | CVAR_WEAK);
     var->flags |= flags;
+
+    // online, the player's value of a held cvar back to the default now its default is
+    // known, before the code that registered it reads it (cmd.c Cmd_FairLockRegistered)
+    if (was_custom)
+        Cmd_FairLockRegistered(var);
 }
 
 /*
@@ -390,6 +397,11 @@ static void set_back_cvar(cvar_t *var)
 Cvar_SetByVar
 ============
 */
+// >0: inside the change callback of a set the player made (fair play online: what such a
+// callback sets is the player's doing too - sky_type's sky_use_map_skybox, physical_sky).
+// Zeroed every frame (client/etl.c CL_ETL_Frame), in case an error left a callback early.
+int cvar_player_depth;
+
 void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
 {
     if (!value) {
@@ -427,8 +439,9 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
             }
         }
 
-        // fair play online: the map cfg's value holds (cmd.c Cmd_HoldMapCvars)
-        if (Cmd_MapCvarHeld(var->name)) {
+        // fair play online: the map cfg's value holds (cmd.c Cmd_HoldMapCvars) - but for the
+        // screen's gamma within stock's r_gamma range (Cmd_FairLockInRange)
+        if (Cmd_MapCvarHeld(var->name) && !Cmd_FairLockInRange(var, value)) {
             Com_Printf("%s is held at the map's value while playing online (etl_fair_play).\n", var->name);
             return;
         }
@@ -453,6 +466,13 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
             Com_Printf("%s will be changed for next game.\n", var->name);
             Z_Free(var->latched_string);
             var->latched_string = Z_CvarCopyString(value);
+            return;
+        }
+    } else if (cvar_player_depth > 0 && Cmd_FairLocked()) {
+        // set by the callback of a player's set, online: held as the player's own would be
+        if ((Cmd_MapCvarHeld(var->name) && !Cmd_FairLockInRange(var, value)) || Cmd_FairLockRefuses(var, value)) {
+            Com_Printf("%s is held at \"%s\" while playing online (etl_fair_lock; set by another cvar's change).\n",
+                       var->name, var->string);
             return;
         }
     }
@@ -485,10 +505,15 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
         var->flags |= CVAR_CUSTOM;
     }
 
-    // whose value it is now (cmd.c Cmd_FairLockFrame puts back only the player's)
-    var->player_set = from != FROM_CODE;
+    // whose value it is now (cmd.c Cmd_FairLockFrame puts back only the player's): a set
+    // made by the callback of a player's set is theirs too
+    var->player_set = from != FROM_CODE || cvar_player_depth > 0;
 
+    if (from != FROM_CODE)
+        cvar_player_depth++;
     change_string_value(var, value, from);
+    if (from != FROM_CODE)
+        cvar_player_depth--;
 }
 
 /*

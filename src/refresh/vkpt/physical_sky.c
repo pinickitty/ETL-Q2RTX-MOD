@@ -1367,6 +1367,20 @@ sky itself, so the two would fight. So "rerelease" gets the map skybox
 everywhere it exists, and boss2 keeps the Q2RTX space sky.
 =================
 */
+/* what sky_type sets is the player's choice too (fair play online, common/cmd.c
+   Cmd_FairLock: put back to the default while online like a set of theirs), and
+   while online it is not set over a held cvar - the renderer's start (a
+   vid_restart) runs this again, and ET's maps hold their own skybox
+   (sky_use_map_skybox in maps/et.cfg) */
+static void sky_type_set(cvar_t *self, cvar_t *var, int value)
+{
+	if (Cmd_FairLocked() && (Cmd_MapCvarHeld(var->name) || Cmd_FairLockRefuses(var, va("%d", value))))
+		return;
+	Cvar_SetInteger(var, value, FROM_CODE);
+	if (self->player_set)
+		var->player_set = true;
+}
+
 static void sky_type_changed(cvar_t *self)
 {
 	// "rerelease" is the rerelease game's choice only - the environment menu offers
@@ -1383,7 +1397,7 @@ static void sky_type_changed(cvar_t *self)
 		// every map that ships a skybox uses it; physical_sky is left alone
 		// and still backs the maps that do not. The space sky does not depend
 		// on it - see the Stroggos override in vkpt_evaluate_sun_light.
-		Cvar_SetInteger(sky_use_map_skybox, 1, FROM_CODE);
+		sky_type_set(self, sky_use_map_skybox, 1);
 		break;
 
 	case SKY_TYPE_ENVMAP:
@@ -1391,8 +1405,8 @@ static void sky_type_changed(cvar_t *self)
 	case SKY_TYPE_STROGGOS:
 		// an explicit pick wins everywhere, so a map's own skybox must not
 		// override it
-		Cvar_SetInteger(sky_use_map_skybox, 0, FROM_CODE);
-		Cvar_SetInteger(physical_sky, self->integer - SKY_TYPE_ENVMAP, FROM_CODE);
+		sky_type_set(self, sky_use_map_skybox, 0);
+		sky_type_set(self, physical_sky, self->integer - SKY_TYPE_ENVMAP);
 		break;
 
 	default:

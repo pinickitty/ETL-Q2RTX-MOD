@@ -1660,6 +1660,28 @@ static int q1_episode_prefix(const char *name, size_t namelen, size_t *skip)
 //
 // (q1_codes) non-zero: (normalized) has no prefix, and only Quake 1 paths whose
 // episode code (FS_Q1_EPISODE_SHIFT) has its bit set are searched.
+/* FAIR PLAY ONLINE (common/cmd.c Cmd_ExecMapCfg): a map's cfg from the game's own
+   install only. The install's paths are the base ones (fs_base_searchpaths and
+   below: <basedir>/baseq2 and the games' data beside it), less Enemy Territory's
+   paks (a map or a server's pak, never one of our cfgs) and anything marked
+   downloaded; the home folder's paths sit above them. */
+static int fs_install_only;
+
+void FS_SetInstallOnly(int where)
+{
+    fs_install_only = where;
+}
+
+static bool fs_in_install(const searchpath_t *search)
+{
+    if (search->mode & (FS_SEARCH_ET | FS_SEARCH_DOWNLOADED))
+        return false;
+    for (const searchpath_t *s = fs_base_searchpaths; s; s = s->next)
+        if (s == search)
+            return true;
+    return false;
+}
+
 static int64_t open_file_read_in(file_t *file, const char *normalized, size_t namelen, unsigned q1_codes)
 {
     char            fullpath[MAX_OSPATH];
@@ -1707,6 +1729,9 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
         }
         if (fs_family_hidden(search, normalized)) {
             continue;   // Enemy Territory's data or Quake III's, never both (FS_SEARCH_ET)
+        }
+        if (fs_install_only && fs_in_install(search) != (fs_install_only == FS_IN_INSTALL)) {
+            continue;   // (fair play online: a map's cfg, FS_SetInstallOnly)
         }
         if (quake3_only && !(search->mode & FS_SEARCH_QUAKE3)) {
             continue;

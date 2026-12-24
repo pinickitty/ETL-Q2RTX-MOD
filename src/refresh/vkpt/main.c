@@ -14078,6 +14078,11 @@ vkpt_begin_registration(const char *name)
 	// behind when they move on.
 	Cmd_RestoreMapCvars();
 
+	// Online, the fair-play lock starts here - before the cfgs, the bake and the lamps,
+	// which read some cvars only now - and puts the player's values back to the
+	// defaults (common/cmd.c Cmd_FairLockMapStart). Offline it does nothing.
+	Cmd_FairLockMapStart(name);
+
 	// The sun is (re)seeded for the new map once its cfg has run - see apply_map_sun.
 	vkpt_physical_sky_begin_map();
 
@@ -14089,27 +14094,27 @@ vkpt_begin_registration(const char *name)
 	if (*spawnpoint)
 		Com_Printf("spawnpoint \"%s\"\n", spawnpoint);
 
-	Cmd_MapCfgRunning(true);	// (their mapcvar lines are the map's: common/cmd.c Cmd_FairLock)
-	Com_AddConfigFile("maps/default.cfg", 0);
+	// (online from the game's own install only, and their mapcvar lines are the map's:
+	// common/cmd.c Cmd_ExecMapCfg; offline as Com_AddConfigFile)
+	Cmd_ExecMapCfg("maps/default.cfg");
 	// Every Quake III map's settings (baseq3/maps/quake3.cfg), before the map's
 	// own cfg so that can still override them. Not in default.cfg: the
 	// rerelease ships its own, which a baseq3 one would be shadowed by.
 	const bool quake3 = map_is_quake3(name);
 	if (quake3) {
 		vkpt_q3_sky_register();		// so the cfgs can mapcvar pt_q3_sun_scale etc.
-		Com_AddConfigFile("maps/quake3.cfg", 0);
+		Cmd_ExecMapCfg("maps/quake3.cfg");
 	}
 	// Every Quake 1 map's settings (id1/maps/quake1.cfg - Quake 1's maps are
 	// loaded as q1/<map>), the same way, before its own maps/q1/<map>.cfg
 	if (!Q_strncasecmp(name, "q1/", 3))
-		Com_AddConfigFile("maps/quake1.cfg", 0);
+		Cmd_ExecMapCfg("maps/quake1.cfg");
 	// Every Enemy Territory map's (baseq2/maps/et.cfg - they are loaded as
 	// et/<map>, and no cfg is read from ET's own folder), before its own
 	// maps/et/<map>.cfg
 	if (!Q_strncasecmp(name, "et/", 3))
-		Com_AddConfigFile("maps/et.cfg", 0);
-	Com_AddConfigFile(va("maps/%s.cfg", name), 0);
-	Cmd_MapCfgRunning(false);
+		Cmd_ExecMapCfg("maps/et.cfg");
+	Cmd_ExecMapCfg(va("maps/%s.cfg", name));
 
 	// Quake III's quad damage look (powerups/quad) for this map, or none
 	vkpt_q3_quad_register(quake3);

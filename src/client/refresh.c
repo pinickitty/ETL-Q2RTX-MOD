@@ -401,6 +401,13 @@ void CL_InitRefresh(void)
 	Cvar_FullSet("vid_d3d12_available", "0", CVAR_ROM, FROM_CODE);
 #endif
 
+	// fair play online: a path tracer, not the GL or software renderer (common/cmd.c
+	// Cmd_FairLock). vid_rtx itself stays free: the DLSS mode's restart sets it 0 then 1.
+	if (Cmd_FairLocked() && vid_rtx->integer != 1 && vid_rtx->integer != 3) {
+		Com_Printf("vid_rtx is held at a path tracer while playing online (etl_fair_lock).\n");
+		Cvar_Set("vid_rtx", "1");
+	}
+
 #if REF_D3D12
 	// vid_rtx 3 is the D3D12 path tracer (src/refresh/d3d12, experimental)
 	if (vid_rtx->integer == 3)

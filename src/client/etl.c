@@ -74,7 +74,7 @@ static cvar_t *etl_password;        // its join password (ET's "password")
 static cvar_t *etl_net_port;        // online: ET's client socket (0: 27990, as before; another number: that one - two games on one machine)
 static cvar_t *etl_script_after_game;   // 1: etl_script's clock starts when ET's game first shows this map (its cgame is up), not at ours' start
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
-static cvar_t *etl_fair_lock;       // 1: online, every picture cvar that could show more than stock held at its default (common/cmd.c Cmd_FairLock)
+static cvar_t *etl_fair_lock;       // 1: online, every picture cvar that could show more than stock held at its default (common/cmd.c Cmd_FairLock); built with CONFIG_ETL_FAIR_LOCK: always online, this is not read
 static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_fxlog;          // >0: log this frame's effect quads by shader (veil probe), counts down
 static cvar_t *etl_fxlog_all;      // >0: etl_fxlog also lists every quad nearer than this (FXQ lines)
@@ -362,6 +362,47 @@ bool CL_ETL_Active(void)
     return etl.active && etl.state == ETL_RUNNING;
 }
 
+/* ONLINE, FOR FAIR PLAY (common/cmd.c Cmd_FairLock): a server to join was given
+   (etl_connect, ET's network on from its start), or ET's network opened later -
+   started without one, its socket is closed (net_enabled 0), so "Opening IP
+   socket" or a resolved server address in its console means the player turned
+   it on (ET's console: net_enabled 1, net_restart, connect). Kept until the
+   engine stops (it cannot start again): fail closed. A server's print that
+   carries the words can only lock, never unlock. */
+static bool etl_net_open;
+
+static void etl_net_watch(const char *buf)
+{
+    if (etl_net_open || etl.state != ETL_RUNNING)
+        return;
+    if (strstr(buf, "Opening IP socket") || strstr(buf, "Opening IP6 socket") || strstr(buf, " resolved to ")) {
+        etl_net_open = true;
+        if (!etl_connect->string[0])
+            Com_Printf("ET: its network is open: playing online from now on (fair play)\n");
+    }
+}
+
+bool CL_ETL_Online(void)
+{
+    return etl_connect->string[0] || etl_net_open;
+}
+
+#ifndef ETL_FAIR_LOCK_ONLINE
+#define ETL_FAIR_LOCK_ONLINE 0
+#endif
+
+// online, the picture lock: built in (CONFIG_ETL_FAIR_LOCK) always, else the player's etl_fair_lock 1
+static bool etl_fair_lock_wanted(void)
+{
+    if (!CL_ETL_Online())
+        return false;
+#if ETL_FAIR_LOCK_ONLINE
+    return true;
+#else
+    return etl_fair_lock->integer > 0;
+#endif
+}
+
 static bool etl_paks_print(const char *buf);
 static void etl_clear_models(void);
 
@@ -382,6 +423,7 @@ static void etl_print(const char *text)
     if (etl_paks_print(buf))
         return;     // fs_et_home_mod: the answer to our question about the server's paks
     Com_Printf("ET: %s", buf);
+    etl_net_watch(buf);
 
     /* etl_load_hold: ET will not load the map ours asked for - its map command found
        no such file (sv_ccmds.c SV_Map_f: "Can't find map maps/<map>.bsp"), or, once its
@@ -564,6 +606,7 @@ static void etl_stop(const char *why)
     // (etlengine.h), and it is not loaded twice
     etl.state = ETL_DEAD;
     etl.active = false;
+    etl_net_open = false;
 }
 
 /* THE BOTS ASKED FOR (etl_bots): Omni-Bot fills the game to its own cfg's
@@ -1071,10 +1114,22 @@ void CL_ETL_Frame(void)
        joined, that must hold whatever etl_fair_play says. */
     Cmd_HoldMapCvars(CL_ETL_Active() && (etl_connect->string[0] || etl_fair_play->integer >= 2
         || (etl_fair_play->integer == 1 && !etl_devmap->integer)));
-    /* and online only, the rest of the picture (etl_fair_lock): the exposure, fog, sky,
-       glare, ET's smoke and effects, the lights, debug views - held at their defaults;
-       the player's own values back when the game is left. Offline nothing changes. */
-    Cmd_FairLock(CL_ETL_Active() && etl_connect->string[0] && etl_fair_lock->integer > 0);
+    /* and online only, the rest of the picture (common/cmd.c Cmd_FairLock): every
+       picture cvar not named free held at its default; the player's own values back
+       when the game is left (CL_ETL_Disconnect). It starts with the map's registration
+       (Cmd_FairLockMapStart), before its cfgs, bake and lamps; here only if ET went
+       online during a map ours loaded offline - that world is loaded once more, under
+       the lock, so what was read at its load is the default too. Offline nothing changes. */
+    cvar_player_depth = 0;  // (no cvar is being set here: common/cvar.c)
+    if (!etl_fair_lock_wanted()) {
+        Cmd_FairLock(false);
+    } else if (CL_ETL_Active() && !Cmd_FairLocked()) {
+        Cmd_FairLock(true);
+        if (!Cmd_FairLockMapLocked()) {
+            Com_Printf("etl_fair_lock: online during a map loaded offline - loading it again under the lock\n");
+            Cbuf_AddText(&cmd_buffer, "vid_restart\n");
+        }
+    }
     Cmd_FairLockFrame();
 
     if (!CL_ETL_Active())
@@ -6038,6 +6093,7 @@ void CL_ETL_Init(void)
     etl_devmap = Cvar_Get("etl_devmap", "1", 0);
     etl_fair_play = Cvar_Get("etl_fair_play", "1", 0);
     etl_fair_lock = Cvar_Get("etl_fair_lock", "0", 0);
+    Cmd_SetFairLockQuery(etl_fair_lock_wanted);
     etl_connect = Cvar_Get("etl_connect", "", 0);
     etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
     etl_net_port = Cvar_Get("etl_net_port", "0", 0);

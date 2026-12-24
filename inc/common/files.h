@@ -135,6 +135,13 @@ bool    FS_ETMode(void);
 // sv_referencedPakNames, "<dir>/<name> ...") and ET downloaded into its own
 // home, put on the path as downloaded paks (client/etl.c); how many were added
 int     FS_ETAddHomeMod(const char *referenced);
+// (fair play online, common/cmd.c Cmd_ExecMapCfg) lookups from the game's own install only -
+// Quake II's base paths under the basedir, not a pak of ET's or a downloaded one, not the home
+// folder - or from everywhere else only, or as ever
+#define FS_ANYWHERE         0
+#define FS_IN_INSTALL       1
+#define FS_OUTSIDE_INSTALL  2
+void    FS_SetInstallOnly(int where);
 
 #define FS_FileExistsEx(path, flags) \
     (FS_LoadFileEx(path, NULL, flags, TAG_FREE) != Q_ERR(ENOENT))

@@ -62,6 +62,12 @@ OPTION(CONFIG_BUILD_GLSLANG "Build glslangValidator from source instead of using
 OPTION(CONFIG_BUILD_IPO "Enable interprocedural optimizations" OFF)
 OPTION(CONFIG_BUILD_SHADER_DEBUG_INFO "Build shaders with debug info" OFF)
 OPTION(CONFIG_USE_DLSS "Build with DLSS" ON)
+# Enemy Territory online: the fair-play picture lock always on, with no switch of the
+# player's (src/client/etl.c, src/common/cmd.c Cmd_FairLock). OFF: as before, etl_fair_lock 1.
+OPTION(CONFIG_ETL_FAIR_LOCK "Enemy Territory online: the picture lock always on" OFF)
+if(CONFIG_ETL_FAIR_LOCK)
+	add_compile_definitions(ETL_FAIR_LOCK_ONLINE=1)
+endif()
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
 include(CheckIPOSupported)

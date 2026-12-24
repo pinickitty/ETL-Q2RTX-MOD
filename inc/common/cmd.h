@@ -124,13 +124,21 @@ void Cmd_ClearMapCvarOverride(const char *name);
 // fair play: hold the map cfg's cvars (client/etl.c etl_fair_play)
 void Cmd_HoldMapCvars(bool hold);
 bool Cmd_MapCvarHeld(const char *name);
-// fair play online (client/etl.c etl_fair_lock): the picture cvars that could show more than
-// stock ET held at their defaults; the player's own values put back when the game is left
+// fair play online (client/etl.c: online, and the lock built in or etl_fair_lock 1): every
+// picture cvar that is not named free held at its default; the player's own values put back
+// when the game is left (common/cmd.c Cmd_FairLock)
+void Cmd_SetFairLockQuery(bool (*wanted)(void));    // client/etl.c: the game is online
 void Cmd_FairLock(bool lock);
+bool Cmd_FairLocked(void);
+bool Cmd_FairLockMapLocked(void);       // the current map's registration ran under the lock
+void Cmd_FairLockMapStart(const char *map);     // (vkpt main.c) a map's registration starts
 void Cmd_FairLockFrame(void);
+void Cmd_FairLockRegistered(cvar_t *var);       // (cvar.c) the code registers a cvar the player made
 bool Cmd_FairLockRefuses(cvar_t *var, const char *value);
+bool Cmd_FairLockInRange(cvar_t *var, const char *value);
 const char *Cmd_GetFairLockSaved(const char *name);
-void Cmd_MapCfgRunning(bool running);   // (vkpt main.c) a map's cfgs are being run: their mapcvar lines are the map's
+bool Cmd_SetMapCvarSaved(const char *name, const char *value);
+void Cmd_ExecMapCfg(const char *path);  // (vkpt main.c) a map's cfg: online the game's own install's only
 
 // The server's own mapcvar, for one GAME: Cmd_SetGameCvar just before SV_InitGame,
 // Cmd_RestoreGameCvars before the next one. The player setting it themselves keeps theirs.

@@ -99,6 +99,7 @@ void Cvar_SetDefault(const char *var_name, const char *value);
 // changes the default, creating the variable at it if it doesn't exist;
 // a variable still at its old default follows to the new one
 
+extern int cvar_player_depth;   // >0: inside the callback of a player's set (Cvar_SetByVar; fair play online)
 extern int cvar_created;    // cvars made so far (common/cmd.c Cmd_FairLockFrame looks at new ones)
 
 cvar_t *Cvar_WeakGet(const char *var_name);
