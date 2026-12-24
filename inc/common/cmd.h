@@ -124,6 +124,13 @@ void Cmd_ClearMapCvarOverride(const char *name);
 // fair play: hold the map cfg's cvars (client/etl.c etl_fair_play)
 void Cmd_HoldMapCvars(bool hold);
 bool Cmd_MapCvarHeld(const char *name);
+// fair play online (client/etl.c etl_fair_lock): the picture cvars that could show more than
+// stock ET held at their defaults; the player's own values put back when the game is left
+void Cmd_FairLock(bool lock);
+void Cmd_FairLockFrame(void);
+bool Cmd_FairLockRefuses(cvar_t *var, const char *value);
+const char *Cmd_GetFairLockSaved(const char *name);
+void Cmd_MapCfgRunning(bool running);   // (vkpt main.c) a map's cfgs are being run: their mapcvar lines are the map's
 
 // The server's own mapcvar, for one GAME: Cmd_SetGameCvar just before SV_InitGame,
 // Cmd_RestoreGameCvars before the next one. The player setting it themselves keeps theirs.

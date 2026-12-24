@@ -1995,6 +1995,258 @@ bool Cmd_MapCvarHeld(const char *name)
 
 /*
 =================
+Cmd_FairLock / Cmd_FairLockFrame / Cmd_FairLockRefuses
+
+FAIR PLAY ONLINE, THE PICTURE (2026-12-24, Enemy Territory Step 7; client/etl.c
+etl_fair_lock, online only). The map hold above covers only what maps/et.cfg
+and the map's own cfg set. Every other cvar of our renderer that could show a
+player MORE than stock ET shows him - the exposure, the fog, the sky, the
+bloom and glare, ET's smoke and effects, the lamps' and flashes' light, the
+denoiser's views (flt_fixed_albedo: the lighting without the camouflage),
+material overrides, debug views - is held at its default while the game is
+online: a set from the console, the menu, a bind or "mapcvar" is refused, and
+a value the player brought in (q2config.cfg, the command line) is set back to
+the default when the game starts. Their own values come back when it is left,
+and q2config.cfg keeps them (Cvar_WriteVariables, Cmd_GetFairLockSaved).
+
+Free: the player's own quality and display settings that show nothing more
+(DLSS mode and its options, the resolution, the texture lod bias, Reflex,
+ReSTIR/SHARC quality, HDR output calibration, the fog's froxel grid, depth of
+field, motion blur, film grain). pt_num_bounce_rays may go down, not up.
+The renderer's own sets (FROM_CODE: the map's sun, a cfg's mapcvar) are left
+alone: only a value the player set is put back.
+=================
+*/
+enum { LOCK_FREE, LOCK_EQ, LOCK_MAX };
+
+typedef struct {
+    const char  *pattern;   // a name, or a prefix ending in '*'
+    int         kind;
+} fair_lock_rule_t;
+
+// first match wins
+static const fair_lock_rule_t fair_lock_rules[] = {
+    // debug and filter views first: held even under a free prefix below
+    { "pt_dlss_debug", LOCK_EQ },
+    { "pt_dlss_fg_show", LOCK_EQ },
+    { "pt_dlss5*", LOCK_EQ },               // the neural filter's own tone and style (lifts shadows)
+    { "pt_restir_debug", LOCK_EQ },
+    // the player's own quality and display settings
+    { "pt_dlss*", LOCK_FREE },
+    { "pt_texture_lod_bias", LOCK_FREE },
+    { "pt_reflex*", LOCK_FREE },
+    { "pt_restir*", LOCK_FREE },
+    { "pt_sharc*", LOCK_FREE },
+    { "tm_hdr_*", LOCK_FREE },              // HDR output calibration (the display)
+    { "pt_fog_froxel_grid", LOCK_FREE },
+    { "pt_fog_froxel_slices", LOCK_FREE },
+    { "pt_fog_froxel_dyn_split", LOCK_FREE },
+    { "pt_q3_lightmap_budget", LOCK_FREE },
+    { "cl_et_load_threads", LOCK_FREE },
+    { "sky_update_slices", LOCK_FREE },
+    { "sky_type", LOCK_FREE },              // (the sky preset; ET's maps hold their own skybox: sky_use_map_skybox in et.cfg)
+    { "sky_procedural_active", LOCK_FREE },
+    { "sun_animate_available", LOCK_FREE },
+    // exposure, tone, glare, the denoiser's views
+    { "tm_*", LOCK_EQ },
+    { "bloom_*", LOCK_EQ },
+    { "flt_*", LOCK_EQ },
+    // fog, water, sky, sun
+    { "pt_fog*", LOCK_EQ },
+    { "cl_fog*", LOCK_EQ },
+    { "cl_et_fog", LOCK_EQ },
+    { "pt_water*", LOCK_EQ },
+    { "pt_sky*", LOCK_EQ },
+    { "pt_physical_sky*", LOCK_EQ },
+    { "pt_min_log_sky_luminance", LOCK_EQ },
+    { "pt_max_log_sky_luminance", LOCK_EQ },
+    { "pt_show_sky", LOCK_EQ },
+    { "pt_sun_*", LOCK_EQ },
+    { "pt_god_rays*", LOCK_EQ },
+    { "sky_*", LOCK_EQ },
+    { "sun_*", LOCK_EQ },
+    { "physical_sky*", LOCK_EQ },
+    // the game's own looks (stock-matching switches) and its lights
+    { "pt_q3_*", LOCK_EQ },
+    { "map_et_*", LOCK_EQ },
+    { "cl_et_*", LOCK_EQ },
+    { "cl_dynamic_light*", LOCK_EQ },
+    { "pt_minlight", LOCK_EQ },
+    { "pt_maxlight", LOCK_EQ },
+    { "pt_light_curve", LOCK_EQ },
+    { "pt_light_exact*", LOCK_EQ },
+    { "pt_direct_*", LOCK_EQ },
+    { "pt_indirect_*", LOCK_EQ },
+    { "pt_num_bounce_rays", LOCK_MAX },
+    { "pt_explosion_brightness", LOCK_EQ },
+    { "pt_particle_*", LOCK_EQ },
+    { "cl_particles", LOCK_EQ },
+    // ET's smoke, effects, marks, coronas, flashes
+    { "etl_effects", LOCK_EQ },
+    { "etl_entities", LOCK_EQ },
+    { "etl_fx_*", LOCK_EQ },
+    { "etl_dlights*", LOCK_EQ },
+    { "etl_decals*", LOCK_EQ },
+    { "etl_coronas*", LOCK_EQ },
+    { "etl_splash", LOCK_EQ },
+    { "etl_rails", LOCK_EQ },
+    { "etl_world_match", LOCK_EQ },
+    { "etl_model_bodies", LOCK_EQ },
+    // materials, glass, see-through, the view
+    { "pt_metallic_override", LOCK_EQ },
+    { "pt_roughness_override", LOCK_EQ },
+    { "pt_thick_glass", LOCK_EQ },
+    { "pt_glass*", LOCK_EQ },
+    { "pt_transparent*", LOCK_EQ },
+    { "pt_through*", LOCK_EQ },
+    { "pt_view_*", LOCK_EQ },
+    { "pt_weapon_see_through_gun", LOCK_EQ },
+    { "pt_effects_past_sky", LOCK_EQ },
+    { "pt_env_srgb", LOCK_EQ },
+    { "pt_mask_lod", LOCK_EQ },
+    { "pt_enable_nodraw", LOCK_EQ },
+    { "pt_nearest", LOCK_EQ },
+    { "pt_freecam", LOCK_EQ },
+    { "pt_accumulation_rendering*", LOCK_EQ },
+    { "pt_debug*", LOCK_EQ },
+    { "pt_caustics_debug", LOCK_EQ },
+};
+
+static int fair_lock_kind(const char *name)
+{
+    for (int i = 0; i < q_countof(fair_lock_rules); i++) {
+        const char *p = fair_lock_rules[i].pattern;
+        size_t n = strlen(p);
+        if (p[n - 1] == '*' ? !Q_strncasecmp(name, p, n - 1) : !Q_stricmp(name, p))
+            return fair_lock_rules[i].kind;
+    }
+    return LOCK_FREE;
+}
+
+// would this value show more than the default? (numbers compared as numbers: "1" is "1.0")
+static bool fair_lock_violates(int kind, const char *value, const char *def)
+{
+    char *e1, *e2;
+    double v = strtod(value, &e1), d = strtod(def, &e2);
+    bool numbers = e1 != value && !*e1 && e2 != def && !*e2;
+
+    if (kind == LOCK_MAX && numbers)
+        return v > d;
+    if (numbers)
+        return v != d;
+    return strcmp(value, def) != 0;
+}
+
+#define MAX_LOCK_CVARS  1024
+#define MAX_LOCK_SAVED  256
+
+static bool         fair_locked;
+static cvar_t       *lock_cvars[MAX_LOCK_CVARS];
+static int          lock_kinds[MAX_LOCK_CVARS];
+static int          num_lock_cvars;
+static int          lock_scanned = -1;  // cvar_created when the list was made
+static map_cvar_t   lock_saved[MAX_LOCK_SAVED];
+static int          num_lock_saved;
+
+static void fair_lock_scan(void)
+{
+    num_lock_cvars = 0;
+    for (cvar_t *var = cvar_vars; var; var = var->next) {
+        int kind = fair_lock_kind(var->name);
+        if (kind == LOCK_FREE || (var->flags & CVAR_ROM))
+            continue;
+        if (num_lock_cvars == MAX_LOCK_CVARS) {
+            Com_WPrintf("etl_fair_lock: more than %d cvars, %s and later not held\n", MAX_LOCK_CVARS, var->name);
+            break;
+        }
+        lock_cvars[num_lock_cvars] = var;
+        lock_kinds[num_lock_cvars++] = kind;
+    }
+    lock_scanned = cvar_created;
+}
+
+void Cmd_FairLock(bool lock)
+{
+    if (lock == fair_locked)
+        return;
+    fair_locked = lock;
+    if (lock) {
+        fair_lock_scan();
+        Com_Printf("etl_fair_lock: %d picture cvars held at their defaults while online\n", num_lock_cvars);
+        Cmd_FairLockFrame();
+        return;
+    }
+    // left the game: the player's own values back
+    for (int i = 0; i < num_lock_saved; i++) {
+        cvar_t *var = Cvar_FindVar(lock_saved[i].name);
+        if (!var)
+            continue;
+        Cvar_SetByVar(var, lock_saved[i].saved, FROM_CODE);
+        var->player_set = true;
+    }
+    if (num_lock_saved)
+        Com_Printf("etl_fair_lock: %d of your own picture settings back\n", num_lock_saved);
+    num_lock_saved = 0;
+}
+
+// every frame while online: a value the player set that shows more goes back to the default
+void Cmd_FairLockFrame(void)
+{
+    if (!fair_locked)
+        return;
+    if (lock_scanned != cvar_created)
+        fair_lock_scan();   // cvars made since (a renderer restart, a new subsystem)
+
+    for (int i = 0; i < num_lock_cvars; i++) {
+        cvar_t *var = lock_cvars[i];
+        if (!var->player_set)
+            continue;
+        const char *cur = var->latched_string ? var->latched_string : var->string;
+        if (!fair_lock_violates(lock_kinds[i], cur, var->default_string)) {
+            var->player_set = false;    // (theirs, but showing nothing more: checked once)
+            continue;
+        }
+        if (Cmd_GetMapCvarSaved(var->name))
+            continue;                   // the map's cfg set it: the map hold has it
+        if (!Cmd_GetFairLockSaved(var->name) && num_lock_saved < MAX_LOCK_SAVED) {
+            Q_strlcpy(lock_saved[num_lock_saved].name, var->name, sizeof(lock_saved[0].name));
+            Q_strlcpy(lock_saved[num_lock_saved].saved, cur, sizeof(lock_saved[0].saved));
+            num_lock_saved++;
+        }
+        Com_Printf("etl_fair_lock: %s \"%s\" -> \"%s\" while online\n", var->name, cur, var->default_string);
+        Cvar_SetByVar(var, var->default_string, FROM_CODE);
+        var->player_set = false;
+    }
+}
+
+bool Cmd_FairLockRefuses(cvar_t *var, const char *value)
+{
+    if (!fair_locked)
+        return false;
+    if (!Q_stricmp(var->name, "etl_fair_lock") || !Q_stricmp(var->name, "etl_connect"))
+        return true;    // (the switch itself and what says online, until the game is left)
+    int kind = fair_lock_kind(var->name);
+    return kind != LOCK_FREE && fair_lock_violates(kind, value, var->default_string);
+}
+
+const char *Cmd_GetFairLockSaved(const char *name)
+{
+    for (int i = 0; i < num_lock_saved; i++)
+        if (!Q_stricmp(lock_saved[i].name, name))
+            return lock_saved[i].saved;
+    return NULL;
+}
+
+// (vkpt main.c, around the map's cfgs) "mapcvar" typed by the player is refused while online
+static bool map_cfg_running;
+
+void Cmd_MapCfgRunning(bool running)
+{
+    map_cfg_running = running;
+}
+
+/*
+=================
 Cmd_GetMapCvarSaved
 
 The value the PLAYER had before the current map overrode it, or NULL if this
@@ -2049,8 +2301,12 @@ void Cmd_ClearMapCvarOverride(const char *name)
 
 void Cmd_RestoreMapCvars(void)
 {
-    for (int i = 0; i < num_map_cvars; i++)
-        Cvar_SetEx(map_cvars[i].name, map_cvars[i].saved, FROM_CODE);
+    for (int i = 0; i < num_map_cvars; i++) {
+        cvar_t *var = Cvar_SetEx(map_cvars[i].name, map_cvars[i].saved, FROM_CODE);
+        // the player's value again: online, Cmd_FairLockFrame checks it (Cmd_FairLock)
+        if (var && fair_locked)
+            var->player_set = true;
+    }
 
     num_map_cvars = 0;
 }
@@ -2119,6 +2375,13 @@ static void Cmd_MapCvar_f(void)
     var = Cvar_FindVar(name);
     if (!var) {
         Com_WPrintf("mapcvar: unknown cvar %s\n", name);
+        return;
+    }
+
+    // online, typed by the player (not a map's cfg): no way around the holds (Cmd_FairLock)
+    if (fair_locked && !map_cfg_running
+        && (Cmd_MapCvarHeld(name) || Cmd_FairLockRefuses(var, value))) {
+        Com_Printf("mapcvar: %s is held while playing online (etl_fair_lock).\n", name);
         return;
     }
 

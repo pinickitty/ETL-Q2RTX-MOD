@@ -645,6 +645,7 @@ typedef struct cvar_s {
     xchanged_t      changed;
     xgenerator_t    generator;
     struct cvar_s   *hashNext;
+    qboolean        player_set; // its value came from the player (console, menu, config, command line), not code - Cmd_FairLockFrame
 } cvar_t;
 
 #endif      // CVAR

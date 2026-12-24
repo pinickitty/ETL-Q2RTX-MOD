@@ -99,6 +99,8 @@ void Cvar_SetDefault(const char *var_name, const char *value);
 // changes the default, creating the variable at it if it doesn't exist;
 // a variable still at its old default follows to the new one
 
+extern int cvar_created;    // cvars made so far (common/cmd.c Cmd_FairLockFrame looks at new ones)
+
 cvar_t *Cvar_WeakGet(const char *var_name);
 // creates weak variable without value
 

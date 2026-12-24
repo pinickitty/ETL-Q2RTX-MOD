@@ -196,6 +196,10 @@ BEGIN_SHADER_STRUCT( LightBuffer )
 	uint cluster_debug_mask[MAX_LIGHT_LISTS / 32];
 	uint sky_visibility[MAX_LIGHT_LISTS / 32];
 	uint sky_cluster_mask[MAX_LIGHT_LISTS / 32];
+	// the eye's cluster's PVS as the map has it (main.c eye_pvs_fill), for THE WORLD PAST
+	// THE SKY (pt_q3_world_past_sky): GL1 draws a face only while its cluster is in it.
+	// Filled only while that is on; all set where the eye is in no cluster.
+	uint eye_pvs_mask[MAX_LIGHT_LISTS / 32];
 	// pt_caustics 2 (caustics.c): x = emitters in caustic_emitters, y = photons
 	// this frame, z = 1 when the photon pass runs and its grid is to be read.
 	// Inside the light upload's always-copied tail (vkpt_light_upload_regions).

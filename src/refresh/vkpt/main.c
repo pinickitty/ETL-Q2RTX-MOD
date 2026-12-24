@@ -261,6 +261,8 @@ cvar_t *cvar_dump_image = NULL;
 #endif
 
 byte cluster_debug_mask[VIS_MAX_BYTES];
+// the eye's PVS for THE WORLD PAST THE SKY (pt_q3_world_past_sky; eye_pvs_fill)
+byte eye_pvs_mask[VIS_MAX_BYTES];
 // -1 = the PVS debug overlay is off. It was left at the C default of 0 until the
 // first map load reset it, so before any level the overlay was "on" for cluster 0 -
 // which the player setup menu gives its models (see fill_model_instance): a red
@@ -7086,6 +7088,38 @@ static bool R_BotMatchView(void)
    knows them: the game's closed areas (its areamask) and leaves with no
    surfaces of their own, which on oasis's five views moves it by nothing
    (review_day/fixes/b8_stig/scripts/zfar.py). 0 with no world. */
+/* THE WORLD PAST THE SKY (pt_q3_world_past_sky, global_ubo.h): the eye's
+   cluster's PVS row as the map has it (not BSP_ClusterVis's matrix, which
+   pt_world_pvs_keep may have widened), decompressed as et_view_far does, into
+   eye_pvs_mask for primary_rays.rgen. GL1 (R_MarkLeaves) draws every leaf
+   where the eye is in no cluster or the map has no vis: all set then. Only
+   while the cvar is on. */
+static void
+eye_pvs_fill(bsp_t *bsp, const refdef_t *fd)
+{
+	if (!cvar_pt_q3_world_past_sky || cvar_pt_q3_world_past_sky->value <= 0.f)
+		return;
+	const mleaf_t *eye = (bsp && bsp->nodes) ? BSP_PointLeaf(bsp->nodes, fd->vieworg) : NULL;
+	if (!eye || !bsp->vis || eye->cluster < 0 || eye->cluster >= bsp->vis->numclusters) {
+		memset(eye_pvs_mask, 0xff, sizeof(eye_pvs_mask));
+		return;
+	}
+	const byte *in = (const byte *)bsp->vis + bsp->vis->bitofs[eye->cluster][DVIS_PVS];
+	const byte *in_end = (const byte *)bsp->vis + bsp->numvisibility;
+	byte *out = eye_pvs_mask, *out_end = eye_pvs_mask + min(bsp->visrowsize, VIS_MAX_BYTES);
+	while (out < out_end && in < in_end) {
+		if (*in) {
+			*out++ = *in++;
+			continue;
+		}
+		int c = (in + 1 < in_end) ? in[1] : 0;
+		in += 2;
+		for (; c > 0 && out < out_end; c--)
+			*out++ = 0;
+	}
+	memset(out, 0, eye_pvs_mask + sizeof(eye_pvs_mask) - out);
+}
+
 static float
 et_view_far(bsp_t *bsp, const refdef_t *fd)
 {
@@ -9020,6 +9054,7 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	update_mlight_prev_to_current();
 	vkpt_prep_backend->ensure_primbuf_size(upload_info.num_prims);
 
+	eye_pvs_fill(render_world ? bsp_world_model : NULL, fd);   // (before the light buffer goes up below)
 	QVKUniformBuffer_t *ubo = &vkpt_refdef.uniform_buffer;
 	prepare_ubo(fd, viewleaf, &ref_mode, sky_matrix, render_world, waterLevel);
 	ubo->prev_adapted_luminance = prev_adapted_luminance;
@@ -14054,6 +14089,7 @@ vkpt_begin_registration(const char *name)
 	if (*spawnpoint)
 		Com_Printf("spawnpoint \"%s\"\n", spawnpoint);
 
+	Cmd_MapCfgRunning(true);	// (their mapcvar lines are the map's: common/cmd.c Cmd_FairLock)
 	Com_AddConfigFile("maps/default.cfg", 0);
 	// Every Quake III map's settings (baseq3/maps/quake3.cfg), before the map's
 	// own cfg so that can still override them. Not in default.cfg: the
@@ -14073,6 +14109,7 @@ vkpt_begin_registration(const char *name)
 	if (!Q_strncasecmp(name, "et/", 3))
 		Com_AddConfigFile("maps/et.cfg", 0);
 	Com_AddConfigFile(va("maps/%s.cfg", name), 0);
+	Cmd_MapCfgRunning(false);
 
 	// Quake III's quad damage look (powerups/quad) for this map, or none
 	vkpt_q3_quad_register(quake3);

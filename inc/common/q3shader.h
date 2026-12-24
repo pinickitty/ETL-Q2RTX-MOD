@@ -378,6 +378,11 @@ void Q3Shader_Load(void);
 // scripts on the path since Q3Shader_Load (a downloaded map's): their new
 // shaders indexed, none replaced
 void Q3Shader_AddNewScripts(void);
+// Enemy Territory's scripts after a mod's pk3 came on the path (files.c
+// FS_ETAddHomeMod, a downloaded pak): new ones indexed, and a copy of a
+// script read before that differs adds its new shaders only - no stock
+// shader is replaced. A shader looked up before stays as it was.
+void Q3Shader_AddModScripts(void);
 
 // Drops everything read, so the next Q3Shader_Load reads the scripts again.
 void Q3Shader_Shutdown(void);

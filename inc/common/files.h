@@ -131,6 +131,10 @@ bool    FS_FromDownloadedPak(const char *path);
 // FS_SEARCH_ET). FS_SetETMode returns the setting it replaced.
 bool    FS_SetETMode(bool on);
 bool    FS_ETMode(void);
+// fs_et_home_mod 1: the mod's pk3s that ET's server names (referenced: ET's
+// sv_referencedPakNames, "<dir>/<name> ...") and ET downloaded into its own
+// home, put on the path as downloaded paks (client/etl.c); how many were added
+int     FS_ETAddHomeMod(const char *referenced);
 
 #define FS_FileExistsEx(path, flags) \
     (FS_LoadFileEx(path, NULL, flags, TAG_FREE) != Q_ERR(ENOENT))

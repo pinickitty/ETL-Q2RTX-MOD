@@ -28,6 +28,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "client/client.h"
 
 cvar_t  *cvar_vars;
+int     cvar_created;
 
 int     cvar_modified;
 
@@ -304,6 +305,8 @@ cvar_t *Cvar_Get(const char *var_name, const char *var_value, int flags)
     var->changed = NULL;
     var->generator = Cvar_Default_g;
     var->modified = true;
+    var->player_set = false;
+    cvar_created++;
 
     // sort the variable in
     for (c = cvar_vars, p = &cvar_vars; c; p = &c->next, c = c->next) {
@@ -429,6 +432,11 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
             Com_Printf("%s is held at the map's value while playing online (etl_fair_play).\n", var->name);
             return;
         }
+        // and a picture cvar that could show more than stock ET (cmd.c Cmd_FairLock)
+        if (Cmd_FairLockRefuses(var, value)) {
+            Com_Printf("%s is held at \"%s\" while playing online (etl_fair_lock).\n", var->name, var->string);
+            return;
+        }
 
         if ((var->flags & CVAR_NOSET) && com_initialized) {
             // FROM_CMDLINE while com_initialized == true means the second call
@@ -477,6 +485,9 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
         var->flags |= CVAR_CUSTOM;
     }
 
+    // whose value it is now (cmd.c Cmd_FairLockFrame puts back only the player's)
+    var->player_set = from != FROM_CODE;
+
     change_string_value(var, value, from);
 }
 
@@ -492,7 +503,10 @@ cvar_t *Cvar_SetEx(const char *var_name, const char *value, from_t from)
     var = Cvar_FindVar(var_name);
     if (!var) {
         // create it
-        return Cvar_Get(var_name, value, CVAR_CUSTOM);
+        var = Cvar_Get(var_name, value, CVAR_CUSTOM);
+        if (var)
+            var->player_set = from != FROM_CODE;
+        return var;
     }
 
     Cvar_SetByVar(var, value, from);
@@ -512,7 +526,10 @@ cvar_t *Cvar_FullSet(const char *var_name, const char *value, int flags, from_t 
     var = Cvar_FindVar(var_name);
     if (!var) {
         // create it
-        return Cvar_Get(var_name, value, flags | CVAR_CUSTOM);
+        var = Cvar_Get(var_name, value, flags | CVAR_CUSTOM);
+        if (var)
+            var->player_set = from != FROM_CODE;
+        return var;
     }
 
     Cvar_SetByVar(var, value, from);
@@ -867,6 +884,10 @@ void Cvar_WriteVariables(qhandle_t f, int mask, bool modified)
         const char *map_saved = Cmd_GetMapCvarSaved(var->name);
         if (map_saved)
             s = (char *)map_saved;
+        // and one held for fair play online, at the player's own (Cmd_FairLock)
+        const char *lock_saved = Cmd_GetFairLockSaved(var->name);
+        if (lock_saved)
+            s = (char *)lock_saved;
 
         if (modified && !strcmp(s, var->default_string))
             continue;

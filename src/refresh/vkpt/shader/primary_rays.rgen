@@ -1678,6 +1678,44 @@ main()
 			trace_geometry_ray(ray, true, cull_mask);
 		}
 
+		/* THE WORLD PAST THE SKY (pt_q3_world_past_sky, global_ubo.h). GL1 draws
+		   ET's sky behind everything (tr_sky.c: depth range 1), so a face past a
+		   sky face that the game draws shows over its sky. Where the eye's ray
+		   meets a sky face, the first face past it that is not sky (the sky's
+		   own instances left out of the trace) is taken instead and shaded as
+		   any; none there, the sky as before. GL1 draws a face only while its
+		   cluster is in the eye's PVS (light_buffer.eye_pvs_mask, main.c
+		   eye_pvs_fill): a world face past the sky outside it is passed over
+		   (up to 4), as GL1 never draws it; a model's (no cluster) is taken.
+		   Only pixels whose first hit is a sky face pay. Switched on per map
+		   (maps/et/<map>.cfg), not for all: the 2026-12-17 choice keeps the
+		   sky over what is past it on erdenberg_ga and venice. */
+		if (global_ubo.pt_q3_world_past_sky > 0.0 && global_ubo.pt_show_sky == 0
+			&& found_intersection(ray_payload_geometry)
+			&& is_sky(get_hit_material_id(ray_payload_geometry)))
+		{
+			const RayPayloadGeometry sky_hit = ray_payload_geometry;
+			Ray past = ray;
+			past.t_min = sky_hit.hit_distance + 0.01;
+			bool past_found = false;
+			for (int i = 0; i < 4; i++)
+			{
+				trace_geometry_ray(past, true, cull_mask & ~(AS_FLAG_SKY | AS_FLAG_CUSTOM_SKY));
+				if (!found_intersection(ray_payload_geometry) || is_sky(get_hit_material_id(ray_payload_geometry)))
+					break;
+				const int past_cluster = get_hit_triangle(ray_payload_geometry).cluster;
+				if (past_cluster < 0 || past_cluster >= MAX_LIGHT_LISTS
+					|| (light_buffer.eye_pvs_mask[past_cluster >> 5] & (1u << (past_cluster & 31))) != 0)
+				{
+					past_found = true;
+					break;
+				}
+				past.t_min = ray_payload_geometry.hit_distance + 0.01;
+			}
+			if (!past_found)
+				ray_payload_geometry = sky_hit;
+		}
+
 		/* VIEW WEAPON NEAR PLANE (pt_view_weapon_znear, global_ubo.h). The game
 		   clips its first-person models at its near plane; the eye's ray here
 		   started at the eye and took whatever of them came nearer - the
@@ -2188,6 +2226,32 @@ main()
 			env *= global_ubo.pt_sky_brightness;
 		else
 			env *= global_ubo.pt_physical_sky_brightness;
+
+		/* A HOLE IN THE MAP (pt_q3_void_dark, global_ubo.h). The eye's ray met
+		   no face at all - not even a sky face - within the trace's reach: it
+		   left the map through a gap (etl_supply's alley at (-2626 660 80):
+		   a nodraw clip brush and nothing past it). GL1 draws nothing there
+		   and leaves the last frames' pixels (a dark smear in that alley);
+		   the sky drawn there instead stood a player black against bright
+		   sky. Here such a pixel is black. Looked again out to 65536 units
+		   first, so a far sky face past PRIMARY_RAY_T_MAX keeps its sky; not
+		   where the map's fog brought the far plane in (the game clears to
+		   its fog there). The one extra ray only where the eye's ray missed. */
+		bool void_ray = false;
+		if (global_ubo.pt_q3_void_dark > 0.0 && !found_intersection(ray_payload_geometry)
+			&& ray.t_max >= float(PRIMARY_RAY_T_MAX) && !sky_portal)
+		{
+			Ray far_ray = ray;
+			far_ray.t_max = 65536.0;
+			trace_geometry_ray(far_ray, true, PRIMARY_RAY_CULL_MASK & ~AS_FLAG_VIEWER_WEAPON);
+			void_ray = !found_intersection(ray_payload_geometry);
+			ray_payload_geometry.primitive_id = ~0u;   // the miss, as before
+			ray_payload_geometry.buffer_and_instance_idx = 0;
+			ray_payload_geometry.hit_distance = 0;
+			ray_payload_geometry.barycentric = vec2(0);
+		}
+		if (void_ray)
+			env = vec3(0.0);
 
 		/* THE SKY'S STARS PAST RAY RECONSTRUCTION (pt_dlss_sky_layer, global_ubo.h).
 		   What the sky's layers add over their own mean (q3_sky.glsl, a pixel angle

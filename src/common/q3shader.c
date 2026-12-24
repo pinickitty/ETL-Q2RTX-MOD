@@ -480,6 +480,69 @@ void Q3Shader_AddNewScripts(void)
         Com_Printf("Quake III shaders: %d new script(s), %d shaders in all\n", q3_num_files - first, q3_num_shaders);
 }
 
+/*
+=================
+Q3Shader_AddModScripts
+
+A mod's pk3 put on the path while Enemy Territory plays (files.c
+FS_ETAddHomeMod; eG's legacy_v<version>.pk3 downloaded from a pure server):
+its own scripts (m97.shader, ddj_poison.shader...) indexed. It is on the path
+as a downloaded pak, so a script it carries a copy of (legacy.shader,
+models_weapons2.shader...) is read again only where the copy differs, and
+then adds only the shaders not defined yet - a server's pk3 never changes a
+stock shader (eG v1.0.7.1's 18 copies are byte for byte legacy_v2.86.2's:
+nothing of it is lost). An entry already parsed keeps its parse (pointers
+handed out stay good).
+=================
+*/
+void Q3Shader_AddModScripts(void)
+{
+    int num_files = 0, first = q3_num_files;
+    void **list;
+
+    if (!q3_loaded) {
+        Q3Shader_Load();
+        return;
+    }
+    list = FS_ListFiles("scripts", ".shader", 0, &num_files);
+    if (!list)
+        return;
+    for (int i = 0; i < num_files; i++) {
+        char path[MAX_QPATH], *buf = NULL;
+        int last = -1, len;
+
+        Q_concat(path, sizeof(path), "scripts/", (const char *)list[i]);
+        for (int j = 0; j < q3_num_files; j++)
+            if (!Q_stricmp(q3_files[j].path, path))
+                last = j;
+        len = FS_LoadFile(path, (void **)&buf);
+        if (!buf || len <= 0) {
+            if (buf)
+                FS_FreeFile(buf);
+            continue;
+        }
+        // the copy read before: nothing new
+        if (last >= 0 && strlen(q3_files[last].text) == (size_t)len && !memcmp(q3_files[last].text, buf, len)) {
+            FS_FreeFile(buf);
+            continue;
+        }
+        if (q3_num_files == q3_max_files) {
+            q3_max_files = q3_max_files ? q3_max_files * 2 : 64;
+            q3_files = Z_Realloc(q3_files, sizeof(q3file_t) * q3_max_files);
+        }
+        Q_strlcpy(q3_files[q3_num_files].path, path, sizeof(q3_files[0].path));
+        q3_files[q3_num_files].text = buf;
+        q3_files[q3_num_files].downloaded = FS_FromDownloadedPak(path);
+        q3_num_files++;
+    }
+    FS_FreeList(list);
+    for (int i = first; i < q3_num_files; i++)
+        index_file(i);
+    if (q3_num_files > first)
+        Com_Printf("Enemy Territory shaders: %d script(s) new or replaced by the mod, %d shaders in all\n",
+                   q3_num_files - first, q3_num_shaders);
+}
+
 static void free_shader(q3shader_t *s)
 {
     if (!s)

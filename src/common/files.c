@@ -4724,6 +4724,135 @@ static int add_et_dir(const char *sub)
     return count;
 }
 
+/* ET'S OWN HOME FOR THE MOD (fs_et_home_mod 1; fixes/egplay38, eg39). A pure
+   server's mod pk3 - eG's legacy_v2.86.2_eG_v1.0.7.1.pk3 from 27974 - is
+   downloaded by ET into its home, <basedir>/<etl_engine_dir>/etlhome/<mod>/
+   (client/etl.c: ET's fs_homepath), never into <basedir>/<mod>, the only mod
+   folder read here: so a first join drew none of the mod's own models (the
+   M97, the poison mine...) though ET's game had them, and neither did any
+   later start until the file was copied over by hand. With 1, the pk3s of
+   that folder THE SERVER NAMES go on the path, above <basedir>/<mod> as ET's
+   home is above its base: only "<mod>/<name>" entries of ET's
+   sv_referencedPakNames (the list a pure server sends, the one ET downloads
+   from; client/etl.c reads it from ET's client), never one of "legacy" or
+   "etmain" - so another server's leftovers in that folder (skins, sounds, an
+   older version of the mod) stay off the path as ET leaves them off. They go
+   on as downloaded paks (FS_SEARCH_DOWNLOADED): their shader scripts add new
+   shaders and never replace a stock one (common/q3shader.c), their .cfg and
+   .menu files are never read. Each file once. Main thread only, as every
+   lookup: the picture prefetch's workers (refresh/images.c IMG_PrefetchMap)
+   read files FS_LocateFile found beforehand, never this list, and the
+   prefetch returns before the load goes on. 0 (default): as before. */
+static cvar_t *fs_et_home_mod;
+
+static bool et_home_mod_dir(char *dir, size_t size, const char **mod_out)
+{
+    if (!fs_et_home_mod || !fs_et_home_mod->integer)
+        return false;
+    const cvar_t *engine = Cvar_FindVar("etl_engine_dir");
+    const char *mod = Cvar_Get("etl_fs_game", "legacy_eg", 0)->string;
+    if (!*mod || !Q_stricmp(mod, "etmain") || !Q_stricmp(mod, "legacy") || strpbrk(mod, "/\\:."))
+        return false;
+    if (Q_concat(dir, size, sys_basedir->string, "/", engine && engine->string[0] ? engine->string : "etlengine",
+                 "/etlhome/", mod) >= size)
+        return false;
+    *mod_out = mod;
+    return Sys_IsDir(dir);
+}
+
+#define ET_HOME_MOD_MAX 32
+
+// the pk3s ET's server names for the mod (referenced: its "<dir>/<name> ..."
+// list) that lie in ET's home and are not on the path yet, above every other
+// Enemy Territory path, a later name above an earlier one; how many were added
+static int add_et_home_mod(const char *referenced)
+{
+    char dir[MAX_OSPATH], path[MAX_OSPATH];
+    const char *mod;
+    char *names[ET_HOME_MOD_MAX];
+    int count = 0, num = 0;
+
+    if (!referenced || !*referenced || !et_home_mod_dir(dir, sizeof(dir), &mod))
+        return 0;
+#if USE_ZLIB
+    const size_t modlen = strlen(mod);
+    for (const char *s = referenced; *s && num < ET_HOME_MOD_MAX; ) {
+        while (*s == ' ')
+            s++;
+        const size_t len = strcspn(s, " ");
+        if (!len)
+            break;
+        char tok[MAX_QPATH];
+        if (len < sizeof(tok) - 4) {
+            memcpy(tok, s, len);
+            tok[len] = 0;
+            const char *base = tok + modlen + 1;
+            // "<mod>/<name>": this mod's own, a plain file name
+            if (len > modlen + 1 && !Q_strncasecmp(tok, mod, modlen) && tok[modlen] == '/' &&
+                !strpbrk(base, "/\\:") && !strstr(base, "..")) {
+                bool dup = false;
+                for (int i = 0; i < num && !dup; i++)
+                    dup = !Q_stricmp(names[i], va("%s.pk3", base));
+                if (!dup)
+                    names[num++] = Z_CopyString(va("%s.pk3", base));
+            }
+        }
+        s += len;
+    }
+    qsort(names, num, sizeof(names[0]), et_pakcmp);
+    for (int i = 0; i < num; i++) {
+        bool known = true;
+
+        if (Q_concat(path, sizeof(path), dir, "/", names[i]) < sizeof(path) && Sys_IsFile(path)) {
+            known = false;
+            for (searchpath_t *s = fs_searchpaths; s && !known; s = s->next)
+                known = s->pack && !strcmp(s->pack->filename, path);
+        }
+        if (!known) {
+            pack_t *pack = load_pack_file(path);
+            if (pack) {
+                // above the topmost Enemy Territory path, in its place in the list
+                searchpath_t **link = &fs_searchpaths;
+                while (*link && !((*link)->mode & FS_SEARCH_ET))
+                    link = &(*link)->next;
+                searchpath_t *search = FS_Malloc(sizeof(searchpath_t));
+                rename_et_maps(pack);
+                search->mode = FS_SEARCH_ET | FS_SEARCH_DOWNLOADED |
+                               (*link ? (*link)->mode & (FS_PATH_BASE | FS_PATH_GAME) : FS_PATH_BASE | FS_PATH_GAME);
+                search->filename[0] = 0;
+                search->pack = pack_get(pack);
+                search->next = *link;
+                if (*link && *link == fs_base_searchpaths)
+                    fs_base_searchpaths = search;
+                *link = search;
+                count++;
+                Com_Printf("Enemy Territory mod pk3 from ET's home (the server's): %s\n", path);
+            } else {
+                Com_EPrintf("Couldn't load %s: %s\n", path, Com_GetLastError());
+            }
+        }
+        Z_Free(names[i]);
+    }
+#endif
+    return count;
+}
+
+/*
+=================
+FS_ETAddHomeMod
+
+The pk3s of the mod that ET's server names (referenced: ET's
+sv_referencedPakNames) and ET downloaded into its home: on the path at once.
+Returns how many were added (0 with fs_et_home_mod 0).
+=================
+*/
+int FS_ETAddHomeMod(const char *referenced)
+{
+    if (!fs_et || !fs_et->integer)
+        return 0;
+    return add_et_home_mod(referenced);
+}
+
 // <basedir>/etmain, then <basedir>/legacy above it: ET: Legacy's own pk3
 // (legacy_v<version>.pk3: its shaders, models, skins and fixes to pak0's
 // scripts), which the stock game runs with as its mod folder ("legacy") over
@@ -5351,6 +5480,7 @@ void FS_Init(void)
     fs_quake3 = Cvar_Get("fs_quake3", "0", CVAR_ROM);
     fs_quake3_ta = Cvar_Get("fs_quake3_ta", "0", CVAR_ROM);
     fs_et = Cvar_Get("fs_et", "0", CVAR_ROM);
+    fs_et_home_mod = Cvar_Get("fs_et_home_mod", "0", 0);
     fs_quake1 = Cvar_Get("fs_quake1", "0", CVAR_ROM);
     fs_doom3 = Cvar_Get("fs_doom3", "0", CVAR_ROM);
     fs_doom3_xp = Cvar_Get("fs_doom3_xp", "0", CVAR_ROM);

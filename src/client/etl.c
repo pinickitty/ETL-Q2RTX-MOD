@@ -71,7 +71,10 @@ static cvar_t *etl_bots;            // bots to fill the game with (Omni-Bot), 0 
 static cvar_t *etl_devmap;          // 1: devmap (cheats: setviewpos, noclip), 0: map
 static cvar_t *etl_connect;         // a server to join (host:port): ET's network on, no local game
 static cvar_t *etl_password;        // its join password (ET's "password")
+static cvar_t *etl_net_port;        // online: ET's client socket (0: 27990, as before; another number: that one - two games on one machine)
+static cvar_t *etl_script_after_game;   // 1: etl_script's clock starts when ET's game first shows this map (its cgame is up), not at ours' start
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
+static cvar_t *etl_fair_lock;       // 1: online, every picture cvar that could show more than stock held at its default (common/cmd.c Cmd_FairLock)
 static cvar_t *etl_script;          // timed commands, see above
 static cvar_t *etl_fxlog;          // >0: log this frame's effect quads by shader (veil probe), counts down
 static cvar_t *etl_fxlog_all;      // >0: etl_fxlog also lists every quad nearer than this (FXQ lines)
@@ -166,6 +169,7 @@ static struct {
     unsigned            following_since;
     unsigned            start_ms;   // cls.realtime at its map's start
     int                 script_next;    // etl_script items done
+    unsigned            script_game_ms; // etl_script_after_game: cls.realtime when ET's game first showed this map (0: not yet)
     int                 world_serial;
     int                 fx_preloaded;   // ET's shader handles below this were looked at (etl_fx_preload_new)
     int                 pics_preloaded; // ... and for their 2D pictures (etl_2d_preload_new)
@@ -358,6 +362,9 @@ bool CL_ETL_Active(void)
     return etl.active && etl.state == ETL_RUNNING;
 }
 
+static bool etl_paks_print(const char *buf);
+static void etl_clear_models(void);
+
 static void etl_print(const char *text)
 {
     char    buf[MAXPRINTMSG];
@@ -372,6 +379,8 @@ static void etl_print(const char *text)
         buf[o++] = *s;
     }
     buf[o] = 0;
+    if (etl_paks_print(buf))
+        return;     // fs_et_home_mod: the answer to our question about the server's paks
     Com_Printf("ET: %s", buf);
 
     /* etl_load_hold: ET will not load the map ours asked for - its map command found
@@ -394,6 +403,106 @@ static void etl_print(const char *text)
         if (why)
             Q_strlcpy(etl.hold_refused, why, min(strcspn(why, "\n") + 1, sizeof(etl.hold_refused)));
     }
+}
+
+/* THE SERVER'S PAKS FROM ET'S HOME (fs_et_home_mod 1; common/files.c
+   FS_ETAddHomeMod; fixes/egplay38, eg39). A pure server names the paks its
+   clients must have in its systeminfo; ET's client keeps that list in the
+   cvar sv_referencedPakNames ("legacy_eg/legacy_v2.86.2_eG_v1.0.7.1 etmain/
+   pak0 ...", cl_parse.c CL_SystemInfoChanged) and downloads what it lacks
+   from it into its home. Only the mod's entries of THAT list go on our path -
+   not every pk3 another server once left in ET's home folder. The API has no
+   cvar read, so ET is asked as its console is: "print sv_referencedPakNames"
+   once its client says "Connected to a pure server." (each gamestate, and
+   again after a download, which restarts ET's file system and asks the server
+   for a new one) and at each world it loads online; the answer is taken out
+   of ET's console text (etl_print, not shown) and the paks it names that ET's
+   home holds go on the path (files.c, as downloaded paks: they add, never
+   replace a stock shader) with their new shader scripts. A world ET's game
+   loads - the first after a join that downloaded the pk3 - finds them there
+   before any of its models is made: the load hold (etl_load_hold_run) waits
+   the few frames the answer takes; while playing, an answer that adds a pak
+   later drops the models made so far (etl_clear_models), so they are made
+   again from it. */
+#define ETL_PAKS_QUERY  "print sv_referencedPakNames\n"
+#define ETL_PAKS_ANSWER "\"sv_referencedPakNames\" is: \""
+static struct {
+    bool        ask;            // ask ET for the list after this frame
+    bool        wait;           // asked: the answer is in ET's console text
+    bool        fresh;          // an answer came: its paks onto the path
+    int         swallow;        // the rest of the answer's line, off the console
+    unsigned    asked_ms;
+    char        names[MAX_STRING_CHARS * 4];
+} etl_paks;
+
+static bool etl_paks_wanted(void)
+{
+    return etl_connect && etl_connect->string[0] && Cvar_VariableInteger("fs_et_home_mod") > 0;
+}
+
+// the list's paks that are in ET's home onto the path; whether any went on
+static bool etl_home_paks(void)
+{
+    if (!etl_paks.names[0] || FS_ETAddHomeMod(etl_paks.names) <= 0)
+        return false;
+    Q3Shader_AddModScripts();
+    return true;
+}
+
+// after an ET frame: the question sent, an answer used
+static void etl_paks_poll(void)
+{
+    if (etl_paks.wait && Sys_Milliseconds() - etl_paks.asked_ms > 5000)
+        etl_paks.wait = false;      // no answer (an engine with no "print"?): asked again when due
+    if (etl_paks.ask && !etl_paks.wait && etl.api && etl.state == ETL_RUNNING) {
+        etl_paks.ask = false;
+        etl_paks.wait = true;
+        etl_paks.asked_ms = Sys_Milliseconds();
+        etl.api->command(ETL_PAKS_QUERY);
+    }
+    if (etl_paks.fresh) {
+        etl_paks.fresh = false;
+        if (etl_home_paks())
+            etl_clear_models();     // the ones made from the paths before, made again
+    }
+}
+
+// ET's console text: the answer taken (true: not shown), a pure server's list noted
+static bool etl_paks_print(const char *buf)
+{
+    if (etl_paks.swallow > 0) {
+        // Cvar_Print's tail: the line's end, a ", the default" / " default:..." part
+        etl_paks.swallow--;
+        if (!strcmp(buf, "\n") || !strncmp(buf, ", the default", 13) || !strncmp(buf, " default:", 9)) {
+            if (strchr(buf, '\n'))
+                etl_paks.swallow = 0;
+            return true;
+        }
+        etl_paks.swallow = 0;
+    }
+    if (etl_paks.wait) {
+        const char *v = strstr(buf, ETL_PAKS_ANSWER);
+        if (v) {
+            v += strlen(ETL_PAKS_ANSWER);
+            const size_t len = min(strcspn(v, "\""), sizeof(etl_paks.names) - 1);
+            memcpy(etl_paks.names, v, len);
+            etl_paks.names[len] = 0;
+            etl_paks.wait = false;
+            etl_paks.fresh = true;
+            etl_paks.swallow = strchr(v + len, '\n') ? 0 : 3;
+            if (etl_show->integer)
+                Com_Printf("ET: the server's paks: %s\n", etl_paks.names);
+            return true;
+        }
+        if (strstr(buf, "Cvar sv_referencedPakNames does not exist")) {
+            etl_paks.names[0] = 0;
+            etl_paks.wait = false;
+            return true;
+        }
+    }
+    if (strstr(buf, "Connected to a pure server.") && etl_paks_wanted())
+        etl_paks.ask = true;
+    return false;
 }
 
 static void etl_clear_models(void)
@@ -638,8 +747,10 @@ static bool etl_start(const char *map)
     ARG3("+set", "fs_game", etl_fs_game->string);
     ARG3("+set", "s_initsound", etl_sound->integer ? "1" : "0");
     ARG3("+set", "net_enabled", online ? "1" : "0");
+    char port[16];      // (argv's strings live until init below)
     if (online) {
-        ARG3("+set", "net_port", "27990");
+        Q_snprintf(port, sizeof(port), "%d", etl_net_port->integer > 0 && etl_net_port->integer < 65536 ? etl_net_port->integer : 27990);
+        ARG3("+set", "net_port", port);
         ARG3("+set", "com_motd", "0");     // no message-of-the-day request to etlegacy.com
         if (etl_password->string[0])
             ARG3("+set", "password", etl_password->string);
@@ -688,6 +799,7 @@ static void etl_map_started(void)
 {
     etl.start_ms = cls.realtime;
     etl.script_next = 0;
+    etl.script_game_ms = 0;
     etl.have_view = false;
     etl.have_clock = false;
 }
@@ -815,6 +927,7 @@ void CL_ETL_Disconnect(void)
     etl.map[0] = 0;
     etl_clear_models();
     Cmd_HoldMapCvars(false);    // (FAIR PLAY, CL_ETL_Frame)
+    Cmd_FairLock(false);
 }
 
 void CL_ETL_Shutdown(void)
@@ -822,12 +935,34 @@ void CL_ETL_Shutdown(void)
     etl_stop("Quake II is quitting");
 }
 
-// etl_script: the commands now due
+static bool etl_hold_ready(const ete_scene_t *scene);
+
+/* etl_script: the commands now due.
+   AFTER ET'S GAME IS UP (etl_script_after_game 1; fixes/egplay38 d, eg39). The
+   clock starts at ours' map start, and a local game's ET is on the map by then
+   (the load hold). Online, a first join downloads the server's pk3 first and
+   ET's cgame comes up seconds later: game.sh's "1 cg_atmosphericEffects 1"
+   ran before it and ET said "unknown cmd cg_atmosphericEffects" (the cgame
+   registers its cvars), so the setting was lost. 1 = the clock starts when ET's
+   game first shows this map (its cgame up: a view of the world ours has); no
+   item runs before. 0 = from ours' map start, as before. */
 static void etl_run_script(void)
 {
     const char *s = etl_script->string;
-    const float t = (cls.realtime - etl.start_ms) * 0.001f;
+    unsigned start = etl.start_ms;
     int n = 0;
+
+    if (etl_script_after_game->integer > 0 && *s) {
+        if (!etl.script_game_ms) {
+            if (!etl_hold_ready(etl.api->scene()))
+                return;
+            etl.script_game_ms = cls.realtime ? cls.realtime : 1;
+            Com_Printf("ET: its game shows %s after %.1f s: etl_script's clock starts\n", etl.map,
+                       (cls.realtime - etl.start_ms) * 0.001f);
+        }
+        start = etl.script_game_ms;
+    }
+    const float t = (cls.realtime - start) * 0.001f;
 
     while (*s) {
         char item[MAX_STRING_CHARS];
@@ -936,6 +1071,11 @@ void CL_ETL_Frame(void)
        joined, that must hold whatever etl_fair_play says. */
     Cmd_HoldMapCvars(CL_ETL_Active() && (etl_connect->string[0] || etl_fair_play->integer >= 2
         || (etl_fair_play->integer == 1 && !etl_devmap->integer)));
+    /* and online only, the rest of the picture (etl_fair_lock): the exposure, fog, sky,
+       glare, ET's smoke and effects, the lights, debug views - held at their defaults;
+       the player's own values back when the game is left. Offline nothing changes. */
+    Cmd_FairLock(CL_ETL_Active() && etl_connect->string[0] && etl_fair_lock->integer > 0);
+    Cmd_FairLockFrame();
 
     if (!CL_ETL_Active())
         return;
@@ -960,6 +1100,7 @@ void CL_ETL_Frame(void)
             Cbuf_AddText(&cmd_buffer, "disconnect\n");
         return;
     }
+    etl_paks_poll();
     etl_follow_world();
     if (etl.draw_models && etl_show->integer)
         Com_Printf("ET: %u models asked for while drawing, %.1f ms\n", etl.draw_models, etl.draw_models_us / 1000.0);
@@ -3946,7 +4087,10 @@ void CL_ETL_RenderView(void)
 
     if (scene && scene->world_serial != etl.world_serial) {
         etl.world_serial = scene->world_serial;
+        etl_home_paks();
         etl_clear_models();
+        if (etl_paks_wanted())
+            etl_paks.ask = true;    // the list again for this world (an answer adding a pak makes its models again)
     }
     // (etl_world_match) another world's scene: none of it
     if (scene && scene->num_views > 0 && etl_world_check() && !etl_world_ours(scene)) {
@@ -4793,10 +4937,26 @@ static void etl_load_hold_run(void)
             return;
         }
         frames++;
+        etl_paks_poll();
         scene = etl.api->scene();
         ready = etl_hold_ready(scene);
         if (!(frames & 63))
             etl_hold_screen();      // the load screen kept alive, the window's events taken
+    }
+    /* fs_et_home_mod: the server's paks list asked for while ET loaded (a join
+       with nothing to download loads the world in the frame that brought the
+       list): its answer before the world's models are made, a few frames */
+    if (ready && etl_paks_wanted()) {
+        if (scene->world_serial != etl.world_serial && !etl_paks.wait)
+            etl_paks.ask = true;
+        for (int i = 0; i < 20 && (etl_paks.ask || etl_paks.wait); i++) {
+            etl_paks_poll();
+            if (etl.api->frame() != ETE_RUNNING)
+                break;
+            frames++;
+        }
+        etl_paks_poll();
+        scene = etl.api->scene();
     }
     const unsigned t1 = Sys_Milliseconds();
     etl.hold_watch = false;
@@ -4843,6 +5003,7 @@ static void etl_load_hold_run(void)
     // its world as the next view finds it (CL_ETL_RenderView would clear all made below)
     if (scene->world_serial != etl.world_serial) {
         etl.world_serial = scene->world_serial;
+        etl_home_paks();
         etl_clear_models();
     }
     etl_fx_preload_new();
@@ -5876,8 +6037,11 @@ void CL_ETL_Init(void)
     etl_bots = Cvar_Get("etl_bots", "6", 0);
     etl_devmap = Cvar_Get("etl_devmap", "1", 0);
     etl_fair_play = Cvar_Get("etl_fair_play", "1", 0);
+    etl_fair_lock = Cvar_Get("etl_fair_lock", "0", 0);
     etl_connect = Cvar_Get("etl_connect", "", 0);
     etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
+    etl_net_port = Cvar_Get("etl_net_port", "0", 0);
+    etl_script_after_game = Cvar_Get("etl_script_after_game", "0", 0);
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);
     etl_fxlog = Cvar_Get("etl_fxlog", "0", 0);

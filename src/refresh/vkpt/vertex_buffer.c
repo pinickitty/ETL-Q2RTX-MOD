@@ -2535,6 +2535,7 @@ glow_run(void)
 }
 
 extern char cluster_debug_mask[VIS_MAX_BYTES];
+extern char eye_pvs_mask[VIS_MAX_BYTES];
 
 bool vkpt_q3_materials_in_use;
 // ... and stained glass (main.c, the fog's spec_q3: vkpt_spec_q3_fog)
@@ -3118,6 +3119,7 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 	memcpy(lbo->cluster_debug_mask, cluster_debug_mask, MAX_LIGHT_LISTS / 8);
 	memcpy(lbo->sky_visibility, bsp_mesh->sky_visibility, MAX_LIGHT_LISTS / 8);
 	memcpy(lbo->sky_cluster_mask, bsp_mesh->sky_cluster_mask, MAX_LIGHT_LISTS / 8);
+	memcpy(lbo->eye_pvs_mask, eye_pvs_mask, MAX_LIGHT_LISTS / 8);
 
 	// pt_caustics 2's (light, caustic glass) pairs - by the light indices written above
 	vkpt_caustics_build(lbo, render_world, bsp_mesh, num_model_lights, transformed_model_lights);
