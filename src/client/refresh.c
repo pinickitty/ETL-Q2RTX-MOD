@@ -407,6 +407,11 @@ void CL_InitRefresh(void)
 		Com_Printf("vid_rtx is held at a path tracer while playing online (etl_fair_lock).\n");
 		Cvar_Set("vid_rtx", "1");
 	}
+	// and with Ray Reconstruction (the user's choice, lock43): a card that has it starts
+	// with a DLSS mode, so that DLSS is made (common/cmd.c Cmd_FairLockStartDLSS). Its
+	// callback's vid_rtx 0/1 asks for no further restart: this is the start.
+	if (Cmd_FairLockStartDLSS())
+		cvar_modified &= ~CVAR_REFRESH;
 
 #if REF_D3D12
 	// vid_rtx 3 is the D3D12 path tracer (src/refresh/d3d12, experimental)

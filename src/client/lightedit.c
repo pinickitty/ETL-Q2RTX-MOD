@@ -1462,7 +1462,22 @@ void LE_LoadLights(void)
     // Quake 1 map's from id1/ (maps/lights/q1/e1m1.cfg there)
     Q_concat(path, sizeof(path), LE_GamePrefix(), "maps/lights/", cl.mapname, ".cfg");
 
+    /* online, from the game's own install only (fair play, lock43): what "light
+       place" saved is written to the home folder, and would come back as the
+       player's own lights in the online game (common/cmd.c fair_lock_cmds) */
+    const bool install = Cmd_FairLockOnline();
+    if (install)
+        FS_SetInstallOnly(FS_IN_INSTALL);
     ret = FS_LoadFile(path, (void **)&buffer);
+    if (install) {
+        FS_SetInstallOnly(FS_ANYWHERE);
+        if (!buffer) {
+            FS_SetInstallOnly(FS_OUTSIDE_INSTALL);
+            if (FS_LoadFileEx(path, NULL, 0, TAG_FILESYSTEM) >= 0)
+                Com_Printf("etl_fair_lock: the %s in your home is not used while online\n", path);
+            FS_SetInstallOnly(FS_ANYWHERE);
+        }
+    }
     if (!buffer) {
         if (ret != Q_ERR(ENOENT))
             Com_EPrintf("Couldn't load %s: %s\n", path, Q_ErrorString(ret));

@@ -1665,7 +1665,14 @@ static int q1_episode_prefix(const char *name, size_t namelen, size_t *skip)
    below: <basedir>/baseq2 and the games' data beside it), less Enemy Territory's
    paks (a map or a server's pak, never one of our cfgs) and anything marked
    downloaded; the home folder's paths sit above them. */
-static int fs_install_only;
+#ifdef _MSC_VER
+#define FS_THREAD_LOCAL __declspec(thread)
+#else
+#define FS_THREAD_LOCAL __thread
+#endif
+// (per thread: only the lookups of the thread that asked are limited, never a
+// texture a loader thread reads meanwhile; lock43)
+static FS_THREAD_LOCAL int fs_install_only;
 
 void FS_SetInstallOnly(int where)
 {

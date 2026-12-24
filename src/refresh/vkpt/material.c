@@ -3775,7 +3775,40 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   under the ice); the others see it by its FILTER program (below). It was a
 	   pale sheet two thirds there (SURF_TRANS66), and seen through the ice not
 	   there at all. map_et_filter_multiply 0 = as before (a new map load). */
-	const bool filter_sheet = BSP_Q3_FilterSheet(q3) && !program && !dark_decal && mat->image_base != NULL;
+	/* ... AND A PANE THAT ONLY SCALES WHAT IS BEHIND IT, AS GL1 DOES (2026-12-24,
+	   review_day/fixes/night43; map_et_pane_gl1, read as the map loads, set per map:
+	   0 = none, as before). An Enemy Territory see-through shader every drawn stage of
+	   which takes its colour from what is behind it (source factor GL_DST_COLOR) - its
+	   $lightmap stage too, which on a face lit at its corners is the corners' colour -
+	   adds nothing of its own: GL1 shows what is behind it times its stages.
+	   etl_braundorf's freezer doors (misc_model panes, textures/props/freeze_glass:
+	   two GL_DST_COLOR GL_ONE layers, then the $lightmap GL_DST_COLOR GL_ZERO, corners
+	   0.09 to 0.25 of full light) over the shelf picture behind them (props/fwindow1):
+	   GL1 shows them dark, 18 of 255 at the middle door; here, named "glass", they were
+	   path-traced glass tinted by their own frost picture, the lit shelves bright through
+	   them, 55 to 62 - a player in front of them a dark figure on a bright pane (parity41
+	   row 8, 2.2 to 2.4 x stock). Above 0, such a pane is drawn as A FILTER SHEET below
+	   is: the camera's ray goes on through it and what it meets is multiplied by this
+	   value (GL1's stages over what is behind: the corners' light x its two doubling
+	   layers, about 0.2 on etl_braundorf), the other rays see it through the same filter;
+	   not glass. */
+	static cvar_t *map_et_pane_gl1;
+	if (!map_et_pane_gl1)
+		map_et_pane_gl1 = Cvar_Get("map_et_pane_gl1", "0", 0);
+	bool pane_gl1 = map_et_pane_gl1->value > 0.f && FS_ETMode() && q3->translucent && !q3->no_draw && !q3->sky
+		&& !q3->portal && q3->num_stages > 0 && mat->image_base != NULL && !dark_decal;
+	for (int i = 0; pane_gl1 && i < q3->num_stages; i++)
+	{
+		const q3stage_t* st = &q3->stages[i];
+		if (st->src_blend != Q3BF_DST_COLOR || st->env_map)
+			pane_gl1 = false;
+	}
+	if (pane_gl1 && !MAT_SPECIFIED(mat, MAT_TEXTURE_BASE))
+	{
+		const byte k = (byte)Q_rint(min(max(map_et_pane_gl1->value, 0.f), 1.f) * 255.f);
+		q3_solid_slot(mat, mat->image_base, MAT_TEXTURE_BASE, &mat->image_base, mat->filename_base, "G1", k, k, k);
+	}
+	const bool filter_sheet = ((BSP_Q3_FilterSheet(q3) && !program) || pane_gl1) && !dark_decal && mat->image_base != NULL;
 	const bool dark_cutout = q3->dark_cutout && !program && !dark_decal && mat->image_base != NULL;
 	if (dark_cutout && !MAT_SPECIFIED(mat, MAT_TEXTURE_MASK) && !mat->image_mask)
 	{
@@ -3835,7 +3868,7 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		else if (q3->portal)
 			kind = Q_strHas(q3->name, "mirror") ? MATERIAL_KIND_CHROME : MATERIAL_KIND_CAMERA;
 		// (not an Enemy Territory map's blended pane: bsp_q3.c A PANE BY ITS STAGES)
-		else if (env_glass || (q3->translucent && Q_strHas(q3->name, "glass") && !(program && BSP_Q3_BlendByStages(q3))))
+		else if (!pane_gl1 && (env_glass || (q3->translucent && Q_strHas(q3->name, "glass") && !(program && BSP_Q3_BlendByStages(q3)))))
 			kind = MATERIAL_KIND_GLASS;
 		// (not an Enemy Territory model's, drawn as the game draws it: the
 		// spawn flagpole - q3stages.c AS THE GAME DRAWS IT)
@@ -3975,7 +4008,10 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	if (glass_program && !mat->alpha_glass && mat->image_base)
 		q3_solid_slot(mat, mat->image_base, MAT_TEXTURE_BASE, &mat->image_base, mat->filename_base, "W", 255, 255, 255);
 
-	if (program && (!is_glass || glass_program) && !is_chrome)
+	// (map_et_pane_gl1: the filter alone, not its own stages)
+	if (pane_gl1 && MAT_IsKind(mat->flags, MATERIAL_KIND_TRANSPARENT))
+		vkpt_q3_build_overlay_program(mat, mat->image_base, Q3_OVERLAY_FILTER);
+	else if (program && (!is_glass || glass_program) && !is_chrome)
 		vkpt_q3_build_program(mat, q3, type, flags,
 			MAT_SPECIFIED(mat, MAT_TEXTURE_BASE), MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE));
 	// A DARKENING DECAL or A FILTER SHEET (above): what is behind it times its

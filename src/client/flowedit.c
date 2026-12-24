@@ -384,7 +384,13 @@ static void fe_load(const char *map)
     fe.loaded = true;
 
     char *buffer;
+    // online from the game's own install only, as the light editor's (lightedit.c LE_LoadLights)
+    const bool install = Cmd_FairLockOnline();
+    if (install)
+        FS_SetInstallOnly(FS_IN_INSTALL);
     const int len = FS_LoadFile(fe_file_name(map), (void **)&buffer);
+    if (install)
+        FS_SetInstallOnly(FS_ANYWHERE);
     if (len < 0 || !buffer)
         return;
 

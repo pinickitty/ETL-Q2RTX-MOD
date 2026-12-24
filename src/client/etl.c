@@ -6091,6 +6091,8 @@ void CL_ETL_Init(void)
     etl_fs_game = Cvar_Get("etl_fs_game", "legacy_eg", 0);
     etl_bots = Cvar_Get("etl_bots", "6", 0);
     etl_devmap = Cvar_Get("etl_devmap", "1", 0);
+    // (registered here so a map cfg can mapcvar it: view.c etl_eye_water_world, night43)
+    Cvar_Get("etl_eye_water_world", "0", 0);
     etl_fair_play = Cvar_Get("etl_fair_play", "1", 0);
     etl_fair_lock = Cvar_Get("etl_fair_lock", "0", 0);
     Cmd_SetFairLockQuery(etl_fair_lock_wanted);

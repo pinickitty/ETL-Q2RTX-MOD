@@ -4589,6 +4589,8 @@ void BSP_Q3_Init(void)
        and a leaf centre read signed with the eye test off puts dry ground
        under water (capuzzo, etl_bergen, venice, etl_base, stiglitz_b1). */
     map_q3_eye_liquid = Cvar_Get("map_q3_eye_liquid", "1", 0);
+    // (registered here so a map cfg can mapcvar it: vkpt material.c map_et_pane_gl1, night43)
+    Cvar_Get("map_et_pane_gl1", "0", 0);
 }
 
 /*

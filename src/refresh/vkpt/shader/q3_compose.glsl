@@ -993,6 +993,52 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 			span_hi = max(span_hi, span_floor);
 	}
 
+	/* THE NIGHT FLOOR (2026-12-24, review_day/fixes/night43; pt_q3_night_floor, global_ubo.h):
+	   where the surface seen has a lightmap, its light here is never less than
+	   that lightmap x pt_q3_night_floor - the light GL1 shows on it - whatever the
+	   rules above made of it, a cut-out's own light, a tuft's, the grid's where
+	   the lightmap was not read. In the same units and hue as the bake's least
+	   above (THE MAP'S OWN LIGHTMAP), so where that least is the lightmap
+	   already nothing changes. A model keeps its own light (model_held). 2 and 3
+	   to look at it (with flt_fixed_albedo 1): 2 the pixels it lifts red, those
+	   with a lightmap it leaves green, none blue; 3 the lightmap's light alone. */
+	if (global_ubo.pt_q3_night_floor > 0.0 && global_ubo.pt_maxlight > 0.0 && !model_held
+		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		vec2 nf_at;
+		vec4 nf_cell;
+		vec4 nf_had = vec4(0.0);
+		if (q3_lightmap_place(ipos, nf_at, nf_cell))
+			nf_had = q3_lightmap_read(uint(global_ubo.q3_lightmap_images.x + 0.5), nf_at, nf_cell);
+		const bool nf_seen = nf_had.a > 0.02;
+		const bool nf_look = global_ubo.pt_q3_night_floor > 1.5;
+		const float nf_k = nf_look ? 1.0 : global_ubo.pt_q3_night_floor;
+		vec3 nf_light = vec3(0.0);
+		if (nf_seen)
+		{
+			nf_light = nf_had.rgb / nf_had.a * nf_k * global_ubo.pt_maxlight;
+			const float nf_peak = max(nf_light.r, max(nf_light.g, nf_light.b));
+			if (global_ubo.pt_light_curve > 0.0 && nf_peak > 0.0)
+				nf_light = q3_game_hue(nf_light / nf_peak, base_color, nf_peak / global_ubo.pt_maxlight) * nf_peak;
+		}
+		const vec3 nf_more = max(nf_light - max(lit, vec3(0.0)), vec3(0.0));
+		if (!nf_look)
+		{
+			Q3_LIGHT_ADD(nf_more)
+			const float nf_span = max(nf_light.r, max(nf_light.g, nf_light.b));
+			span_lo = max(span_lo, nf_span);
+			if (span_hi >= 0.0)
+				span_hi = max(span_hi, nf_span);
+		}
+		else
+		{
+			const float nf_lift = max(nf_more.r, max(nf_more.g, nf_more.b));
+			lit = add = (global_ubo.pt_q3_night_floor > 2.5) ? nf_light
+				: (!nf_seen ? vec3(0.0, 0.0, 0.3) : (nf_lift > 0.02 * max(nf_light.r, max(nf_light.g, nf_light.b)) + 1e-6) ? vec3(0.3, 0.0, 0.0) : vec3(0.0, 0.3, 0.0)) * global_ubo.pt_maxlight;
+			mul = vec3(0.0);
+		}
+	}
+
 	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
 	if (global_ubo.pt_maxlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{

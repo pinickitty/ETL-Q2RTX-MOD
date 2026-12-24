@@ -1128,6 +1128,13 @@ NVSDK_NGX_Resource_VK ToNGXBufferResource(VkBuffer buffer, size_t bufferSize, bo
 void DLSSApply(VkCommandBuffer cmd,  QVK_t qvk, struct DLSSRenderResolution resObject, vec2 jitterOffset, float timeDelta, qboolean resetAccum) {
     if (!IsDLSSAvailable())
     {
+        /* DLSS switched on while the renderer runs without it (pt_dlss 0 at its start:
+           DLSSConstructor ran not): the mode's callback asked for a renderer restart
+           (viewsize_changed, vid_rtx 0/1), which comes at the next frame's start - this
+           one frame goes without DLSS. It was a fatal error: typing "pt_dlss 3", or the
+           menu's DLSS choice, after starting with DLSS off ended the game (lock43). */
+        if (cvar_modified & CVAR_REFRESH)
+            return;
         Com_Error(ERR_FATAL, "Nvidia DLSS is not supported (or DLSS dynamic library files are notfound). Check availability before usage.");
     }
 

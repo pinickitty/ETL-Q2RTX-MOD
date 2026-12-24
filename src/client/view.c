@@ -927,6 +927,27 @@ void V_RenderView(void)
        same for whoever plays it. */
     else if (CL_ETL_Active()) {
         waterLevel = (cl.refdef.rdflags & RDF_UNDERWATER) ? 3 : 0;
+        /* ... BUT ONLY WATER THE WORLD HAS THERE (2026-12-24, review_day/fixes/night43;
+           etl_eye_water_world, 0 = as before). ET's flag is CG_PointContents at the eye,
+           which counts every brush entity's liquid, and GL1 draws nothing for it but a
+           slight wobble of the field of view (cg_view.c). etl_warbell's river is such an
+           entity (script_mover *55, origin -3768 -584 96: black water over a deep bed),
+           and under its surface - (-3400, -4300, -230), parity41's "ravine" - the whole
+           view went under water here, MEDIUM_WATER, dark and teal, the map's fog off:
+           the picture 0.7 of 255 where GL1 shows the bed at 3.3 (parity41 0.00 - 0.11).
+           1 = ET's flag counts only where the world's own brushes have a liquid at the
+           eye too (CM_PointContents on the world alone): a brush entity's water is drawn
+           as GL1 draws it, with no underwater look; set per map (maps/et/<map>.cfg). */
+        if (waterLevel) {
+            static cvar_t *etl_eye_water_world;
+            if (!etl_eye_water_world)
+                etl_eye_water_world = Cvar_Get("etl_eye_water_world", "0", 0);
+            if (etl_eye_water_world->integer > 0 && cl.bsp &&
+                !(CM_PointContents(cl.refdef.vieworg, cl.bsp->nodes) & MASK_WATER)) {
+                waterLevel = 0;
+                cl.refdef.rdflags &= ~RDF_UNDERWATER;
+            }
+        }
     }
 
     CPUPROF_END(VIEW_PREP);

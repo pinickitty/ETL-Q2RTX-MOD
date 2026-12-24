@@ -1544,6 +1544,8 @@ void Cmd_Command_g(genctx_t *ctx)
         Prompt_AddMatch(ctx, cmd->name);
 }
 
+static bool fair_lock_refuses_command(void);    // (fair play online: Cmd_FairLock below)
+
 void Cmd_ExecuteCommand(cmdbuf_t *buf)
 {
     cmd_function_t  *cmd;
@@ -1567,6 +1569,8 @@ void Cmd_ExecuteCommand(cmdbuf_t *buf)
     cmd = Cmd_Find(cmd_argv[0]);
     if (cmd) {
         if (cmd->function) {
+            if (fair_lock_refuses_command())
+                return;     // a command that changes the picture, while online
             cmd->function();
         } else if (!CL_ForwardToServer()) {
             Com_Printf("Can't \"%s\", not connected\n", cmd_argv[0]);
@@ -2036,7 +2040,7 @@ The renderer's own sets (FROM_CODE: the map's sun, a trusted cfg's mapcvar)
 are left alone: only a value the player set is put back.
 =================
 */
-enum { LOCK_FREE, LOCK_EQ, LOCK_MAX, LOCK_KEEP, LOCK_RANGE };
+enum { LOCK_FREE, LOCK_EQ, LOCK_MAX, LOCK_KEEP, LOCK_RANGE, LOCK_RR };
 
 typedef struct {
     const char  *pattern;   // a name, or a prefix ending in '*'
@@ -2070,9 +2074,17 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "sky_type", LOCK_KEEP },
     // 3. the screen's gamma, in stock's range
     { "tm_gamma", LOCK_RANGE, 0.5f, 3.0f },
+    //    the radiance cache: off or on (0-2); 3 and up are its debug views (global_ubo.h)
+    { "pt_sharc", LOCK_RANGE, 0.0f, 2.0f },
+    //    RAY RECONSTRUCTION ON where the card has it (lock43, the user's choice
+    //    2026-12-24): without it ET's smoke and gas are laid over the picture as
+    //    light and come out thinner over bright ground (fixes/parity41 F1). So
+    //    online, with pt_dlss_dldn_available 1, pt_dlss_dldn is 1 and pt_dlss is a
+    //    DLSS mode (0, no DLSS, becomes 5 = DLAA: the same full render size). Without
+    //    RR (another card, no DLL) both are free as before.
+    { "pt_dlss", LOCK_RR },
+    { "pt_dlss_dldn", LOCK_RR },
     // 4. FREE: quality, speed, display, frame pacing, the fast loads
-    { "pt_dlss", LOCK_FREE },
-    { "pt_dlss_dldn", LOCK_FREE },
     { "pt_dlssdn", LOCK_FREE },
     { "pt_dlss_fg", LOCK_FREE },
     { "pt_dlss_fg_fifo_pacing", LOCK_FREE },
@@ -2183,8 +2195,8 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "etl_script*", LOCK_FREE },
     { "etl_sound", LOCK_FREE },
     { "etl_close_limbo", LOCK_FREE },
-    { "etl_fxlog*", LOCK_FREE },
-    { "etl_dlights_log", LOCK_FREE },
+    // (etl_fxlog, etl_fxlog_all, etl_dlights_log - every effect quad and dynamic light
+    // of the frame printed - are held: "etl_*" below; lock43)
     { "etl_rain*", LOCK_FREE },             // (our added rain; none = stock's picture)
     { "etl_2d_preload", LOCK_FREE },
     { "etl_model_preload", LOCK_FREE },
@@ -2251,6 +2263,15 @@ static bool fair_lock_violates(const fair_lock_rule_t *r, const char *value, con
 
     if (!r || r->kind == LOCK_FREE || r->kind == LOCK_KEEP)
         return false;
+    if (r->kind == LOCK_RR) {
+        if (Cvar_VariableInteger("pt_dlss_dldn_available") != 1)
+            return false;   // no Ray Reconstruction on this card: free
+        char *e;
+        long x = strtol(value, &e, 10);
+        if (e == value || *e)
+            return true;
+        return !Q_stricmp(r->pattern, "pt_dlss_dldn") ? x != 1 : x == 0;
+    }
     if (r->kind == LOCK_RANGE) {
         char *e;
         double x = strtod(value, &e);
@@ -2263,6 +2284,14 @@ static bool fair_lock_violates(const fair_lock_rule_t *r, const char *value, con
     if (numbers)
         return v != d;
     return strcmp(value, def) != 0;
+}
+
+// the value a held cvar is put back to: its default, or for Ray Reconstruction on
+static const char *fair_lock_target(const fair_lock_rule_t *r, const cvar_t *var)
+{
+    if (r->kind == LOCK_RR)
+        return !Q_stricmp(r->pattern, "pt_dlss_dldn") ? "1" : "5";    // (5: DLAA)
+    return var->default_string;
 }
 
 #define MAX_LOCK_SAVED  1024
@@ -2368,9 +2397,11 @@ static void fair_lock_put_back(cvar_t *var, const fair_lock_rule_t *r)
         return;
     }
     fair_lock_save(var, cur);
+    const char *to = fair_lock_target(r, var);
     if (++lock_reset_count <= 40)
-        Com_Printf("etl_fair_lock: %s \"%s\" -> \"%s\" while online\n", var->name, cur, var->default_string);
-    Cvar_SetByVar(var, var->default_string, FROM_CODE);
+        Com_Printf("etl_fair_lock: %s \"%s\" -> \"%s\" while online%s\n", var->name, cur, to,
+                   r->kind == LOCK_RR ? " (Ray Reconstruction on)" : "");
+    Cvar_SetByVar(var, to, FROM_CODE);
     var->player_set = false;
 }
 
@@ -2416,15 +2447,29 @@ void Cmd_FairLock(bool lock)
    value of the player's that shows more is put back now, so that what is read
    only at load (cl_et_lamp_scale, cl_et_bake_*, map_et_*, pt_q3_bake_*) is the
    default too */
+static bool lock_registering;   // inside a map's registration: Ray Reconstruction's switches wait for the frame
+
 void Cmd_FairLockMapStart(const char *map)
 {
     if (fair_lock_wanted && fair_lock_wanted() && !Q_strncasecmp(map, "et/", 3)) {
+        lock_registering = true;
         Cmd_FairLock(true);
         fair_lock_map_locked = true;
         Cmd_FairLockFrame();
+        lock_registering = false;
         if (lock_blank_count)
             Com_Printf("etl_fair_lock: %d of your settings not registered yet: held at \"\" until they are\n", lock_blank_count);
         lock_blank_count = 0;
+        /* DLSS off (pt_dlss 0) on a card with Ray Reconstruction: DLSS is made only
+           when the renderer starts with a mode on (vkpt main.c DLSSConstructor), so
+           pt_dlss cannot just be set - the next frame's DLSS pass would find no DLSS
+           (DLSS.c DLSSApply: a fatal error; lock43 rr_launch). The renderer is started
+           once more (as a DLSS mode picked in the menu does), and CL_InitRefresh puts
+           pt_dlss to DLAA before it starts (Cmd_FairLockStartDLSS). */
+        if (Cmd_FairLockDLSSOff()) {
+            Com_Printf("etl_fair_lock: DLSS is off (pt_dlss 0) - Ray Reconstruction needs it: the renderer starts again with DLAA\n");
+            Cbuf_AddText(&cmd_buffer, "vid_restart\n");
+        }
     } else {
         fair_lock_map_locked = false;
     }
@@ -2440,8 +2485,15 @@ void Cmd_FairLockFrame(void)
 
     for (int i = 0; i < num_lock_cvars; i++) {
         cvar_t *var = lock_cvars[i];
-        if (!var->player_set)
+        // (Ray Reconstruction is held ON, not at a default: looked at whoever set it -
+        // pt_dlss_dldn from the frame, not inside a map's registration; pt_dlss only as
+        // the renderer starts: Cmd_FairLockStartDLSS)
+        if (lock_rules[i]->kind == LOCK_RR) {
+            if (lock_registering || !Q_stricmp(var->name, "pt_dlss"))
+                continue;
+        } else if (!var->player_set) {
             continue;
+        }
         if (var->flags & CVAR_CUSTOM) {
             /* made by the player before any code registered it: its default is not
                known yet. Read unregistered, a cvar is "" (Cvar_VariableValue); held
@@ -2474,6 +2526,31 @@ void Cmd_FairLockRegistered(cvar_t *var)
         fair_lock_put_back(var, r);
 }
 
+// online with Ray Reconstruction on the card, but DLSS off: the renderer must start with a DLSS mode
+bool Cmd_FairLockDLSSOff(void)
+{
+    if (!fair_locked || Cvar_VariableInteger("pt_dlss_dldn_available") != 1)
+        return false;
+    cvar_t *var = Cvar_FindVar("pt_dlss");
+    return var && !(var->flags & CVAR_CUSTOM) && fair_lock_violates(fair_lock_rule("pt_dlss"), var->string, var->default_string);
+}
+
+/* (client/refresh.c CL_InitRefresh) the renderer is about to start: online with RR
+   on the card and DLSS off, pt_dlss to DLAA (5: the same full render size as no
+   DLSS) now, so DLSS is made with it. The player's own value comes back when the
+   game is left. Returns true if it was changed. */
+bool Cmd_FairLockStartDLSS(void)
+{
+    if (!Cmd_FairLockDLSSOff())
+        return false;
+    cvar_t *var = Cvar_FindVar("pt_dlss");
+    fair_lock_save(var, var->string);
+    Com_Printf("etl_fair_lock: pt_dlss \"%s\" -> \"5\" (DLAA) while online (Ray Reconstruction on)\n", var->string);
+    Cvar_SetByVar(var, "5", FROM_CODE);
+    var->player_set = false;
+    return true;
+}
+
 // a set from the player (or made by the callback of one) that the lock does not take
 bool Cmd_FairLockRefuses(cvar_t *var, const char *value)
 {
@@ -2504,11 +2581,105 @@ const char *Cmd_GetFairLockSaved(const char *name)
     return NULL;
 }
 
+/*
+=================
+THE COMMANDS THAT CHANGE THE PICTURE (lock43)
+
+The cvar lock above cannot see a console command that changes the picture by
+itself - a material edited live, a light of the player's own, the map's fog
+taken away, another sky, a debug view. Online every command named here is
+refused where commands are run (Cmd_ExecuteCommand): typed, bound, from a
+menu, an alias, a cfg of the player's (exec, autoexec.cfg) or the launch
+line. The game's own map cfgs (Cmd_ExecMapCfg, from the install) may still
+use them. Online is the lock, or - before the first map, while autoexec.cfg
+and the launch line run - a server to join (etl_connect). One list: a name, or
+a prefix ending in '*', and the first words that only print and stay free.
+=================
+*/
+typedef struct {
+    const char  *pattern;
+    const char  *free_words;    // space-separated first arguments that stay free, or NULL
+    const char  *what;
+} fair_lock_cmd_t;
+
+static const fair_lock_cmd_t fair_lock_cmds[] = {
+    { "mat",                "help which",   "edits or shows a material (mat view albedo ...)" },
+    { "light",              NULL,           "places or edits a light of your own" },
+    { "probe_trigger",      NULL,           "the light editor's trigger probe" },
+    { "flow",               NULL,           "edits the map's water and lava flow" },
+    { "fog",                NULL,           "edits a fog volume" },
+    { "fog_debug",          NULL,           "the fog's debug print" },
+    { "q1fog",              NULL,           "overrides the map's fog" },
+    { "sky",                NULL,           "another sky" },
+    { "next_sun",           NULL,           "another sun" },
+    { "show_pvs",           NULL,           "a debug view of what is visible from where" },
+    { "camera",             NULL,           "the view's position (debug)" },
+    { "reload_shader",      NULL,           "rebuilds the renderer's shaders from files" },
+    { "reload_textures",    NULL,           "reloads the textures from files" },
+    { "q3shader_reload",    NULL,           "reloads the Quake III shader scripts from files" },
+    { "d3mat_reload",       NULL,           "reloads the Doom 3 materials from files" },
+    { "draw",               NULL,           "draws a value on the screen" },
+    { "undraw",             NULL,           "(draw's pair)" },
+    { "levelshot*",         NULL,           "the level-shot camera" },
+    { "timerefresh",        NULL,           "turns the view all round" },
+    { "d3_*",               NULL,           "Doom 3's debug commands" },
+    { "d3model_normals",    NULL,           "a Doom 3 model's normals (debug)" },
+    { "cpu_bench",          NULL,           "the CPU ray tracer's views" },
+    { "bloodtrace",         NULL,           "a blood debug view" },
+    { "puttest",            NULL,           "a test model in the world" },
+    { "gun_model",          NULL,           "another view weapon model" },
+    { "gun_next",           NULL,           "another view weapon frame" },
+    { "gun_prev",           NULL,           "another view weapon frame" },
+    { "+zoom",              NULL,           "Quake III's zoom" },
+    { "link",               NULL,           "points one file path at another (a texture swapped for another)" },
+    { "softlink",           NULL,           "(link, without replacing)" },
+};
+static const int num_fair_lock_cmds = q_countof(fair_lock_cmds);
+
+static const fair_lock_cmd_t *fair_lock_cmd_rule(const char *name)
+{
+    for (int i = 0; i < q_countof(fair_lock_cmds); i++) {
+        const char *p = fair_lock_cmds[i].pattern;
+        size_t n = strlen(p);
+        if (p[n - 1] == '*' ? !Q_strncasecmp(name, p, n - 1) : !Q_stricmp(name, p))
+            return &fair_lock_cmds[i];
+    }
+    return NULL;
+}
+
+// online for fair play: the lock is on, or it will be at the first map
+bool Cmd_FairLockOnline(void)
+{
+    if (fair_locked)
+        return true;
+    if (fair_lock_wanted)
+        return fair_lock_wanted();
+    // (before client/etl.c is up: autoexec.cfg, the launch line)
+    if (!*Cvar_VariableString("etl_connect"))
+        return false;
+#if ETL_FAIR_LOCK_ONLINE
+    return true;
+#else
+    return Cvar_VariableInteger("etl_fair_lock") > 0;
+#endif
+}
+
 // "fairlock_list [-a] [prefix]": what the lock does with each cvar (held / free / kept / range), default and value
 static void Cmd_FairLockList_f(void)
 {
-    static const char *const kinds[] = { "free", "held", "max", "kept", "range" };
-    int argi = 1, counts[5] = { 0 };
+    static const char *const kinds[] = { "free", "held", "max", "kept", "range", "RR on" };
+    int argi = 1, counts[6] = { 0 };
+
+    // "fairlock_list -c": the commands refused online
+    if (Cmd_Argc() > 1 && !strcmp(Cmd_Argv(1), "-c")) {
+        for (int i = 0; i < num_fair_lock_cmds; i++)
+            Com_Printf("fairlock cmd   %-16s %s%s%s\n", fair_lock_cmds[i].pattern, fair_lock_cmds[i].what,
+                       fair_lock_cmds[i].free_words ? "; free: " : "",
+                       fair_lock_cmds[i].free_words ? fair_lock_cmds[i].free_words : "");
+        Com_Printf("fairlock: %d commands refused online%s\n", num_fair_lock_cmds,
+                   Cmd_FairLockOnline() ? " - ONLINE" : " - not online");
+        return;
+    }
     bool all = Cmd_Argc() > argi && !strcmp(Cmd_Argv(argi), "-a");
     if (all)
         argi++;
@@ -2526,8 +2697,10 @@ static void Cmd_FairLockList_f(void)
         Com_Printf("fairlock %-5s %s%s \"%s\" (default \"%s\")\n", kinds[kind], var->name,
                    (var->flags & CVAR_CUSTOM) ? " [unregistered]" : "", var->string, var->default_string);
     }
-    Com_Printf("fairlock: %d held, %d held up to their default, %d kept, %d in a range, %d free%s\n",
-               counts[LOCK_EQ], counts[LOCK_MAX], counts[LOCK_KEEP], counts[LOCK_RANGE], counts[LOCK_FREE],
+    Com_Printf("fairlock: %d held, %d held up to their default, %d kept, %d in a range, %d held at Ray Reconstruction on (RR %s), %d free; %d commands refused (fairlock_list -c)%s\n",
+               counts[LOCK_EQ], counts[LOCK_MAX], counts[LOCK_KEEP], counts[LOCK_RANGE], counts[LOCK_RR],
+               Cvar_VariableInteger("pt_dlss_dldn_available") == 1 ? "available" : "not available: free", counts[LOCK_FREE],
+               num_fair_lock_cmds,
                fair_locked ? " - LOCKED (online)" : " - not locked");
 }
 
@@ -2538,6 +2711,26 @@ static void Cmd_FairLockList_f(void)
    one typed by the player, or from any other cfg, is refused online for a held
    cvar (Cmd_MapCvar_f). */
 static bool map_cfg_running;
+
+static bool fair_lock_refuses_command(void)
+{
+    const fair_lock_cmd_t *c = fair_lock_cmd_rule(cmd_argv[0]);
+    if (!c || map_cfg_running || !Cmd_FairLockOnline())
+        return false;
+    if (c->free_words && cmd_argc > 1) {
+        const char *w = c->free_words, *arg = cmd_argv[1];
+        size_t n = strlen(arg);
+        while (*w) {
+            const char *e = strchr(w, ' ');
+            size_t len = e ? (size_t)(e - w) : strlen(w);
+            if (len == n && !Q_strncasecmp(w, arg, n))
+                return false;
+            w += len + (e ? 1 : 0);
+        }
+    }
+    Com_Printf("etl_fair_lock: \"%s\" %s - not while playing online\n", cmd_argv[0], c->what);
+    return true;
+}
 
 void Cmd_ExecMapCfg(const char *name)
 {
