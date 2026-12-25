@@ -263,6 +263,23 @@ int Key_IsDown(int key)
 
 /*
 ===================
+Key_ShiftChar
+
+The character a printable key types with Shift held, as this console and menu
+type it (keyshift: ';' -> ':', '-' -> '_'). ET's typed characters too (etl.c).
+===================
+*/
+int Key_ShiftChar(int key)
+{
+    if (key < 0 || key > 255) {
+        return key;
+    }
+
+    return keyshift[key];
+}
+
+/*
+===================
 Key_AnyKeyDown
 
 Returns total number of keys down.

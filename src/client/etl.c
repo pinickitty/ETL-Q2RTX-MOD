@@ -1814,9 +1814,23 @@ static void etl_send_key(unsigned key, bool down)
     etl.held[key & 255] = down;
     if (down) {
         etl.any_held = true;
-        // a typed character too, for its menus, chat and console
-        if (code >= 32 && code < 127) {
-            ete_input_t ch = { ETE_INPUT_CHAR, Key_IsDown(K_SHIFT) ? Q_toupper(code) : code };
+        /* a typed character too, for its menus, chat and console - as ET's own
+           input sends them (sdl_input.c): a shifted key as the character it
+           types (keys.c keyshift: ':' '_' '"' '?' '!', not ';' '-' '\'' '/' '1' -
+           "Connect to IP" took 185.250.36.194:27974 as ...194;27974, which ET runs
+           as two commands: a join to port 27960; soak52), Backspace as ^H (its
+           edit fields and chat delete on that character, not on the key: they
+           could not delete at all), Ctrl+letter as its control character (^V
+           pastes, ^A/^E go to the start/end). */
+        int typed = 0;
+        if (code == ETE_K_BACKSPACE)
+            typed = 'h' & 31;
+        else if (code >= 'a' && code <= 'z' && Key_IsDown(K_CTRL))
+            typed = code & 31;
+        else if (code >= 32 && code < 127)
+            typed = Key_IsDown(K_SHIFT) ? Key_ShiftChar(code) : code;
+        if (typed) {
+            ete_input_t ch = { ETE_INPUT_CHAR, typed };
             etl.api->input(&ch);
         }
     }

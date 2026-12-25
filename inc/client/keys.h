@@ -161,6 +161,7 @@ keydest_t   Key_GetDest(void);
 void        Key_SetDest(keydest_t dest);
 
 int         Key_IsDown(int key);
+int         Key_ShiftChar(int key);
 int         Key_AnyKeyDown(void);
 void        Key_ClearStates(void);
 
