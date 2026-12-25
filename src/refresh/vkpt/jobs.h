@@ -37,3 +37,16 @@ extern vkpt_jobs_stats_t vkpt_jobs_last;
 // the threads the next vkpt_parallel_for runs on, the main thread included
 int vkpt_parallel_threads(void);
 void vkpt_jobs_shutdown(void);
+
+// Relaxed 32-bit atomics for counters and bit marks that jobs share (vertex_buffer.c:
+// the light copy's workers, pt_light_copy_threads; LDIAG). GCC's and clang's builtins;
+// MSVC has no __atomic_* (a call to an undeclared function: C4013, an error here),
+// its Interlocked intrinsics instead. Both return the value before.
+#ifdef _MSC_VER
+#include <intrin.h>
+#define VB_ATOMIC_ADD_U32(p, v) ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
+#define VB_ATOMIC_OR_U32(p, v)  ((uint32_t)_InterlockedOr((volatile long *)(p), (long)(v)))
+#else
+#define VB_ATOMIC_ADD_U32(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
+#define VB_ATOMIC_OR_U32(p, v)  __atomic_fetch_or((p), (v), __ATOMIC_RELAXED)
+#endif

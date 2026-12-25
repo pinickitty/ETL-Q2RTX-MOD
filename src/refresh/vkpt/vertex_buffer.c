@@ -2024,13 +2024,13 @@ static const void *lshadow_diag_mat[LDIAG_MATS];
 static uint32_t lshadow_diag_mat_n[LDIAG_MATS];
 static void lshadow_diag(const light_poly_t *light, const float *old, const float *now)
 {
-	__atomic_fetch_add(&lshadow_diag_lights, 1, __ATOMIC_RELAXED);
+	VB_ATOMIC_ADD_U32(&lshadow_diag_lights, 1);
 	for (int f = 0; f < LIGHT_POLY_VEC4S * 4; f++)
 		if (memcmp(old + f, now + f, sizeof(float)) != 0)
-			__atomic_fetch_add(&lshadow_diag_float[f], 1, __ATOMIC_RELAXED);
+			VB_ATOMIC_ADD_U32(&lshadow_diag_float[f], 1);
 	for (int m = 0; m < LDIAG_MATS; m++)
 	{
-		if (lshadow_diag_mat[m] == light->material) { __atomic_fetch_add(&lshadow_diag_mat_n[m], 1, __ATOMIC_RELAXED); break; }
+		if (lshadow_diag_mat[m] == light->material) { VB_ATOMIC_ADD_U32(&lshadow_diag_mat_n[m], 1); break; }
 		if (lshadow_diag_mat[m] == NULL) { lshadow_diag_mat[m] = light->material; lshadow_diag_mat_n[m] = 1; break; }
 	}
 }
@@ -2073,7 +2073,7 @@ copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky
 			// THE CHANGED COLOURS AS PATCHES: only floats 3, 7, 11 differ -> a record
 			if (lpatch.tracking && !lshadow.resync && lpatch_colour_only(lshadow.polys[index], block))
 			{
-				const uint32_t slot = __atomic_fetch_add(&lpatch.count, 1, __ATOMIC_RELAXED);
+				const uint32_t slot = VB_ATOMIC_ADD_U32(&lpatch.count, 1);
 				if (slot < MAX_LIGHT_POLYS)
 				{
 					uint32_t rec[4];
@@ -2090,7 +2090,7 @@ copy_light_to(light_poly_t* light, LightBuffer* lbo, int index, const float* sky
 			}
 			memcpy(lshadow.polys[index], block, sizeof(block));
 			if (lshadow.shared)   // pt_light_copy_threads: 32 lights share a word
-				__atomic_fetch_or(&lshadow.dirty[index >> 5], 1u << (index & 31), __ATOMIC_RELAXED);
+				VB_ATOMIC_OR_U32(&lshadow.dirty[index >> 5], 1u << (index & 31));
 			else
 				lshadow.dirty[index >> 5] |= 1u << (index & 31);
 		}

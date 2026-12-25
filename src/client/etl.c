@@ -171,6 +171,26 @@ typedef enum {
 #define ETL_MAX_DECALS      1024    // marks kept (the oldest go first)
 #define ETL_MAX_SCENE_DECALS 512    // a scene's decals for that scene only (etl_decals_scene)
 
+// a 2D shader drawn stage by stage (etl_2d_stages: ALL ITS STAGES); named types, not
+// __typeof__, which MSVC's C compiler does not take in every mode
+typedef struct {
+    qhandle_t   pic;            // 0: not drawn
+    int         flags;          // R_2D_*
+    bool        clamp;          // clampMap
+    bool        black;          // GL_ZERO GL_ONE_MINUS_SRC_ALPHA: black by its alpha
+    int         rgbgen, alphagen;
+    vec3_t      rgb_const;
+    float       alpha_const;
+    q3wave_t    rgb_wave, alpha_wave;
+    int         num_tcmods;
+    q3tcmod_t   tcmods[Q3S_MAX_TCMODS];
+} etl_stage2d_t;
+
+typedef struct {
+    int             num_stages;
+    etl_stage2d_t   stages[Q3S_MAX_STAGES];
+} etl_staged_t;
+
 static struct {
     etl_state_t         state;
     bool                active;     // running on the map we have
@@ -257,21 +277,7 @@ static struct {
     }                   pics[ETL_PICS];
     int                 numpics;
     // a 2D shader drawn stage by stage (etl_2d_stages: ALL ITS STAGES)
-    struct {
-        int             num_stages;
-        struct {
-            qhandle_t   pic;            // 0: not drawn
-            int         flags;          // R_2D_*
-            bool        clamp;          // clampMap
-            bool        black;          // GL_ZERO GL_ONE_MINUS_SRC_ALPHA: black by its alpha
-            int         rgbgen, alphagen;
-            vec3_t      rgb_const;
-            float       alpha_const;
-            q3wave_t    rgb_wave, alpha_wave;
-            int         num_tcmods;
-            q3tcmod_t   tcmods[Q3S_MAX_TCMODS];
-        }               stages[Q3S_MAX_STAGES];
-    }                   staged[ETL_STAGED];
+    etl_staged_t        staged[ETL_STAGED];
     int                 numstaged;
     qhandle_t           white_pic;      // a 1x1 white picture, for fills drawn as triangles
     int                 draw2d_total, draw2d_skipped;   // etl_show
@@ -3878,7 +3884,7 @@ static bool etl_clip_flush(int *count)
 }
 
 typedef struct {
-    int     met, near, facing, cut, planar;
+    int     met, nearby, facing, cut, planar;   // ('near' is a macro in <windows.h>)
 } etl_clip_stats_t;
 
 // the projector onto one face (in the projector's space): false when the pieces do not fit
@@ -3895,7 +3901,7 @@ static bool etl_clip_face(const etl_projector_t *dp, const mface_t *f, int *coun
         if (lo >= dp->maxs[a] || hi <= dp->mins[a])
             return true;
     }
-    st->near++;
+    st->nearby++;
     const float *n = f->plane->normal;
     // the faces turned away (GL1: the projector's front plane against the face's) - for an explosion's
     // (omnidirectional: planes[0] faces up) only on a surface with a plane, as GL1 tests it there and not
@@ -4058,7 +4064,7 @@ static int etl_decal_clip(const ete_scene_t *scene, const ete_decal_t *d)
     if (etl_show->integer > 1)
         Com_Printf("ET: mark %s (%d points, depth %.0f) at %.0f %.0f %.0f: %d faces met, %d near, %d facing it, %d cut (%d of a flat surface) -> %d pieces (%d smallest polygons left out), %u us\n",
                    d->shader_name, d->num_points, d->projection[3], d->points[0][0], d->points[0][1], d->points[0][2],
-                   st.met, st.near, st.facing, st.cut, st.planar, count, etl_clip_dropped, (unsigned)(Sys_Microseconds() - t0));
+                   st.met, st.nearby, st.facing, st.cut, st.planar, count, etl_clip_dropped, (unsigned)(Sys_Microseconds() - t0));
     if (etl_show->integer > 2)
         for (int f = 0; f < count; f++)
             Com_Printf("ET:   piece %d on *%d alpha %.2f: (%.1f %.1f %.1f) (%.1f %.1f %.1f) (%.1f %.1f %.1f) (%.1f %.1f %.1f) st %.2f %.2f / %.2f %.2f\n",
@@ -4200,11 +4206,11 @@ static int etl_decal_mover_hit(const ete_scene_t *scene, const vec3_t mid, const
             lm[a] = DotProduct(rel, e->axis[a]);
             lw[a] = DotProduct(way, e->axis[a]);
         }
-        bool near = true;
+        bool nearby = true;     // ('near' is a macro in <windows.h>)
         for (int a = 0; a < 3; a++)
             if (lm[a] < m->mins[a] - len - 1 || lm[a] > m->maxs[a] + len + 1)
-                near = false;
-        if (!near)
+                nearby = false;
+        if (!nearby)
             continue;
         trace_t tr;
         VectorMA(lm, len, lw, end);
@@ -5069,7 +5075,7 @@ static int etl_2d_staged(const q3shader_t *sh, const char *name)
         const q3stage_t *st = &sh->stages[k];
         if (st->lightmap || !st->map[0])
             continue;
-        __typeof__(etl.staged[0].stages[0]) *o = &etl.staged[si].stages[n++];
+        etl_stage2d_t *o = &etl.staged[si].stages[n++];
         memset(o, 0, sizeof(*o));
         const int src = st->src_blend, dst = st->dst_blend;
         if ((src == Q3BF_NONE && dst == Q3BF_NONE) || (src == Q3BF_ONE && dst == Q3BF_ZERO))
@@ -5960,9 +5966,9 @@ static bool etl_draw_staged(const ete_draw2d_t *d, int index, float sx, float sy
         p[k][0] = ex[k] * sx;
         p[k][1] = ey[k] * sy;
     }
-    const __typeof__(etl.staged[0]) *S = &etl.staged[etl.pics[index].staged];
+    const etl_staged_t *S = &etl.staged[etl.pics[index].staged];
     for (int i = 0; i < S->num_stages; i++) {
-        const __typeof__(S->stages[0]) *o = &S->stages[i];
+        const etl_stage2d_t *o = &S->stages[i];
         qhandle_t pic = o->pic;
         if (pic < 0)
             pic = etl_white_pic();

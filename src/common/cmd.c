@@ -2406,6 +2406,13 @@ static void fair_lock_put_back(cvar_t *var, const fair_lock_rule_t *r)
     var->player_set = false;
 }
 
+// (a directive inside a macro's arguments - Com_Printf is one - is not portable C)
+#if ETL_FAIR_LOCK_ONLINE
+#define FAIR_LOCK_HOW   " (built in: always online)"
+#else
+#define FAIR_LOCK_HOW   " (etl_fair_lock 1)"
+#endif
+
 void Cmd_FairLock(bool lock)
 {
     if (lock == fair_locked)
@@ -2415,12 +2422,7 @@ void Cmd_FairLock(bool lock)
         lock_reset_count = lock_blank_count = 0;
         fair_lock_scan();
         Com_Printf("etl_fair_lock: online - %d picture cvars held at their defaults%s\n", num_lock_cvars,
-#if ETL_FAIR_LOCK_ONLINE
-                   " (built in: always online)"
-#else
-                   " (etl_fair_lock 1)"
-#endif
-                   );
+                   FAIR_LOCK_HOW);
         Cmd_FairLockFrame();
         return;
     }
