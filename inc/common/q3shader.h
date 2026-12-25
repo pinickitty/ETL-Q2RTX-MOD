@@ -386,6 +386,8 @@ void Q3Shader_AddModScripts(void);
 
 // Drops everything read, so the next Q3Shader_Load reads the scripts again.
 void Q3Shader_Shutdown(void);
+// the scripts read again at the next load; the old ones kept (not freed) for whoever holds them
+void Q3Shader_Forget(void);
 
 // True once Q3Shader_Load has found at least one script.
 bool Q3Shader_Available(void);

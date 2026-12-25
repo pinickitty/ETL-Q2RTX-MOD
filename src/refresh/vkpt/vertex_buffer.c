@@ -22,6 +22,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "q3stages.h"
 #include "jobs.h"
 #include "common/cpuprof.h"
+#include "system/system.h"	// Sys_Milliseconds: a model buffer not made is tried again about once a second
 
 #include <assert.h>
 #include "conversion.h"
@@ -3447,10 +3448,11 @@ vkpt_model_vbo_action_t vkpt_model_vbo_action(int index)
 	if (!model->meshes)
 	{
 		// unloaded: destroy the VBO; or the model does not exist
-		return vbo->present ? VKPT_MODEL_VBO_FREE : VKPT_MODEL_VBO_KEEP;
+		return (vbo->present || vbo->empty) ? VKPT_MODEL_VBO_FREE : VKPT_MODEL_VBO_KEEP;
 	}
 
-	if (model->registration_sequence <= vbo->registration_sequence && vbo->present)
+	// (empty: a model with no triangles, laid out once for this registration - fixes/vbguard49)
+	if (model->registration_sequence <= vbo->registration_sequence && (vbo->present || vbo->empty))
 	{
 		// VBO is valid, nothing to do
 		return VKPT_MODEL_VBO_KEEP;
@@ -3611,6 +3613,76 @@ typedef struct {
 	size_t	offset, size;
 } model_staging_t;
 
+/* A BUFFER THAT WAS NOT MADE IS NOT COPIED TO (fixes/srv47 + vbguard49,
+   2026-12-25). srv45 saw one SIGSEGV at address 0x108 inside the NVIDIA
+   driver's vkCmdCopyBuffer below, from this upload in a load-screen frame
+   after a vid_restart. buffer_create's failure (most likely out of device
+   memory on a GPU shared with other programs) leaves VK_NULL_HANDLE, and the
+   copy loop copied into it all the same (srv47 re-made the crash, same
+   driver frames, by taking a model buffer away). Now:
+     - a model with no triangles (size 0) is laid out once a registration and
+       kept as it is (model_vbo_t.empty), not drawn, said once a map;
+     - a model whose buffer, or its staging buffer, was not made is not drawn
+       and not copied to; it is tried again about once a second
+       (MODEL_VBO_RETRY_MS: out of memory lasts many frames, and every try
+       is a vkCreateBuffer + vkAllocateMemory), said once a map, and said
+       again when it is made;
+     - the models' one staging buffer (pt_model_upload_shared 1) not made:
+       none of this upload's models is copied, each tried again the same way.
+   Nothing changes for a buffer that is made. Textures and BLAS scratch
+   under the same memory pressure are outside this guard. */
+#define MODEL_VBO_RETRY_MS	1000
+
+static struct {
+	int			sequence;	// the registration the failure is of
+	int			warned;		// the registration last warned about
+	int			tries;		// failed tries in that registration
+	bool		quiet;		// said as the staging buffer's, not on its own
+	unsigned	retry_ms;	// not tried again before
+} model_vbo_failed[MAX_RMODELS];
+
+static bool model_vbo_waits(int index)
+{
+	return model_vbo_failed[index].sequence == r_models[index].registration_sequence
+		&& model_vbo_failed[index].tries > 0
+		&& (int)(Sys_Milliseconds() - model_vbo_failed[index].retry_ms) < 0;
+}
+
+// (what NULL: the shared staging buffer's failure, said once for all its models)
+static void model_vbo_not_made(int index, const char *what, size_t size, VkResult result)
+{
+	const model_t* model = &r_models[index];
+	const int sequence = model->registration_sequence;
+
+	if (model_vbo_failed[index].sequence != sequence)
+		model_vbo_failed[index].tries = 0;
+	model_vbo_failed[index].sequence = sequence;
+	model_vbo_failed[index].tries++;
+	model_vbo_failed[index].retry_ms = Sys_Milliseconds() + MODEL_VBO_RETRY_MS;
+	model_vbo_failed[index].quiet = !what;
+	if (what && model_vbo_failed[index].warned != sequence)
+	{
+		model_vbo_failed[index].warned = sequence;
+		Com_WPrintf("vkpt: model %s: its %s (%zu bytes) was not made (VkResult %d): not drawn, tried again about once a second\n",
+			model->name, what, size, (int)result);
+	}
+	destroy_model_vbo(model_vertex_data + index);
+}
+
+// made now after failed tries: said (a model said on its own), counted in *quiet (the rest)
+static void model_vbo_made(int index, int *quiet)
+{
+	if (model_vbo_failed[index].tries > 0)
+	{
+		if (model_vbo_failed[index].quiet)
+			(*quiet)++;
+		else
+			Com_Printf("vkpt: model %s: its buffers made after %d failed tries\n",
+				r_models[index].name, model_vbo_failed[index].tries);
+		model_vbo_failed[index].tries = 0;
+	}
+}
+
 VkResult
 vkpt_vertex_buffer_upload_models()
 {
@@ -3643,6 +3715,9 @@ vkpt_vertex_buffer_upload_models()
 			break;
 		}
 
+		if (model_vbo_waits(i))
+			continue;	// (its buffer was not made: not drawn, tried again soon)
+
 		destroy_model_vbo(vbo);
 
 		const size_t staging_size = vkpt_model_vbo_layout(i);
@@ -3661,12 +3736,31 @@ vkpt_vertex_buffer_upload_models()
 			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
 			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
-		buffer_create(&vbo->buffer, vbo_size,
+		if (!vbo_size)
+		{
+			// no triangles: nothing to upload or draw, kept so for this registration
+			if (model_vbo_failed[i].warned != model->registration_sequence)
+			{
+				model_vbo_failed[i].warned = model->registration_sequence;
+				Com_WPrintf("vkpt: model %s has no triangles: not drawn\n", model->name);
+			}
+			destroy_model_vbo(vbo);
+			vkpt_model_vbo_mark_uploaded(i, false);
+			vbo->empty = true;
+			continue;
+		}
+
+		const VkResult vbo_result = buffer_create(&vbo->buffer, vbo_size,
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
 			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 			VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
 			(model_is_static ? accel_usage : 0),
 			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		if (vbo_result != VK_SUCCESS || vbo->buffer.buffer == VK_NULL_HANDLE)
+		{
+			model_vbo_not_made(i, "buffer", vbo_size, vbo_result);
+			continue;
+		}
 
 		if (shared) {
 			// (its place in the one staging buffer, written once all are counted)
@@ -3677,11 +3771,18 @@ vkpt_vertex_buffer_upload_models()
 			staged[num_staged].size = staging_size;
 			num_staged++;
 			shared_size += (staging_size + 15) & ~(size_t)15;
-		} else
-		buffer_create(&vbo->staging_buffer, staging_size,
-			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		} else {
+			const VkResult staging_result = buffer_create(&vbo->staging_buffer, staging_size,
+				VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+				VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			if (staging_result != VK_SUCCESS || vbo->staging_buffer.buffer == VK_NULL_HANDLE)
+			{
+				// (pt_model_upload_shared 0: its own staging buffer)
+				model_vbo_not_made(i, "staging buffer", staging_size, staging_result);
+				continue;
+			}
+		}
 
 		ATTACH_LABEL_VARIABLE_NAME(vbo->buffer.buffer, BUFFER, model->name);
 		ATTACH_LABEL_VARIABLE_NAME(vbo->buffer.memory, DEVICE_MEMORY, model->name);
@@ -3712,14 +3813,31 @@ vkpt_vertex_buffer_upload_models()
 
 	if (num_staged)
 	{
-		buffer_create(&shared_staging, shared_size,
+		const VkResult staging_result = buffer_create(&shared_staging, shared_size,
 			VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
 			VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		uint8_t* staging_data = buffer_map(&shared_staging);
-		for (int k = 0; k < num_staged; k++)
-			vkpt_model_vbo_stage(staged[k].index, staging_data + staged[k].offset, staged[k].size);
-		buffer_unmap(&shared_staging);
+		if (staging_result == VK_SUCCESS && shared_staging.buffer != VK_NULL_HANDLE)
+		{
+			uint8_t* staging_data = buffer_map(&shared_staging);
+			for (int k = 0; k < num_staged; k++)
+				vkpt_model_vbo_stage(staged[k].index, staging_data + staged[k].offset, staged[k].size);
+			buffer_unmap(&shared_staging);
+		}
+		else
+		{
+			// none of them copied: each not drawn and tried again, as a model buffer above
+			static int staging_warned;
+			if (staging_warned != registration_sequence)
+			{
+				staging_warned = registration_sequence;
+				Com_WPrintf("vkpt: the models' staging buffer (%zu bytes, %d models) was not made (VkResult %d)\n",
+					shared_size, num_staged, (int)staging_result);
+			}
+			for (int k = 0; k < num_staged; k++)
+				model_vbo_not_made(staged[k].index, NULL, staged[k].size, staging_result);
+			num_staged = 0;
+		}
 	}
 
 	if (any_models_to_upload)
@@ -3782,6 +3900,7 @@ vkpt_vertex_buffer_upload_models()
 		vkpt_submit_command_buffer_simple(cmd_buf, qvk.queue_graphics, true);
 		vkpt_queue_wait_idle(qvk.queue_graphics);
 
+		int made_after_staging = 0;
 		for (int i = 0, k = 0; i < MAX_RMODELS; i++)
 		{
 			model_vbo_t* vbo = model_vertex_data + i;
@@ -3797,8 +3916,11 @@ vkpt_vertex_buffer_upload_models()
 				// Just uploaded - create the descriptor, but after vkQueueWaitIdle:
 				// otherwise, the descriptor set might be still in use by in-flight shaders.
 				write_model_vbo_descriptor(i, vbo->buffer.buffer, vbo->buffer.size);
+				model_vbo_made(i, &made_after_staging);
 			}
 		}
+		if (made_after_staging)
+			Com_Printf("vkpt: %d models' buffers made now (their staging buffer was not made before)\n", made_after_staging);
 		if (shared_staging.buffer)
 			buffer_destroy(&shared_staging);
 		// a map load's models: their buffers, BLASes and the wait for both

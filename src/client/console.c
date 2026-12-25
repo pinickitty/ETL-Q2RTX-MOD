@@ -20,7 +20,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "client.h"
 #include "mod_version.h"
 
-#define CON_TIMES       16
+#define CON_TIMES       64      // (online49: was 16; hidden ET lines take no notify slot, so look further back)
 #define CON_TIMES_MASK  (CON_TIMES - 1)
 
 #define CON_TOTALLINES          1024    // total lines in console scrollback
@@ -551,9 +551,9 @@ static void Con_CarriageRet(void)
     // init text (must be after timestamp format which may overflow)
     memset(line->text + con.x, 0, CON_LINEWIDTH - con.x);
 
-    // update time for transparent overlay
-    if (!con.skipNotify)
-        con.times[con.current & CON_TIMES_MASK] = cls.realtime;
+    // update time for transparent overlay; a line printed with Con_SkipNotify never
+    // shows there (0, not the time a line long gone left in this slot: online47)
+    con.times[con.current & CON_TIMES_MASK] = con.skipNotify ? 0 : cls.realtime;
 }
 
 static void Con_Linefeed(void)
@@ -787,19 +787,29 @@ static void Con_DrawNotify(void)
         j = CON_TIMES;
     }
 
-    v = 0;
-    con_line_indent = (int)(min(max(con_notify_indent, 0.0f), 0.5f) * con.vidWidth);
-    for (i = con.current - j + 1; i <= con.current; i++) {
-        if (i < 0)
-            continue;
+    /* (online49; online47 review N2) the newest j lines that are to show, found
+       over the last CON_TIMES lines: a line printed with Con_SkipNotify (ET's own
+       console text: its game draws it) has time 0 and takes no slot, so a burst of
+       ET lines (a kill feed) does not push our own line (a lock refusal) away. */
+    int     show[CON_TIMES];
+    int     n = 0;
+    for (i = con.current; i >= 0 && i > con.current - CON_TIMES && n < j; i--) {
         time = con.times[i & CON_TIMES_MASK];
         if (time == 0)
             continue;
+        if (!SCR_FadeAlpha(time, con_notifytime->integer, 300))
+            break;  // (older lines are older still)
+        show[n++] = i;
+    }
+
+    v = 0;
+    con_line_indent = (int)(min(max(con_notify_indent, 0.0f), 0.5f) * con.vidWidth);
+    while (n-- > 0) {
+        i = show[n];
+        time = con.times[i & CON_TIMES_MASK];
         // alpha fade the last string left on screen
         alpha = SCR_FadeAlpha(time, con_notifytime->integer, 300);
-        if (!alpha)
-            continue;
-        if (v || i != con.current) {
+        if (v || n) {
             alpha = 1;  // don't fade
         }
 

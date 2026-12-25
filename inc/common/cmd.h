@@ -133,6 +133,7 @@ bool Cmd_FairLocked(void);
 bool Cmd_FairLockDLSSOff(void);        // online, RR on the card, DLSS off: the renderer must start again
 bool Cmd_FairLockStartDLSS(void);      // (client/refresh.c) as the renderer starts: pt_dlss to DLAA if so
 bool Cmd_FairLockOnline(void);         // the lock is on, or will be at the first map (a server to join): picture commands refused
+unsigned Cmd_FairLockFiles(void);     // online: the install's files only (common/files.c FS_SetOnlineInstall); files to read again
 bool Cmd_FairLockMapLocked(void);       // the current map's registration ran under the lock
 void Cmd_FairLockMapStart(const char *map);     // (vkpt main.c) a map's registration starts
 void Cmd_FairLockFrame(void);

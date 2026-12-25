@@ -7865,6 +7865,12 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	UBO_CVAR_LIST
 #undef UBO_CVAR_DO
 
+	// pt_mask_floor (global_ubo.h FAR WIRE AS BOLD AS THE GAME'S): online only
+	// (the fair lock on: Cmd_FairLocked), or offline with pt_mask_floor_offline 1
+	if (!Cmd_FairLocked() && cvar_pt_mask_floor_offline->integer != 1)
+		ubo->pt_mask_floor = 0.f;
+	ubo->pt_mask_floor = max(ubo->pt_mask_floor, 0.f);
+
 	// pt_sun_needs_sky (global_ubo.h): 1 is Doom 3 maps only, the ones with no
 	// hull round them; 2 every map
 	ubo->pt_sun_needs_sky = (cvar_pt_sun_needs_sky->integer >= 2

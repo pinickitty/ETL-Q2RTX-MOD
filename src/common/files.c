@@ -280,8 +280,127 @@ static bool fs_et_map_name(const char *name)
     return !Q_strncasecmp(name + 4, "/et", 3) && (!name[7] || name[7] == '/');
 }
 
-// whether a lookup of (name) leaves this path out (above)
-static bool fs_family_hidden(const searchpath_t *search, const char *name)
+/*
+ONLINE: THE INSTALL'S FILES ONLY (user's decision 2026-12-24, part of the
+always-on fair-play lock; common/cmd.c Cmd_FairLockFiles turns it on while
+Cmd_FairLockOnline says online, from the launch line's etl_connect or ET's
+network opening on). A texture, a .mat, a shader script, a model, a light
+list, a map cfg or a compiled shader (shader_vkpt/, shaders.pkz) is then read
+from the install only: what is under the basedir from the start (every pack
+there - baseq2's .pkz, etmain/legacy/<mod> pk3s and our .pkz - and the loose
+<basedir>/baseq2 itself, links into the repo in et_run), and the pk3s a
+server named that fs_et_home_mod puts on from ET's home (ET's pure check has
+them). Never the player's home folder (<homedir>/baseq2), a game folder, a
+downloaded Quake II/III pak, nor another loose folder of the install
+(<basedir>/etmain/textures/..., etmain/maps/, legacy/, baseq3/, id1/): no
+exception - the map light lists are in a pack of the install
+(etmain/q2rtx_et_lights.pkz, online47; a loose etmain/maps/et/<map>.lights is
+read offline only, above the pack, as a mapper's work in progress). Kept from
+everywhere (the player's own, not the picture): a .cfg outside maps/ (their
+q2config.cfg, autoexec.cfg - the lock refuses the picture commands and cvars
+in them), the picture prefetch's name lists (imgcache/), the shader build
+note (shader_build.txt) and the menus' map pictures, levelshots/et/<map> as
+a picture (.jpg .png .tga .pcx: what the `levelshots` command writes into the
+home; never drawn in a game - ET's own levelshots/<map>_cc command maps have
+no et/ in their names). Offline: as ever. The per-thread FS_SetInstallOnly
+(a map's cfg, Cmd_ExecMapCfg) decides by itself while it is set.
+*/
+#define FS_SEARCH_INSTALL       0x02000000  // under the basedir, on the path from the start (setup_base_paths)
+#define FS_SEARCH_INSTALL_DIR   0x04000000  // <basedir>/baseq2 itself, loose
+
+#ifdef _MSC_VER
+#define FS_THREAD_LOCAL __declspec(thread)
+#else
+#define FS_THREAD_LOCAL __thread
+#endif
+// (per thread: only the lookups of the thread that asked are limited, never a
+// texture a loader thread reads meanwhile; lock43)
+static FS_THREAD_LOCAL int fs_install_only;
+
+static bool         fs_online_install;
+static unsigned     fs_outside_reads;       // offline: files read from where online reads nothing
+static unsigned     fs_refused_reads;       // online: files left out
+static char         fs_outside_last[MAX_QPATH];
+
+// the player's own files, read from anywhere online too (above)
+static bool fs_online_kept_name(const char *name)
+{
+    if (!Q_strncasecmp(name, "imgcache/", 9) || !Q_stricmp(name, "shader_build.txt"))
+        return true;
+    // (online47, files45 F8) the menus' map pictures: levelshots/et/<map>, pictures only
+    if (!Q_strncasecmp(name, "levelshots/et/", 14)) {
+        const char *ext = COM_FileExtension(name);
+        return !Q_stricmp(ext, ".jpg") || !Q_stricmp(ext, ".png") || !Q_stricmp(ext, ".tga") || !Q_stricmp(ext, ".pcx");
+    }
+    return !Q_stricmp(COM_FileExtension(name), ".cfg") && Q_strncasecmp(name, "maps/", 5) && Q_strncasecmp(name, "maps\\", 5);
+}
+
+// whether online leaves this path out for (name): kept from the one above
+static bool fs_online_outside_k(const searchpath_t *search, bool kept)
+{
+    if (kept)
+        return false;
+    if (search->mode & FS_SEARCH_DOWNLOADED)
+        return !(search->mode & FS_SEARCH_ET);      // a server's pk3 from ET's home (fs_et_home_mod) only
+    if (!(search->mode & FS_SEARCH_INSTALL))
+        return true;                                // the home folder, a game folder
+    // an install's pack, or <basedir>/baseq2 itself; any other loose folder of the install
+    // (etmain/, legacy/, <mod>/...) not at all - its light lists too (online47: in a pack)
+    return !search->pack && !(search->mode & FS_SEARCH_INSTALL_DIR);
+}
+
+static bool fs_online_outside(const searchpath_t *search, const char *name)
+{
+    return fs_online_outside_k(search, fs_online_kept_name(name));
+}
+
+// online: (name) is in (where), outside the install - not read (the first 40 said)
+static void fs_online_refused(const char *name, const char *where)
+{
+    if (++fs_refused_reads <= 40)
+        Com_Printf("etl_fair_lock: %s in %s not read while online (the install's files only)\n", name, where);
+}
+
+// offline: (name) read from where online reads nothing
+static void fs_online_outside_read(const char *name)
+{
+    fs_outside_reads++;
+    Q_strlcpy(fs_outside_last, name, sizeof(fs_outside_last));
+}
+
+/*
+=================
+FS_SetOnlineInstall
+
+Online (common/cmd.c Cmd_FairLockFiles): the install's files only (above).
+Returns, when it changes, how many files the last state read that the new one
+would not (offline -> online: read from outside the install; online ->
+offline: left out), so that the caller can have them read again; else 0.
+=================
+*/
+unsigned FS_SetOnlineInstall(bool on)
+{
+    if (on == fs_online_install)
+        return 0;
+    fs_online_install = on;
+    const unsigned stale = on ? fs_outside_reads : fs_refused_reads;
+    if (on)
+        Com_Printf("etl_fair_lock: online - textures, materials, shader scripts, models, light lists, map cfgs and "
+                   "shaders from the game's install only (%u files read from elsewhere before%s%s)\n", stale,
+                   stale ? ", the last " : "", stale ? fs_outside_last : "");
+    else
+        Com_Printf("etl_fair_lock: offline - files from everywhere again (%u left out while online)\n", stale);
+    fs_outside_reads = fs_refused_reads = 0;
+    return stale;
+}
+
+bool FS_OnlineInstall(void)
+{
+    return fs_online_install;
+}
+
+// whether a lookup of (name) leaves this path out (above): its game family only
+static bool fs_family_hidden_only(const searchpath_t *search, const char *name)
 {
     if (search->mode & FS_SEARCH_ET) {
         if (fs_runnable_name(name))
@@ -291,6 +410,14 @@ static bool fs_family_hidden(const searchpath_t *search, const char *name)
     if (search->mode & FS_SEARCH_QUAKE3)
         return fs_et_mode;
     return false;
+}
+
+// and, online, a path outside the install (fs_online_outside): every listing and lookup
+static bool fs_family_hidden(const searchpath_t *search, const char *name)
+{
+    if (fs_family_hidden_only(search, name))
+        return true;
+    return fs_online_install && !fs_install_only && fs_online_outside(search, name);
 }
 
 /*
@@ -1665,15 +1792,7 @@ static int q1_episode_prefix(const char *name, size_t namelen, size_t *skip)
    below: <basedir>/baseq2 and the games' data beside it), less Enemy Territory's
    paks (a map or a server's pak, never one of our cfgs) and anything marked
    downloaded; the home folder's paths sit above them. */
-#ifdef _MSC_VER
-#define FS_THREAD_LOCAL __declspec(thread)
-#else
-#define FS_THREAD_LOCAL __thread
-#endif
-// (per thread: only the lookups of the thread that asked are limited, never a
-// texture a loader thread reads meanwhile; lock43)
-static FS_THREAD_LOCAL int fs_install_only;
-
+// (fs_install_only: per thread, defined up top with the online rule)
 void FS_SetInstallOnly(int where)
 {
     fs_install_only = where;
@@ -1727,6 +1846,10 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
 
     valid = PATH_NOT_CHECKED;
 
+    // ONLINE: THE INSTALL'S FILES ONLY (fs_online_outside): what the player's own
+    // copy would be is looked at, said (fs_online_refused) and left out
+    const bool kept = fs_online_kept_name(normalized);
+
 // search through the path, one element at a time
     for (search = fs_searchpaths; search; search = search->next) {
         if (file->mode & FS_PATH_MASK) {
@@ -1734,9 +1857,11 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
                 continue;
             }
         }
-        if (fs_family_hidden(search, normalized)) {
+        if (fs_family_hidden_only(search, normalized)) {
             continue;   // Enemy Territory's data or Quake III's, never both (FS_SEARCH_ET)
         }
+        const bool outside = !fs_install_only && fs_online_outside_k(search, kept);
+        const bool refused = outside && fs_online_install;
         if (fs_install_only && fs_in_install(search) != (fs_install_only == FS_IN_INSTALL)) {
             continue;   // (fair play online: a map's cfg, FS_SetInstallOnly)
         }
@@ -1774,6 +1899,12 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
                 }
                 FS_COUNT_STRCMP;
                 if (!FS_pathcmp(pak->names + entry->nameofs, normalized)) {
+                    if (refused) {
+                        fs_online_refused(normalized, pak->filename);
+                        break;
+                    }
+                    if (outside)
+                        fs_online_outside_read(normalized);
                     // found it!
                     return open_from_pack(file, pak, entry);
                 }
@@ -1798,9 +1929,17 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
                 goto fail;
             }
 
+            if (refused) {
+                if (Sys_IsFile(fullpath))
+                    fs_online_refused(normalized, search->filename);
+                continue;
+            }
             ret = open_from_disk(file, fullpath);
-            if (ret != Q_ERR(ENOENT))
+            if (ret != Q_ERR(ENOENT)) {
+                if (outside && ret >= 0)
+                    fs_online_outside_read(normalized);
                 return ret;
+            }
 
 #ifndef _WIN32
             if (valid == PATH_MIXED_CASE) {
@@ -1808,8 +1947,11 @@ static int64_t open_file_read_in(file_t *file, const char *normalized, size_t na
                 FS_COUNT_STRLWR;
                 Q_strlwr(fullpath + strlen(search->filename) + 1);
                 ret = open_from_disk(file, fullpath);
-                if (ret != Q_ERR(ENOENT))
+                if (ret != Q_ERR(ENOENT)) {
+                    if (outside && ret >= 0)
+                        fs_online_outside_read(normalized);
                     return ret;
+                }
             }
 #endif
         }
@@ -4154,9 +4296,11 @@ static void FS_Path_f(void)
             else
 #endif
                 numFilesInPAK += s->pack->num_files;
-            Com_Printf("%s (%i files)\n", s->pack->filename, s->pack->num_files);
+            Com_Printf("%s (%i files)%s\n", s->pack->filename, s->pack->num_files,
+                       fs_online_outside(s, "") ? (fs_online_install ? " [online: not read]" : " [not read online]") : "");
         } else {
-            Com_Printf("%s\n", s->filename);
+            Com_Printf("%s%s\n", s->filename,
+                       fs_online_outside(s, "") ? (fs_online_install ? " [online: not read]" : " [not read online]") : "");
         }
     }
 
@@ -5230,8 +5374,18 @@ static void setup_base_paths(void)
     // the GAME bit will be removed once gamedir is set,
     // and will be put back once gamedir is reset to basegame
     add_game_dir(FS_PATH_BASE | FS_PATH_GAME, "%s/"BASEGAME, sys_basedir->string);
+    // <basedir>/baseq2 itself, loose: the install's own folder (FS_SEARCH_INSTALL_DIR)
+    for (searchpath_t *s = fs_searchpaths; s; s = s->next) {
+        if (!s->pack && !FS_pathcmp(s->filename, fs_gamedir)) {
+            s->mode |= FS_SEARCH_INSTALL_DIR;
+            break;
+        }
+    }
     add_et_paths();     // above baseq2, and hidden until an Enemy Territory map (FS_SEARCH_ET)
     fs_base_searchpaths = fs_searchpaths;
+    // everything on the path so far is the install's (online: its files only, FS_SetOnlineInstall)
+    for (searchpath_t *s = fs_searchpaths; s; s = s->next)
+        s->mode |= FS_SEARCH_INSTALL;
 }
 
 // Sets the gamedir and path to a different directory.
@@ -5517,6 +5671,10 @@ void FS_Init(void)
     fs_doom3 = Cvar_Get("fs_doom3", "0", CVAR_ROM);
     fs_doom3_xp = Cvar_Get("fs_doom3_xp", "0", CVAR_ROM);
     fs_quake1_games = Cvar_Get("fs_quake1_games", "", CVAR_ROM);
+
+    // online from the launch line (etl_connect): the install's files only from the first read
+    // (FS_SetOnlineInstall; then common/cmd.c Cmd_FairLockFiles every frame)
+    FS_SetOnlineInstall(Cmd_FairLockOnline());
 
     // get the game cvar and start the filesystem
     fs_game = Cvar_Get("game", DEFGAME, CVAR_LATCH | CVAR_SERVERINFO);

@@ -142,6 +142,13 @@ int     FS_ETAddHomeMod(const char *referenced);
 #define FS_IN_INSTALL       1
 #define FS_OUTSIDE_INSTALL  2
 void    FS_SetInstallOnly(int where);
+// online (common/cmd.c Cmd_FairLockFiles): textures, materials, shader scripts, models, light
+// lists, map cfgs, shaders from the install only - its packs, <basedir>/baseq2 and the server's
+// pk3s from ET's home (fs_et_home_mod) - never the home folder or another loose folder; a .cfg
+// outside maps/ (the player's own) and the menus' levelshots/et pictures from anywhere. Returns, when it changes,
+// how many files the old state read that the new one would not (to be read again); else 0
+unsigned FS_SetOnlineInstall(bool on);
+bool    FS_OnlineInstall(void);
 
 #define FS_FileExistsEx(path, flags) \
     (FS_LoadFileEx(path, NULL, flags, TAG_FREE) != Q_ERR(ENOENT))

@@ -62,6 +62,17 @@ starts with '!' is ours instead (a screenshot of the frame then).
 #include "common/cpuprof.h"     // Sys_Microseconds (etl_decals_clip timing)
 #include "etl/etlengine.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <fcntl.h>
+#endif
+
 extern int      r_numentities;                          // view.c
 
 static cvar_t *etl_game;            // 1: ET's own game plays ET maps
@@ -115,6 +126,7 @@ static cvar_t *etl_2d_depth_equal;  // 1: every depthFunc equal picture cut to t
 static cvar_t *etl_2d_stages;       // 1: a 2D shader's every stage drawn (blends, tcMods, rgbGen/alphaGen) - see ALL ITS STAGES
 static cvar_t *etl_limbo_view;      // 1: a small world view (the limbo menu's objective camera) drawn in its own box - see THE LIMBO CAMERA
 static cvar_t *etl_show_parts;      // > 0: list the main view's model entities (first person, or all with 2) once, then count down
+static cvar_t *etl_model_custom_cutout;  // A MODEL WITH A SHADER OF ITS OWN: 1 = drawn when that shader is a plain cut-out (the rank on a helmet); 0 = left out
 static cvar_t *etl_model_axes;      // A MODEL'S OWN AXES: 1 = squashed/scaled axes drawn as the game gave them; 0 = angles + one scale
 static cvar_t *etl_rails;           // rail cores (railgun's crane cable), etl_add_rail; 0 = not drawn
 static cvar_t *etl_coronas;         // ET's lamp coronas over the view, as GL1 adds them; strength 0..1 (0 off) - see CORONAS
@@ -174,6 +186,7 @@ static struct {
     int                 fx_preloaded;   // ET's shader handles below this were looked at (etl_fx_preload_new)
     int                 pics_preloaded; // ... and for their 2D pictures (etl_2d_preload_new)
     int                 models_preloaded, skins_preloaded, ranks_preloaded; // ET's model, skin, shader handles below these (etl_model_preload_new)
+    int                 cutouts_preloaded;  // ET's shader handles below this looked at for the rank meshes (etl_preload_rank_meshes)
     int                 pairs_waiting;  // bodies not made yet (etl_preload_pairs)
     bool                pairs_spread;   // ... made one a frame
     char                left_map[MAX_QPATH];    // the map ET was on when ours disconnected from it (etl_follow_wait)
@@ -187,6 +200,8 @@ static struct {
     char                hold_refused[128];  // ... and the line that said so
     bool                refused_menu;   // ... and its client went to its menu: the world its scene still names is not followed
     bool                world_other;    // etl_world_match: ET's scene is of another world than ours' map, not drawn
+    bool                world_reload;   // online now: ours' map read again from the install, though ET's game is on it (CL_ETL_Frame)
+    bool                world_reload_armed; // ... once the renderer's restart has loaded it (CL_ETL_MapLoaded): the two one after the other
     int                 world_other_frames;
 
     // ET model handle -> ours, per world (0 not tried, -1 none)
@@ -387,6 +402,442 @@ bool CL_ETL_Online(void)
     return etl_connect->string[0] || etl_net_open;
 }
 
+/* THE STUCK-MAP WATCHDOG (etl_reconnect_watch; user's choice 2026-12-24 - lock43's
+   open fault, mcr_d666on_1). Rarely, when a server changes map while ET's frames
+   are held up (our renderer restarting, a long load), ET's own client stays on
+   the old map: its scene keeps drawing that world while the server and its
+   messages are on the new one (it prints the new map's objectives), so ours never
+   follows and the player is left on a map the server no longer runs. Online, the
+   server is asked for its map every etl_reconnect_poll seconds - one getinfo
+   packet to it from a socket of our own (what a server browser sends; ET's own
+   connection is not touched) - and when ET's scene shows views of another world
+   than the server's map for etl_reconnect_after seconds of frames (frames only:
+   time ours spends loading or restarting, when ET runs no frames, does not
+   count), ET's console gets "reconnect", as a player would type: ET's client
+   loads the server's map again, and ours follows it. Logged; at most 3 times for
+   a server map, a minute apart, and ETL_RW_SESSION_MAX in a session. 1 = on
+   (default); 0 = off. etl_reconnect_test <map> (testing): take the server's map
+   to be <map>; "!<map>" (testing the caps, online49): and take ET's own
+   serverinfo to name <map> too (the F3 check below then passes). Each "not
+   reconnecting" line is printed once a stuck spell (online49; online47 review N5).
+
+   WHOSE WORD (online47; files45 REVIEW F1-F3):
+   - the socket is connect()ed to the server: the kernel hands it no other
+     sender's packets; and an answer counts only if it carries the challenge this
+     socket sends (random, made with the socket; getinfo's "challenge" key);
+   - the server's address is ET's own line "<host> resolved to <ip:port>", taken
+     only while ET is in no game (its launch line's connect, or one from its menu
+     at no game). In a game such a line is ET's own only when it names the
+     address watched already (ours' "reconnect"); any other - a print shaped
+     like one, a connect from a game's menu to another server, an address that is
+     not IPv4 ([v6]:port), "Bad server address" - DROPS the address: nothing is
+     watched until ET's next connect at no game. Never the last server's map
+     held against the next server's world (F2), never another host's word (F1);
+   - before "reconnect", ET's own word too: its client's serverinfo
+     (configstring 0, from ET's "configstrings", its lines kept off the console)
+     must ALSO name another map than the world it draws. A server's answer that
+     lags, is cached or is wrong alone never reconnects (F3); ET's serverinfo
+     naming the world it draws: not reconnected, watched again from then. */
+static cvar_t *etl_reconnect_watch;
+static cvar_t *etl_reconnect_after;
+static cvar_t *etl_reconnect_poll;
+static cvar_t *etl_reconnect_test;
+
+#define ETL_RW_SESSION_MAX  6       // reconnects in a session, whatever the maps
+
+#ifdef _WIN32
+typedef SOCKET etl_sock_t;
+#define ETL_NO_SOCK INVALID_SOCKET
+#define etl_sock_close closesocket
+#else
+typedef int etl_sock_t;
+#define ETL_NO_SOCK (-1)
+#define etl_sock_close close
+#endif
+
+static struct {
+    etl_sock_t          sock;
+    char                for_addr[128];      // the server address it was made for (and connected to)
+    char                challenge[32];      // sent with each ask; an answer without it is not the server's
+    unsigned            next_poll;          // cls.realtime
+    unsigned            last_reply;
+    char                server_map[MAX_QPATH];
+    unsigned            replies;            // since server_map changed
+    char                stuck_on[MAX_QPATH];    // ET's world while the server's map was another
+    unsigned            stuck_ms;           // frame time so far that it was so
+    unsigned            stuck_replies;      // server answers seen meanwhile
+    unsigned            last_frame;
+    unsigned            last_reconnect;
+    int                 tries;
+    char                tries_map[MAX_QPATH];
+    int                 session_tries;      // ETL_RW_SESSION_MAX
+    bool                session_noted;
+    char                map_noted[MAX_QPATH];   // (N5) "3 for this map" said, for this server map
+    char                f3_noted[MAX_QPATH];    // (N5) "ET's serverinfo agrees" said in this stuck spell (server map)
+    // the server ET joined (ET's "resolved to" line, at no game)
+    char                resolved[128];
+    bool                addr_seen;          // a connect of ET's seen: resolved is its address, or "" (not known: not watched)
+    bool                et_in_game;         // ET's scene drew a world view last frame
+    // ET's own serverinfo, asked before a reconnect
+    bool                cs_wait;            // "configstrings" sent: its lines off the console
+    bool                cs_got;             // ... configstring 0 came
+    bool                cs_answered;        // the answer (cs_map, "" = none) is in
+    unsigned            cs_until;
+    char                cs_map[MAX_QPATH];
+} etl_rw = { .sock = ETL_NO_SOCK };
+
+static void etl_rw_close(void)
+{
+    if (etl_rw.sock != ETL_NO_SOCK)
+        etl_sock_close(etl_rw.sock);
+    etl_rw.sock = ETL_NO_SOCK;
+    etl_rw.for_addr[0] = 0;
+    etl_rw.server_map[0] = 0;
+    etl_rw.stuck_on[0] = 0;
+    etl_rw.stuck_ms = etl_rw.stuck_replies = etl_rw.replies = 0;
+    etl_rw.last_reply = 0;
+    etl_rw.cs_answered = false;
+    etl_rw.f3_noted[0] = 0;
+}
+
+// (info) "\key\value\key\value...": the value of (key) into (out); false if none or too long
+static bool etl_info_value(const char *info, const char *key, char *out, size_t size)
+{
+    const size_t klen = strlen(key);
+
+    while (*info == '\\') {
+        const char *k = info + 1, *ke = strchr(k, '\\');
+        if (!ke)
+            return false;
+        const char *v = ke + 1;
+        const size_t vlen = strcspn(v, "\\\n\r");
+        if ((size_t)(ke - k) == klen && !Q_strncasecmp(k, key, klen)) {
+            if (vlen >= size)
+                return false;
+            memcpy(out, v, vlen);
+            out[vlen] = 0;
+            return true;
+        }
+        info = v + vlen;
+    }
+    return false;
+}
+
+// past ET's server-time stamp at a line's start ("       0 "), if there is one
+static const char *etl_skip_stamp(const char *buf)
+{
+    const char *h = buf;
+    while (*h == ' ')
+        h++;
+    const char *d = h;
+    while (*h >= '0' && *h <= '9')
+        h++;
+    return h > d && *h == ' ' ? h + 1 : buf;
+}
+
+static void etl_rw_address(const char *addr, const char *why)
+{
+    if (!etl_rw.addr_seen || strcmp(etl_rw.resolved, addr)) {
+        if (*addr)
+            Com_Printf("etl_reconnect_watch: the server ET joins is %s (%s)\n", addr, why);
+        else
+            Com_Printf("etl_reconnect_watch: the server's map is not watched (%s): until ET's next connect at no game\n", why);
+    }
+    Q_strlcpy(etl_rw.resolved, addr, sizeof(etl_rw.resolved));
+    etl_rw.addr_seen = true;
+}
+
+// ET's console: the address of the server it joins (above). Its line "<host> resolved
+// to <addr>": a whole line, the host one word - never a chat line "<name>: <text>",
+// nor a player's name with those words in "<name> entered the game"
+static void etl_rw_print(const char *buf)
+{
+    const char *h = etl_skip_stamp(buf);
+
+    if (!strncmp(h, "Bad server address", 18)) {
+        etl_rw_address("", "ET's connect went to no address");
+        return;
+    }
+    const char *r = strstr(h, " resolved to ");
+    if (!r || r <= h)
+        return;
+    for (const char *s = h; s < r; s++)
+        if (*s == ' ' || *s == '\n')
+            return;
+    r += 13;
+    // the rest of the line one word: an address, if not a plain IPv4 one
+    const size_t w = strcspn(r, " \t\r\n");
+    if (r[w] && r[w] != '\n' && r[w] != '\r')
+        return;
+    char addr[128];
+    const size_t n = strspn(r, "0123456789.:");
+    if (!n || n != w || n >= sizeof(addr)) {
+        etl_rw_address("", "ET joins an address that is not IPv4 and port");
+        return;
+    }
+    memcpy(addr, r, n);
+    addr[n] = 0;
+    if (!etl_rw.et_in_game)
+        etl_rw_address(addr, "ET's connect at no game");
+    else if (etl_rw.addr_seen && etl_rw.resolved[0] && !strcmp(addr, etl_rw.resolved))
+        ;   // (ET's reconnect: the same server)
+    else
+        etl_rw_address("", "a connect line in a game, to another address");
+}
+
+// ET's "configstrings" (asked before a reconnect): its "<n>: <string>" lines off the
+// console (true); configstring 0, its client's serverinfo: its "mapname"
+static bool etl_rw_cs_print(const char *buf)
+{
+    if (!etl_rw.cs_wait)
+        return false;
+    const char *p = etl_skip_stamp(buf);
+    if (!strncmp(p, "Not connected to a server", 25)) {
+        etl_rw.cs_map[0] = 0;
+        etl_rw.cs_got = true;
+        return true;
+    }
+    while (*p == ' ')
+        p++;
+    const char *d = p;
+    while (*p >= '0' && *p <= '9')
+        p++;
+    if (p == d || p[0] != ':' || p[1] != ' ')
+        return false;
+    if (p - d == 1 && *d == '0' && !etl_rw.cs_got) {
+        if (!etl_info_value(p + 2, "mapname", etl_rw.cs_map, sizeof(etl_rw.cs_map)))
+            etl_rw.cs_map[0] = 0;
+        etl_rw.cs_got = true;
+    }
+    return true;
+}
+
+// a socket connected to (addr) "<ip>[:port]": true when there is one. Numbers only -
+// never a name looked up (a DNS wait in the frame): ET's own "resolved to" line gives them
+static bool etl_rw_open(const char *addr)
+{
+    if (!strcmp(etl_rw.for_addr, addr))
+        return etl_rw.sock != ETL_NO_SOCK;     // (tried once for this address)
+    etl_rw_close();
+    char host[128], port[16] = "27960";
+    Q_strlcpy(host, addr, sizeof(host));
+    char *colon = strrchr(host, ':');
+    if (colon) {
+        *colon = 0;
+        Q_strlcpy(port, colon + 1, sizeof(port));
+    }
+    Q_strlcpy(etl_rw.for_addr, addr, sizeof(etl_rw.for_addr));
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    if (getaddrinfo(host, port, &hints, &res) || !res) {
+        Com_WPrintf("etl_reconnect_watch: %s is not an IPv4 address and port: the server's map is not watched\n", addr);
+        return false;
+    }
+    etl_sock_t s = socket(res->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+    if (s != ETL_NO_SOCK) {
+#ifdef _WIN32
+        u_long on = 1;
+        ioctlsocket(s, FIONBIO, &on);
+#else
+        fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+#endif
+        // (F1) the server's packets only: the kernel drops every other sender's
+        if (connect(s, res->ai_addr, (socklen_t)res->ai_addrlen)) {
+            Com_WPrintf("etl_reconnect_watch: no socket to %s: the server's map is not watched\n", addr);
+            etl_sock_close(s);
+            s = ETL_NO_SOCK;
+        }
+    }
+    freeaddrinfo(res);
+    etl_rw.sock = s;
+    Q_snprintf(etl_rw.challenge, sizeof(etl_rw.challenge), "etlrw%08x%08x", Q_rand(), Q_rand() ^ Sys_Milliseconds());
+    return s != ETL_NO_SOCK;
+}
+
+// the server's answers: its map (getinfo's "mapname"), from answers with our challenge only
+static void etl_rw_read(void)
+{
+    char buf[2048], value[MAX_QPATH];
+    for (int i = 0; i < 8; i++) {
+        const int n = (int)recv(etl_rw.sock, buf, sizeof(buf) - 1, 0);
+        if (n <= 0)
+            return;
+        buf[n] = 0;
+        if (n < 18 || memcmp(buf, "\xff\xff\xff\xffinfoResponse\n", 17))
+            continue;
+        const char *info = buf + 17;
+        if (!etl_info_value(info, "challenge", value, sizeof(value)) || strcmp(value, etl_rw.challenge))
+            continue;   // (F1) not an answer to our ask
+        char map[MAX_QPATH];
+        if (!etl_info_value(info, "mapname", map, sizeof(map)) || !map[0])
+            continue;
+        if (Q_stricmp(map, etl_rw.server_map)) {
+            Com_Printf("etl_reconnect_watch: the server (%s) is on %s\n", etl_rw.for_addr, map);
+            Q_strlcpy(etl_rw.server_map, map, sizeof(etl_rw.server_map));
+            etl_rw.replies = 0;
+        }
+        etl_rw.replies++;
+        etl_rw.last_reply = cls.realtime;
+        if (etl_rw.stuck_on[0])
+            etl_rw.stuck_replies++;
+    }
+}
+
+static float etl_rw_clip(float v, float lo, float hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+// the world ET's scene draws ("battery"), in a view of the world (not a HUD/menu model's); "" if none
+static void etl_rw_world(const ete_scene_t *scene, char *world, size_t size)
+{
+    world[0] = 0;
+    if (!scene || !scene->world || !scene->world[0])
+        return;
+    for (int i = 0; i < scene->num_views; i++) {
+        if (scene->views[i].rdflags & ETE_RDF_NOWORLDMODEL)
+            continue;
+        const char *base = scene->world;
+        if (!Q_strncasecmp(base, "maps/", 5))
+            base += 5;
+        COM_StripExtension(world, base, size);
+        return;
+    }
+}
+
+static void etl_rw_frame(void)
+{
+    const unsigned now = cls.realtime;
+    const unsigned dt = min(now - etl_rw.last_frame, 250u);    // (a frame held up - a load, a restart - counts as a quarter second)
+    etl_rw.last_frame = now;
+
+    const ete_scene_t *scene = etl.state == ETL_RUNNING ? etl.api->scene() : NULL;
+    char world[MAX_QPATH];
+    etl_rw_world(scene, world, sizeof(world));
+    etl_rw.et_in_game = world[0] != 0;      // (etl_rw_print: an address taken at no game only)
+
+    // ET's serverinfo asked: its answer in (or none in 2 s)
+    if (etl_rw.cs_wait && (etl_rw.cs_got || (int)(now - etl_rw.cs_until) >= 0)) {
+        if (!etl_rw.cs_got)
+            etl_rw.cs_map[0] = 0;
+        etl_rw.cs_wait = false;
+        etl_rw.cs_answered = true;
+    }
+
+    if (!etl_reconnect_watch->integer || etl.state != ETL_RUNNING || !CL_ETL_Online()) {
+        if (etl_rw.sock != ETL_NO_SOCK)
+            etl_rw_close();
+        return;
+    }
+    if (!etl.active)
+        return;     // (no game: ET at its menu, ours loading - nothing asked)
+    // the server ET joined last (its own "resolved to" line at no game), else the launch line's
+    const char *addr = etl_rw.addr_seen ? etl_rw.resolved : etl_connect->string;
+    if (!*addr) {
+        if (etl_rw.sock != ETL_NO_SOCK)
+            etl_rw_close();
+        return;     // (F2: not known - never the last server's)
+    }
+    if (!etl_rw_open(addr))
+        return;
+
+    const unsigned poll = (unsigned)(etl_rw_clip(etl_reconnect_poll->value, 1.0f, 60.0f) * 1000.0f);
+    if ((int)(now - etl_rw.next_poll) >= 0) {
+        char ask[64];
+        const int len = Q_snprintf(ask, sizeof(ask), "\xff\xff\xff\xffgetinfo %s", etl_rw.challenge);
+        send(etl_rw.sock, ask, len, 0);
+        etl_rw.next_poll = now + poll;
+    }
+    etl_rw_read();
+
+    const char *test = etl_reconnect_test->string;
+    const bool test_cs = test[0] == '!';     // (testing the caps: ET's serverinfo taken to agree)
+    const char *server_map = test[0] ? test + test_cs : etl_rw.server_map;
+    // the server's word is fresh (two asks), ET draws a world, and they differ
+    const bool fresh = etl_rw.last_reply && now - etl_rw.last_reply < 2 * poll + 1000;
+    if (!fresh || !*server_map || !world[0] || !Q_stricmp(world, server_map)) {
+        if (etl_rw.stuck_on[0] && fresh && world[0])
+            Com_Printf("ET: its game is on the server's map %s again after %.1f s (etl_reconnect_watch)\n",
+                       server_map, etl_rw.stuck_ms * 0.001f);
+        etl_rw.stuck_on[0] = 0;
+        etl_rw.stuck_ms = etl_rw.stuck_replies = 0;
+        etl_rw.cs_answered = false;
+        etl_rw.f3_noted[0] = 0;
+        return;
+    }
+    if (Q_stricmp(etl_rw.stuck_on, world)) {
+        Q_strlcpy(etl_rw.stuck_on, world, sizeof(etl_rw.stuck_on));
+        etl_rw.stuck_ms = etl_rw.stuck_replies = 0;
+        etl_rw.cs_answered = false;
+        etl_rw.f3_noted[0] = 0;
+        if (etl_show->integer || etl_reconnect_test->string[0])
+            Com_Printf("ET: the server is on %s, its game still shows %s: watching (etl_reconnect_watch)\n", server_map, world);
+        return;
+    }
+    etl_rw.stuck_ms += dt;
+    const unsigned after = (unsigned)(etl_rw_clip(etl_reconnect_after->value, 5.0f, 600.0f) * 1000.0f);
+    if (etl_rw.stuck_ms < after || etl_rw.stuck_replies < 2)
+        return;
+    if (Q_stricmp(etl_rw.tries_map, server_map)) {
+        Q_strlcpy(etl_rw.tries_map, server_map, sizeof(etl_rw.tries_map));
+        etl_rw.tries = 0;
+        etl_rw.map_noted[0] = 0;
+    }
+    if (etl_rw.session_tries >= ETL_RW_SESSION_MAX) {
+        if (!etl_rw.session_noted)
+            Com_WPrintf("ET: the server is on %s but its game still shows %s: not reconnecting - %d reconnects this session already "
+                        "(etl_reconnect_watch)\n", server_map, world, etl_rw.session_tries);
+        etl_rw.session_noted = true;
+        return;
+    }
+    if (etl_rw.tries >= 3) {
+        if (Q_stricmp(etl_rw.map_noted, server_map)) {
+            Com_WPrintf("ET: the server is on %s but its game still shows %s: not reconnecting - 3 reconnects for this map "
+                        "already (etl_reconnect_watch)\n", server_map, world);
+            Q_strlcpy(etl_rw.map_noted, server_map, sizeof(etl_rw.map_noted));
+        }
+        return;
+    }
+    if (etl_rw.last_reconnect && now - etl_rw.last_reconnect < 60000)
+        return;
+    // (F3) ET's own word: its client's serverinfo
+    if (!etl_rw.cs_answered) {
+        if (!etl_rw.cs_wait) {
+            etl_rw.cs_wait = true;
+            etl_rw.cs_got = false;
+            etl_rw.cs_until = now + 2000;
+            etl.api->command("configstrings\n");
+        }
+        return;
+    }
+    etl_rw.cs_answered = false;
+    if (test_cs)
+        Q_strlcpy(etl_rw.cs_map, server_map, sizeof(etl_rw.cs_map));
+    if (!etl_rw.cs_map[0] || !Q_stricmp(etl_rw.cs_map, world)) {
+        // (N5) once a stuck spell, not every etl_reconnect_after seconds for ever
+        if (Q_stricmp(etl_rw.f3_noted, server_map)) {
+            Com_Printf("ET: the server says %s but ET's own serverinfo %s%s, the world it draws: not reconnecting; watched again "
+                       "(etl_reconnect_watch; said once while this lasts)\n", server_map,
+                       etl_rw.cs_map[0] ? "names " : "gave no map", etl_rw.cs_map[0] ? world : "");
+            Q_strlcpy(etl_rw.f3_noted, server_map, sizeof(etl_rw.f3_noted));
+        }
+        etl_rw.stuck_ms = etl_rw.stuck_replies = 0;
+        return;
+    }
+    etl_rw.tries++;
+    etl_rw.session_tries++;
+    etl_rw.last_reconnect = now;
+    Com_Printf("ET: STUCK - the server is on %s but its game still shows %s after %.1f s (ET's serverinfo: %s): reconnecting "
+               "(etl_reconnect_watch, try %d, %d this session)\n",
+               server_map, world, etl_rw.stuck_ms * 0.001f, etl_rw.cs_map, etl_rw.tries, etl_rw.session_tries);
+    etl.api->command("reconnect\n");
+    etl_rw.stuck_on[0] = 0;
+    etl_rw.stuck_ms = etl_rw.stuck_replies = 0;
+}
+
 #ifndef ETL_FAIR_LOCK_ONLINE
 #define ETL_FAIR_LOCK_ONLINE 0
 #endif
@@ -422,8 +873,18 @@ static void etl_print(const char *text)
     buf[o] = 0;
     if (etl_paks_print(buf))
         return;     // fs_et_home_mod: the answer to our question about the server's paks
+    if (etl_rw_cs_print(buf))
+        return;     // etl_reconnect_watch: ET's serverinfo, asked before a reconnect
+    /* (online47; vps45 fix 3) ET's console text in our console and log, NOT in the
+       notify lines at the screen's top: ET's own game draws what of it a player is
+       to see (its kill feed, chat, objective lines) - echoed there it came twice, in
+       the console's big letters over the HUD. Our own lines (the lock's refusals,
+       "following it", warnings) still show there. */
+    Con_SkipNotify(true);
     Com_Printf("ET: %s", buf);
+    Con_SkipNotify(false);
     etl_net_watch(buf);
+    etl_rw_print(buf);
 
     /* etl_load_hold: ET will not load the map ours asked for - its map command found
        no such file (sv_ccmds.c SV_Map_f: "Can't find map maps/<map>.bsp"), or, once its
@@ -555,7 +1016,7 @@ static void etl_clear_models(void)
     etl.numfx = 0;
     etl.fx_preloaded = 0;
     etl.pics_preloaded = 0;
-    etl.models_preloaded = etl.skins_preloaded = etl.ranks_preloaded = 0;
+    etl.models_preloaded = etl.skins_preloaded = etl.ranks_preloaded = etl.cutouts_preloaded = 0;
     etl.pairs_waiting = 0;
     etl.pairs_spread = false;
     etl.numpics = 0;
@@ -607,6 +1068,7 @@ static void etl_stop(const char *why)
     etl.state = ETL_DEAD;
     etl.active = false;
     etl_net_open = false;
+    etl_rw_close();
 }
 
 /* THE BOTS ASKED FOR (etl_bots): Omni-Bot fills the game to its own cfg's
@@ -726,11 +1188,38 @@ static void etl_rain_push(cvar_t *self)
     etl.api->command(cmd);
 }
 
+/* ONLINE, ET STARTS IN LEGACY (online47 + online49; vps45 fix 1, online47 review N1).
+   A player's first ever online start, with an empty ET home: ET in etl_fs_game
+   (legacy_eg) finds no pk3 of that mod to take its ui from ("FS_CL_ExtractFromPakFile:
+   failed to read 'ui.mp.x86_64.so'"), and does not start at all. The same when a first
+   join was cut off (quit, link lost) after the server's first pk3 and before the one
+   holding the mod's ui: a pk3 is there, the ui is not. Stock's etl.x86_64 starts in
+   legacy on EVERY join and lets the server switch it (its systeminfo's fs_game, after
+   the download, if any). So does ours now, online, whenever etl_fs_game names another
+   mod - whatever is in <ET home>/<mod>: ET takes its own ui from the install's legacy
+   pk3, joins, downloads what is missing into <ET home>/<mod> and goes to the server's
+   mod as stock does. fs_et_home_mod keys on etl_fs_game, not ET's fs_game, so the
+   server's pk3s are drawn as before. Offline: etl_fs_game as given. */
+static const char *etl_start_game(bool online)
+{
+    const char *mod = etl_fs_game->string;
+
+    if (!online || !*mod || !Q_stricmp(mod, "legacy") || !Q_stricmp(mod, "etmain"))
+        return mod;
+    Com_Printf("ET: online: ET starts in legacy, as stock does, and the server switches it to %s (its pk3s downloaded "
+               "into %s/%s if missing)\n", mod, etl_home_path, mod);
+    return "legacy";
+}
+
+// why the engine did not start (etl_start false), for the screen online (CL_ETL_MapLoaded)
+static char etl_start_why[MAX_STRING_CHARS];
+
 static bool etl_start(const char *map)
 {
     char    path[MAX_OSPATH], omni[MAX_OSPATH];
     void    *entry;
 
+    Q_strlcpy(etl_start_why, "its engine stopped earlier in this session", sizeof(etl_start_why));
     if (etl.state == ETL_DEAD)
         return false;
 
@@ -739,6 +1228,7 @@ static bool etl_start(const char *map)
         return false;
     entry = Sys_LoadLibrary(path, ETE_GET_API_NAME, &etl.library);
     if (!entry) {
+        Q_snprintf(etl_start_why, sizeof(etl_start_why), "cannot load %s", path);
         Com_EPrintf("ET: cannot load %s\n", path);
         etl.state = ETL_DEAD;
         return false;
@@ -763,6 +1253,7 @@ static bool etl_start(const char *map)
 
     etl.api = ((ete_get_api_t)entry)(&etl_import);
     if (!etl.api) {
+        Q_snprintf(etl_start_why, sizeof(etl_start_why), "%s is not API version %d", path, ETE_API_VERSION);
         Com_EPrintf("ET: %s is not API version %d\n", path, ETE_API_VERSION);
         Sys_FreeLibrary(etl.library);
         etl.library = NULL;
@@ -787,7 +1278,8 @@ static bool etl_start(const char *map)
     const char *argv[52];
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
-    ARG3("+set", "fs_game", etl_fs_game->string);
+    const char *et_game = etl_start_game(online);
+    ARG3("+set", "fs_game", et_game);
     ARG3("+set", "s_initsound", etl_sound->integer ? "1" : "0");
     ARG3("+set", "net_enabled", online ? "1" : "0");
     char port[16];      // (argv's strings live until init below)
@@ -822,11 +1314,25 @@ static bool etl_start(const char *map)
     }
 
     if (online)
-        Com_Printf("ET: starting the engine (%s), joining a server\n", etl_fs_game->string);
+        Com_Printf("ET: starting the engine (%s), joining a server\n", et_game);
     else
-        Com_Printf("ET: starting the engine (%s), map %s\n", etl_fs_game->string, map);
+        Com_Printf("ET: starting the engine (%s), map %s\n", et_game, map);
     int result = etl.api->init(argc, argv);
     if (result != ETE_RUNNING) {
+        // (its first line, ET's colour codes out: the rest - "Make sure ^2ui.mp..." - stays in the console)
+        size_t n = 0;
+        for (const char *e = etl.api->error(); *e && *e != '\n' && *e != '\r' && n < sizeof(etl_start_why) - 1; e++) {
+            if (e[0] == '^' && e[1]) {
+                e++;
+                continue;
+            }
+            etl_start_why[n++] = *e;
+        }
+        while (n && etl_start_why[n - 1] == ' ')
+            n--;
+        etl_start_why[n] = 0;
+        if (!etl_start_why[0])
+            Q_strlcpy(etl_start_why, "its engine stopped while starting", sizeof(etl_start_why));
         Com_EPrintf("ET: the engine did not start: %s\n", etl.api->error());
         etl.state = ETL_DEAD;
         return false;
@@ -889,6 +1395,11 @@ void CL_ETL_MapLoaded(void)
 
     etl_clear_models();
     etl.active = false;
+    // (online now, files from the install: the renderer has restarted; ours' map is read again next, etl_follow_world)
+    if (etl.world_reload_armed) {
+        etl.world_reload_armed = false;
+        etl.world_reload = true;
+    }
     /* (clip35) etl_decals_clip's grid of the world's faces made with the map (in its load), not at the map's
        first mark - that frame took 14-44 ms longer (glass33's review). Turned on later in play: at the next mark */
     if (etl_decals_clip->integer > 0 && cl.bsp && cl.bsp->q3 && cl.bsp->et)
@@ -926,9 +1437,23 @@ void CL_ETL_MapLoaded(void)
     etl.following[0] = 0;
     etl.hold_old_world = -1;
     etl.refused_menu = false;
-    if (etl.state == ETL_OFF) {
-        if (!etl_start(name))
+    if (etl.state == ETL_OFF || (etl.state == ETL_DEAD && etl_connect->string[0])) {
+        if (!etl_start(name)) {
+            /* ONLINE AND ET DID NOT START (online47; vps45 fix 2): ours played the
+               map on as a Quake II level - a Quake II gun on the ET map, no word of
+               why, the server never joined. Now the reason on the screen (client
+               main.c CL_MapLoadFailed: the console down, the box in the middle) and
+               ours back at no game; never that level. Offline: as before. */
+            if (etl_connect->string[0]) {
+                char map_name[MAX_QPATH + 8], why[MAX_STRING_CHARS + 128];
+                Q_snprintf(map_name, sizeof(map_name), "et/%s", name);
+                Q_snprintf(why, sizeof(why), "Enemy Territory did not start (%s), so %s is not joined", etl_start_why,
+                           etl_connect->string);
+                CL_MapLoadFailed(map_name, why, true);
+                Com_Error(ERR_DROP, "ET did not start: %s", etl_start_why);
+            }
             return;
+        }
     } else if (etl.state == ETL_RUNNING) {
         // (online the server says the map: ours follows it, etl_follow_world)
         if (Q_stricmp(name, etl.map) && !etl_connect->string[0]) {
@@ -1097,8 +1622,11 @@ static void etl_follow_world(void)
             Com_Printf("ET: its game is off %s after %u ms (now %s)\n", etl.stale_world, cls.realtime - etl.stale_since, name);
         etl.stale_world[0] = 0;
     }
-    if (!Q_stricmp(name, etl.map))
+    if (!Q_stricmp(name, etl.map) && !etl.world_reload)
         return;
+    if (etl.world_reload)
+        Com_Printf("ET: our map et/%s loaded again, from the install's files (online)\n", name);
+    etl.world_reload = false;
     Com_Printf("ET: its game went to %s: following it\n", name);
     Q_strlcpy(etl.following, name, sizeof(etl.following));
     etl.following_since = cls.realtime;
@@ -1121,16 +1649,35 @@ void CL_ETL_Frame(void)
        online during a map ours loaded offline - that world is loaded once more, under
        the lock, so what was read at its load is the default too. Offline nothing changes. */
     cvar_player_depth = 0;  // (no cvar is being set here: common/cvar.c)
+    /* ONLINE: THE INSTALL'S FILES ONLY (user 2026-12-24; common/files.c
+       FS_SetOnlineInstall). Gone online during a session that had read files from
+       outside the install (a texture, a script... in the home folder): what they
+       made is read again - the shader scripts (Q3Shader_Forget), every map's file
+       (BSP_Forget) and ours' map with it (etl.world_reload: followed again though
+       ET's game is on it), and the renderer's pictures, materials, models and
+       shaders (vid_restart). A session with none read pays nothing. */
+    const unsigned stale = Cmd_FairLockFiles();
+    bool restart = false;
+    if (stale && FS_OnlineInstall()) {
+        Com_Printf("etl_fair_lock: %u files were read from outside the install before going online: the shader scripts, "
+                   "the map and the renderer's files are read again from the install\n", stale);
+        Q3Shader_Forget();
+        BSP_Forget();
+        etl.world_reload_armed = etl.map[0] != 0;
+        Cbuf_AddText(&cmd_buffer, "vid_restart\n");
+        restart = true;
+    }
     if (!etl_fair_lock_wanted()) {
         Cmd_FairLock(false);
     } else if (CL_ETL_Active() && !Cmd_FairLocked()) {
         Cmd_FairLock(true);
-        if (!Cmd_FairLockMapLocked()) {
+        if (!Cmd_FairLockMapLocked() && !restart) {
             Com_Printf("etl_fair_lock: online during a map loaded offline - loading it again under the lock\n");
             Cbuf_AddText(&cmd_buffer, "vid_restart\n");
         }
     }
     Cmd_FairLockFrame();
+    etl_rw_frame();
 
     if (!CL_ETL_Active())
         return;
@@ -1769,9 +2316,63 @@ static void etl_list_parts(const ete_scene_t *scene, const ete_view_t *view)
     Cvar_SetInteger(etl_show_parts, etl_show_parts->integer > 2 ? etl_show_parts->integer - 1 : 0, FROM_CODE);
 }
 
+/* A MODEL ET DRAWS WITH A SHADER OF ITS OWN (etl_model_custom_cutout;
+   review_day/fixes/look47, 2026-12-25). The game can draw a model with one
+   shader over all of it (refEntity_t customShader): a player's RANK on his
+   helmet or cap is that - cg_players.c CG_Player, ACC_RANK: the rank mesh
+   (models/players/temperate/common/rank_helmet.md3, rank_cap.md3) on the head's
+   tag_mouth with customShader rankicons[rank][team][1] =
+   models/players/temperate/common/arank<n> (Allied) / xrank<n> (Axis):
+   polygonoffset, one stage, map rank<n>.tga, alphaFunc GE128, rgbGen
+   lightingDiffuse. Every such model was left out here, so no player in the
+   world wore his rank (vps45 review: three of three close views; stock shows
+   it - information the other players have). 1 = such a model is drawn when
+   its shader is a plain cut-out (one opaque, alpha-tested colour stage, not
+   blended: what a rank is), as a model of its own whose every surface takes
+   that shader (R_ETSkinnedModel "*<shader>"; the renderer lifts a
+   polygonoffset one a hair off what it lies on: vkpt models.c A MODEL DRAWN
+   WHOLE WITH A DECAL'S SHADER). Blended ones (the game's shells and glows
+   over a model) stay left out. 0 = all left out, as before. It shows what
+   stock shows, so it is on everywhere (held at 1 online). */
+static qhandle_t etl_custom_model_for(int model, const char *model_name, int shader, const char *shader_name)
+{
+    if (!etl_model_custom_cutout->integer || !shader_name || !shader_name[0] || !model_name || !model_name[0] ||
+        model <= 0 || shader <= 0)
+        return 0;
+    for (int i = 0; i < etl.numskinned; i++)
+        if (etl.skinned[i].model == model && etl.skinned[i].skin == -shader)
+            return etl.skinned[i].handle;
+    qhandle_t h = 0;
+    const q3shader_t *sh = Q3Shader_Find(shader_name);
+    if (sh && sh->alpha_test && !sh->translucent && !sh->no_draw && !sh->sky && !sh->portal && sh->diffuse_stage >= 0) {
+        char skin[MAX_QPATH + 1], alias[MAX_QPATH];
+        if (Q_concat(skin, sizeof(skin), "*", shader_name) < sizeof(skin) &&
+            R_ETSkinnedModel(model_name, skin, alias, sizeof(alias)))
+            h = etl_register_drawn(alias);
+    }
+    if (etl.numskinned < ETL_SKINNED_CACHE) {
+        etl.skinned[etl.numskinned].model = model;
+        etl.skinned[etl.numskinned].skin = -shader;
+        etl.skinned[etl.numskinned].handle = h;
+        etl.numskinned++;
+    }
+    if (etl_show->integer > 1)
+        Com_Printf("ET: model %s (%d) with its own shader %s (%d) -> %s\n", model_name, model, shader_name,
+                   shader, h ? "drawn (a cut-out)" : "left out");
+    return h;
+}
+
+static qhandle_t etl_custom_model(const ete_entity_t *e)
+{
+    if (e->model_type != ETE_MODEL_MD3 && e->model_type != ETE_MODEL_MDC)
+        return 0;
+    return etl_custom_model_for(e->model, e->model_name, e->custom_shader, e->shader_name);
+}
+
 static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int index)
 {
     entity_t ent;
+    qhandle_t custom = 0;
 
     if (e->type != ETE_ENT_MODEL) {
         if (e->type >= 0 && e->type <= ETE_ENT_PORTAL)
@@ -1780,7 +2381,7 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
             etl.skipped_other++;
         return;
     }
-    if (e->custom_shader > 0) {
+    if (e->custom_shader > 0 && !(custom = etl_custom_model(e))) {
         etl.skipped_shader++;
         return;
     }
@@ -1823,7 +2424,7 @@ static void etl_add_entity(const ete_scene_t *scene, const ete_entity_t *e, int 
     }
 
     memset(&ent, 0, sizeof(ent));
-    ent.model = etl_model(e);
+    ent.model = custom ? custom : etl_model(e);
     if (!ent.model) {
         etl.skipped_load++;
         return;
@@ -4806,6 +5407,32 @@ static int etl_preload_pairs(int num_models, int num_skins)
     return made;
 }
 
+static bool etl_is_rank_shader(const char *name)
+{
+    return name && !Q_strncasecmp(name, "models/players/", 15) &&
+           (Q_stristr(name, "/common/arank") || Q_stristr(name, "/common/xrank"));
+}
+
+// every rank mesh (models/players/temperate/common/rank_*.md3) with every rank
+// shader registered since the last call, made into etl_custom_model_for's cache
+static int etl_preload_rank_meshes(int num_models, int num_shaders)
+{
+    int made = 0;
+    if (etl_model_custom_cutout && etl_model_custom_cutout->integer)
+        for (int h = etl.cutouts_preloaded; h < num_shaders; h++) {
+            const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
+            if (!etl_is_rank_shader(name))
+                continue;
+            for (int m = 1; m < num_models; m++) {
+                const char *mesh = etl.api->asset_name(ETE_ASSET_MODEL, m);
+                if (mesh && Q_stristr(mesh, "players/temperate/common/rank_") && !Q_stricmp(COM_FileExtension(mesh), ".md3"))
+                    made += etl_custom_model_for(m, mesh, h, name) != 0;
+            }
+        }
+    etl.cutouts_preloaded = num_shaders;
+    return made;
+}
+
 static void etl_model_preload_new(void)
 {
     const int level = etl_model_preload ? etl_model_preload->integer : 0;
@@ -4820,6 +5447,7 @@ static void etl_model_preload_new(void)
     etl.models_preloaded = max(etl.models_preloaded, 1);    // 0 is the renderer's default
     etl.skins_preloaded = max(etl.skins_preloaded, 1);
     etl.ranks_preloaded = max(etl.ranks_preloaded, 1);
+    etl.cutouts_preloaded = max(etl.cutouts_preloaded, 1);
     if (etl.pairs_waiting && level >= 2 && R_ETMDMPoseKnown()) {
         const uint64_t t0 = Sys_Microseconds();
         const int n = etl_preload_pairs(num_models, num_skins);
@@ -4827,7 +5455,7 @@ static void etl_model_preload_new(void)
             Com_Printf("ET: bodies ahead of time: %d made, %.1f ms, %d still to make\n", n, (Sys_Microseconds() - t0) / 1000.0, etl.pairs_waiting);
     }
     if (num_models <= etl.models_preloaded && num_skins <= etl.skins_preloaded &&
-        (!ranks || num_shaders <= etl.ranks_preloaded))
+        (!ranks || num_shaders <= etl.ranks_preloaded) && num_shaders <= etl.cutouts_preloaded)
         return;
 
     const uint64_t t0 = Sys_Microseconds();
@@ -4855,12 +5483,17 @@ static void etl_model_preload_new(void)
     // the models ET draws with a skin of its own choosing, made now into etl_model's cache
     const int bodies = level >= 2 ? etl_preload_pairs(num_models, num_skins) : 0;
     const uint64_t t3 = Sys_Microseconds();
+    /* the rank meshes worn in the world (etl_custom_model_for) with every rank
+       shader ET has: made now, whatever the HUD's switches (look49: they hung on
+       etl_hud_models and etl_hud_models_blend). Made at first sight they work
+       too (vkpt textures.c THE MASK OF AN IMAGE ALREADY UPLOADED); here they cost
+       no frame. */
+    const int rank_meshes = etl_preload_rank_meshes(num_models, num_shaders);
     if (ranks) {
         const bool mips = etl_hud_models_rank && etl_hud_models_rank->integer > 0;
         for (int h = etl.ranks_preloaded; h < num_shaders; h++) {
             const char *name = etl.api->asset_name(ETE_ASSET_SHADER, h);
-            if (!name || Q_strncasecmp(name, "models/players/", 15) ||
-                (!Q_stristr(name, "/common/arank") && !Q_stristr(name, "/common/xrank")))
+            if (!etl_is_rank_shader(name))
                 continue;
             bool alpha_test;
             if (etl_hud_model_skin(h, name, mips, &alpha_test) > 0)
@@ -4868,6 +5501,8 @@ static void etl_model_preload_new(void)
         }
         etl.ranks_preloaded = num_shaders;
     }
+    if (etl_show->integer && rank_meshes)
+        Com_Printf("ET: %d rank meshes ahead of time\n", rank_meshes);
     if (etl_show->integer && (models_looked || skins || bodies || rank_pics))
         Com_Printf("ET: models ahead of time (etl_model_preload %d): models %d..%d, %d looked at, %d registered, %.1f ms; "
                    "skins %d..%d, %d read, %d textures, %.1f ms; %d bodies, %.1f ms; %d rank pictures; %.1f ms in all\n",
@@ -6097,6 +6732,10 @@ void CL_ETL_Init(void)
     etl_fair_lock = Cvar_Get("etl_fair_lock", "0", 0);
     Cmd_SetFairLockQuery(etl_fair_lock_wanted);
     etl_connect = Cvar_Get("etl_connect", "", 0);
+    etl_reconnect_watch = Cvar_Get("etl_reconnect_watch", "1", 0);
+    etl_reconnect_after = Cvar_Get("etl_reconnect_after", "20", 0);
+    etl_reconnect_poll = Cvar_Get("etl_reconnect_poll", "5", 0);
+    etl_reconnect_test = Cvar_Get("etl_reconnect_test", "", 0);
     etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
     etl_net_port = Cvar_Get("etl_net_port", "0", 0);
     etl_script_after_game = Cvar_Get("etl_script_after_game", "0", 0);
@@ -6161,6 +6800,7 @@ void CL_ETL_Init(void)
     etl_coronas_numbers = Cvar_Get("etl_coronas_numbers", "0", 0);
     etl_rails = Cvar_Get("etl_rails", "1", 0);
     etl_model_axes = Cvar_Get("etl_model_axes", "0", 0);
+    etl_model_custom_cutout = Cvar_Get("etl_model_custom_cutout", "1", 0);
     etl_show_parts = Cvar_Get("etl_show_parts", "0", 0);
     etl_sound = Cvar_Get("etl_sound", "1", 0);
     etl_rain_width = Cvar_Get("etl_rain_width", "2", 0);

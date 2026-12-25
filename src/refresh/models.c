@@ -627,6 +627,9 @@ static int et_skinned_index(const char *name)
     return n >= 0 && n < et_num_skinned ? n : -1;
 }
 
+/* (skin) "*<shader>": not a .skin file but ET's customShader - the whole
+   model drawn with that one shader (vkpt models.c md3_sibling_skin; client/etl.c
+   etl_model_custom_cutout: the rank on a helmet). */
 bool R_ETSkinnedModel(const char *model, const char *skin, char *out, size_t size)
 {
     char sibling[MAX_QPATH];

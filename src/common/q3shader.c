@@ -553,6 +553,24 @@ static void free_shader(q3shader_t *s)
     Z_Free(s);
 }
 
+/* (online: the install's files only, common/files.c FS_SetOnlineInstall) the
+   scripts read again at the next Q3Shader_Load: what was indexed and parsed is
+   let go of WITHOUT being freed - the renderer, the collision map and the lamps
+   may still hold a parsed shader until their next load. Once per change of the
+   file rule, a few MB. */
+void Q3Shader_Forget(void)
+{
+    if (!q3_loaded)
+        return;
+    for (int i = 0; i < Q3S_HASH_SIZE; i++)
+        q3_hash[i] = NULL;
+    q3_files = NULL;
+    q3_max_files = 0;
+    q3_num_files = 0;
+    q3_num_shaders = 0;
+    q3_loaded = false;
+}
+
 void Q3Shader_Shutdown(void)
 {
     for (int i = 0; i < Q3S_HASH_SIZE; i++) {

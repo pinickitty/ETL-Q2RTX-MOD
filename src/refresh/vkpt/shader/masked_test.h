@@ -167,6 +167,68 @@ float q3_foliage_fade(Triangle triangle, vec2 bary)
 	return (fade < threshold) ? 0.0 : max(fade, 0.0);
 }
 
+/* THE FLOOR (pt_mask_floor, global_ubo.h FAR WIRE AS BOLD AS THE GAME'S;
+   review_day/fixes/look49, 2026-12-25). A full-detail ("nomipmaps") cut-out -
+   fueldump's barbed wire (textures/alpha/barb_wire), oasis' and goldrush's
+   cables (props_sd/wires, wires01), the fences - drawn by the game with one
+   sample per pixel: where its wire is thinner than a pixel, a pixel is either
+   all wire or none, bold dark dots along it. Ours samples it at a new place
+   each frame and DLSS / Ray Reconstruction average those into a pale grey
+   line, fainter than the game's (fixes/look47: 5-12% less cover on fueldump's
+   wire at 800-1500 units, 17-25% on oasis' cables), and a player behind it is
+   easier to see. So, while online, a hole within half the floor's width of
+   wire counts as wire: a line is at least pt_mask_floor display pixels wide.
+   Only where a texel is smaller than a pixel: close up nothing changes. The
+   footprint along each of the texture's axes apart (a strip's picture is
+   stretched along it; measured as one, its fine side would be underrated).
+   NOT for geometry thinner than a pixel: a ray that misses the face never
+   gets here (oasis' cables, props_sd/wires01 - 5-unit strips - did not change
+   with the floor at all, look49). Taps on a grid
+   over the floor's box, at most 5 x 5, a texel apart up to two texels out,
+   then sparser (a tap then takes any wire within a texel). Read
+   from the camera's distance to the hit, for every ray, so a wire is the
+   same wire to the eye, its shadow and the fog. */
+bool pt_mask_floor_hit(Triangle triangle, vec2 bary, uint mask_texture, vec2 tex_coord)
+{
+	// texels per world unit along the texture's own two axes, on the triangle:
+	// a cable is a long thin strip, its picture stretched along it and fine
+	// across it - the floor widens it across
+	const vec3 e1 = triangle.positions[1] - triangle.positions[0];
+	const vec3 e2 = triangle.positions[2] - triangle.positions[0];
+	const vec2 d1 = triangle.tex_coords[1] - triangle.tex_coords[0];
+	const vec2 d2 = triangle.tex_coords[2] - triangle.tex_coords[0];
+	const float g11 = dot(e1, e1), g12 = dot(e1, e2), g22 = dot(e2, e2);
+	const float det = g11 * g22 - g12 * g12;
+	if (det <= 1e-8)
+		return false;
+	// the gradient of u (and of v) in the triangle's plane: g . e1 = d1, g . e2 = d2
+	const vec2 au = vec2(g22 * d1.x - g12 * d2.x, g11 * d2.x - g12 * d1.x) / det;
+	const vec2 av = vec2(g22 * d1.y - g12 * d2.y, g11 * d2.y - g12 * d1.y) / det;
+	const vec2 size = vec2(global_textureSize(mask_texture, 0));
+	const vec2 per_unit = vec2(length(au.x * e1 + au.y * e2), length(av.x * e1 + av.y * e2)) * size;
+	const vec3 hit = triangle.positions * vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+	const float dist = length(hit - global_ubo.cam_pos.xyz);
+	// one DISPLAY pixel's height there (the game's pixel; P[1][1] = 1 / tan(half the vertical fov))
+	const float pixel = dist * 2.0 / (max(abs(global_ubo.P[1][1]), 1e-3) * float(max(global_ubo.unscaled_height, 1)));
+	// texels out each way along each axis, to make the floor's width
+	const vec2 r = min(0.5 * (global_ubo.pt_mask_floor * pixel * per_unit - 1.0), vec2(4.0));
+	if (max(r.x, r.y) <= 0.05)
+		return false;
+	const vec2 rr = max(r, vec2(0.0));
+	const ivec2 n = clamp(ivec2(ceil(2.0 * rr)) + 1, ivec2(1), ivec2(5));
+	const vec2 step = vec2(n.x > 1 ? 2.0 * rr.x / float(n.x - 1) : 0.0, n.y > 1 ? 2.0 * rr.y / float(n.y - 1) : 0.0);
+	const float level = max(step.x, step.y) <= 1.0 ? 0.5 : 0.02;
+	const vec2 texel = 1.0 / size;
+	for (int i = 0; i < n.x; i++)
+		for (int j = 0; j < n.y; j++)
+		{
+			const vec2 o = vec2(n.x > 1 ? -rr.x + step.x * float(i) : 0.0, n.y > 1 ? -rr.y + step.y * float(j) : 0.0);
+			if (global_textureLod(mask_texture, tex_coord + o * texel, 0).x >= level)
+				return true;
+		}
+	return false;
+}
+
 bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint instanceCustomIndex, vec2 bary)
 {
 	int model_index;
@@ -262,7 +324,8 @@ bool pt_logic_masked(int primitiveID, int instanceID, int geometryIndex, uint in
 	   half, so it cannot thin. The same mip, the same place (the mask is a
 	   copy of the picture). A picture with no alpha reads 1: then the tuft
 	   stays whole to a fade of a half and goes there. */
-	if (mask_value.x < 0.5)
+	if (mask_value.x < 0.5 && !(full_detail && global_ubo.pt_mask_floor > 0.0
+		&& pt_mask_floor_hit(triangle, bary, minfo.mask_texture, tex_coord)))
 		return false;
 	if (foliage_fade < 1.0 && minfo.base_texture != 0u)
 		return global_textureLod(minfo.base_texture, tex_coord, mask_lod).a * foliage_fade >= 0.5;

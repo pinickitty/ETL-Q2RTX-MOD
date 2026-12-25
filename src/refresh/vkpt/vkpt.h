@@ -569,6 +569,9 @@ typedef struct {
 	// the backend holds this model's buffer (Vulkan's `buffer`, or the D3D12
 	// backend's own) - what the shared code reads instead of a Vulkan handle
 	bool present;
+	// the model has no triangles: nothing to upload for this registration
+	// (vkpt_model_vbo_action keeps it as it keeps a present one; fixes/vbguard49)
+	bool empty;
 } model_vbo_t;
 
 typedef struct

@@ -6772,6 +6772,8 @@ void MAT_Print(pbr_material_t const * mat)
 	PRINT_TEXTURE("texture_normals", filename_normals, image_normals);
 	PRINT_TEXTURE("texture_emissive", filename_emissive, image_emissive);
 	PRINT_TEXTURE("texture_mask", filename_mask, image_mask);
+	if (mat->image_mask && mat->mask_full_detail)
+		Com_Printf("        (read at full detail at any distance: a \"nomipmaps\" cut-out; pt_mask_floor online)\n");
 	PRINT_TEXTURE("texture_roughness", filename_roughness, image_roughness);
 	PRINT_TEXTURE("texture_metallic", filename_metallic, image_metallic);
 	PRINT_TEXTURE("texture_height", filename_height, image_height);

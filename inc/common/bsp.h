@@ -543,6 +543,8 @@ typedef struct bsp_s {
 
 int BSP_Load(const char *name, bsp_t **bsp_p);
 void BSP_Free(bsp_t *bsp);
+// every map loaded so far read again from its file at its next load (common/files.c FS_SetOnlineInstall)
+void BSP_Forget(void);
 
 // bsp_q3.c: fills `bsp` (name, refcount and checksum already set, hunk not yet
 // begun) from a whole Quake III .bsp file. BSP_Load calls it for IBSP 46 and

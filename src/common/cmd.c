@@ -2195,6 +2195,7 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "etl_script*", LOCK_FREE },
     { "etl_sound", LOCK_FREE },
     { "etl_close_limbo", LOCK_FREE },
+    { "etl_reconnect*", LOCK_FREE },        // (the stuck-map watchdog: client/etl.c etl_reconnect_watch; no picture)
     // (etl_fxlog, etl_fxlog_all, etl_dlights_log - every effect quad and dynamic light
     // of the frame printed - are held: "etl_*" below; lock43)
     { "etl_rain*", LOCK_FREE },             // (our added rain; none = stock's picture)
@@ -2662,6 +2663,19 @@ bool Cmd_FairLockOnline(void)
 #else
     return Cvar_VariableInteger("etl_fair_lock") > 0;
 #endif
+}
+
+/* ONLINE: THE INSTALL'S FILES ONLY (user 2026-12-24; common/files.c
+   FS_SetOnlineInstall): while Cmd_FairLockOnline says online - the lock's own
+   test, so from the launch line's etl_connect, or ET's network once open, to the
+   end of the session, as the picture commands - the file system reads the
+   install's textures, materials, shader scripts, models, light lists, map cfgs
+   and shaders only. Every frame (client/etl.c CL_ETL_Frame) and at the file
+   system's start. Returns, when it changes, how many files read before came from
+   where the new state reads nothing (the caller has them read again); else 0. */
+unsigned Cmd_FairLockFiles(void)
+{
+    return FS_SetOnlineInstall(Cmd_FairLockOnline());
 }
 
 // "fairlock_list [-a] [prefix]": what the lock does with each cvar (held / free / kept / range), default and value

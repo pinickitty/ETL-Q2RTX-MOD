@@ -1196,6 +1196,20 @@ static void BSP_List_f(void)
     Com_Printf("Total resident: %zu\n", bytes);
 }
 
+/* (online: the install's files only, common/files.c FS_SetOnlineInstall) every
+   map loaded so far is read again from its file at its next load: off the cache
+   list (BSP_Find), kept alive by whoever holds it until its BSP_Free. */
+static LIST_DECL(bsp_forgotten);
+
+void BSP_Forget(void)
+{
+    while (!LIST_EMPTY(&bsp_cache)) {
+        bsp_t *bsp = LIST_FIRST(bsp_t, &bsp_cache, entry);
+        List_Remove(&bsp->entry);
+        List_Append(&bsp_forgotten, &bsp->entry);
+    }
+}
+
 static bsp_t *BSP_Find(const char *name)
 {
     bsp_t *bsp;

@@ -47,6 +47,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "format/iqm.h"
 #include "common/d3model.h"
 #include "common/d3material.h"
+#include "common/q3shader.h"
 #include <assert.h>
 
 #if MAX_ALIAS_VERTS > TESS_MAX_VERTICES
@@ -1081,6 +1082,9 @@ fail:
 
 #if USE_MD3
 
+// (A MODEL DRAWN WHOLE WITH A DECAL'S SHADER, MOD_LoadMD3Mesh)
+#define MD3_DECAL_LIFT  0.15f
+
 #define TAB_SIN(x) qvk.sintab[(x) & 255]
 #define TAB_COS(x) qvk.sintab[((x) + 64) & 255]
 
@@ -1103,6 +1107,14 @@ static bool md3_sibling_skin(const char *model_name, const char *surface, char *
 
 	// a model ET's own game asked for with a skin (client/etl.c): that skin
 	const char *et_skin = MOD_ETSkinFile(model_name);
+	/* ... or with a shader of its own for the whole model (ET's customShader,
+	   "*<shader>": refresh/models.c R_ETSkinnedModel): every surface takes it */
+	if (et_skin && et_skin[0] == '*') {
+		if (!et_skin[1] || strlen(et_skin + 1) >= out_size)
+			return false;
+		Q_strlcpy(out, et_skin + 1, out_size);
+		return true;
+	}
 	if (et_skin)
 		Q_strlcpy(path, et_skin, sizeof(path));
 	else if (COM_StripExtension(path, model_name, sizeof(path)) >= sizeof(path) - 5)
@@ -1283,6 +1295,24 @@ static int MOD_LoadMD3Mesh(model_t *model, maliasmesh_t *mesh,
 		}
 	}
 
+	/* A MODEL DRAWN WHOLE WITH A DECAL'S SHADER (client/etl.c, etl_model_custom_cutout).
+	   ET's rank on a player's helmet is a mesh lying ON the helmet
+	   (models/players/temperate/common/rank_helmet.md3: every corner within 0.03
+	   units of one of the helmet's) drawn with customShader arank<n> / xrank<n>,
+	   whose "polygonoffset" lets GL1's depth test put it in front. A ray finds the
+	   two faces at the same distance and takes either. So such a model is lifted
+	   off what it lies on: each corner out along its normal by
+	   MD3_DECAL_LIFT units (a tenth of a hair at a player's size; invisible as
+	   a gap, enough for the ray to meet the rank first). */
+	{
+		const char *et_skin = MOD_ETSkinFile(model->name);
+		const q3shader_t *decal = (et_skin && et_skin[0] == '*') ? Q3Shader_Find(et_skin + 1) : NULL;
+		if (decal && decal->polygon_offset) {
+			vec3_t *v = mesh->positions, *n = mesh->normals;
+			for (int k = 0; k < header.num_frames * header.num_verts; k++, v++, n++)
+				VectorMA(*v, MD3_DECAL_LIFT, *n, *v);
+		}
+	}
 
 	// load all triangle indices
 	src_idx = (uint32_t *)(rawdata + header.ofs_indexes);

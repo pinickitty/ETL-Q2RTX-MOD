@@ -1318,6 +1318,48 @@ says no pixel passes - console/under in q3dm0, whose alpha is 0 all over, so
 Quake III never drew it.
 =================
 */
+/* THE MASK OF AN IMAGE ALREADY UPLOADED (review_day/fixes/look49, 2026-12-25).
+   A mask is a copy of its image's pixels, and those are freed once the image
+   is uploaded at the next frame's start. A cut-out first asked for later - ET's
+   rank mesh first seen in a game (client/etl.c etl_custom_model_for) with
+   etl_model_preload 0, after a shader remap, or with the custom cut-outs
+   turned on in a running map - had no mask and drew as a dark square with the
+   rank in it (fixes/look47 b3). So the image's own file is read again for its
+   pixels: an image whose pixels are gone gets a copy for the mask with the
+   file's pixels; NULL if it cannot be read. */
+static image_t *clone_for_mask(image_t *image, const char *mask_name)
+{
+	if (image->pix_data)
+		return IMG_Clone(image, mask_name);
+	if (!image->filepath[0])
+		return NULL;
+
+	image_t pixels;
+	memset(&pixels, 0, sizeof(pixels));
+	if (load_img(image->filepath, &pixels) != Q_ERR_SUCCESS || !pixels.pix_data)
+		return NULL;
+	if (pixels.upload_width <= 0 || pixels.upload_height <= 0)
+	{
+		Z_Free(pixels.pix_data);
+		return NULL;
+	}
+
+	image_t *mask = IMG_Clone(image, mask_name);   // (no pixels to copy)
+	if (mask == R_NOTEXTURE)
+	{
+		Z_Free(pixels.pix_data);
+		return NULL;
+	}
+	mask->pix_data = pixels.pix_data;
+	mask->width = pixels.width;
+	mask->height = pixels.height;
+	mask->upload_width = pixels.upload_width;
+	mask->upload_height = pixels.upload_height;
+	mask->processing_complete = false;
+	image_loading_dirty_flag = 1;   // uploaded at the next frame's start
+	return mask;
+}
+
 image_t *vkpt_alpha_mask_texture(image_t *image, int func)
 {
 	if (!image || image == R_NOTEXTURE)
@@ -1344,11 +1386,8 @@ image_t *vkpt_alpha_mask_texture(image_t *image, int func)
 		return prev_image;
 	}
 
-	if (!image->pix_data)
-		return NULL;
-
-	image_t *mask = IMG_Clone(image, mask_name);
-	if (mask == R_NOTEXTURE || !mask->pix_data)
+	image_t *mask = clone_for_mask(image, mask_name);
+	if (!mask || mask == R_NOTEXTURE || !mask->pix_data)
 		return NULL;
 	mask->flags |= IF_CUTOUT_MASK;
 
