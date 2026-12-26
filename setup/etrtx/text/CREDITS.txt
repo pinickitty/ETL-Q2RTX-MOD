@@ -1,0 +1,48 @@
+ETL-RTX credits
+===============
+
+Engine and programs
+  Quake II RTX               NVIDIA Corporation (GPL v2), based on Quake II (id Software), Q2PRO (Andrey Nazarov),
+                             Q2VKPT (Christoph Schied) and others: licences/q2rtx/notice.txt.
+                             https://github.com/NVIDIA/Q2RTX
+  ET: Legacy 2.86.2          the ET: Legacy team (GPL v3), https://www.etlegacy.com - its engine is etlengine/etlengine.*
+                             (built by this project from ET: Legacy's tag v2.86.2), its own mod is legacy/ (fetched from
+                             etlegacy.com's official package by the installer).
+  Wolfenstein: Enemy Territory   Splash Damage and id Software. The game data (pak0-2.pk3) is theirs; the installer
+                             copies it from your own install or downloads it from ET: Legacy's mirror
+                             (mirror.etlegacy.com), under ET's own licence.
+  Omni-Bot 0.93              the Omni-Bot team, as ET: Legacy 2.86.2 ships it (etlengine/etlhome/omni-bot).
+  NVIDIA DLSS                NVIDIA Corporation (the DLSS runtime files beside the program): licences/nvidia-dlss/.
+  NVIDIA Quake II RTX media  q2rtx_media.pkz and blue_noise.pkz, NVIDIA's, unchanged from NVIDIA's Quake II RTX 1.7.0
+                             release (downloaded from https://github.com/NVIDIA/Q2RTX/releases/tag/v1.7.0).
+  eG (legacy_eg)             the eG mod (online play; your ET downloads it from the eG server you join).
+  This port                  the ETL-Q2RTX-MOD project, https://github.com/pinickitty/ETL-Q2RTX-MOD
+
+Maps (each pack is its maker's file, unchanged, with its own readme inside the .pk3)
+  ET: Legacy remakes by Cedric 'kemon' Easton and the ET: Legacy asset team (Kemon agreed to this free release):
+    etl_adlernest    Adlernest, original by DerSaidin
+    etl_base         Base, from RTCW, and Brewdog by crumbs
+    etl_beach        Beach Invasion, original by Nerve Software
+    etl_bergen       Bergen, original by Detoeni and the Wolf Project
+    etl_braundorf    Braundorf, original by Brevik
+    etl_frostbite    Frostbite, original by Moonkey
+    etl_ice          Ice, original by id Software
+    etl_sp_delivery  Special Delivery: original by Apple & GW, TE version by jump3r, eiM & Snake, overhaul by Aciz
+    etl_supply       Supply Depot, original by ginc
+    etl_warbell      Warbell, original by McNite
+  Community maps:
+    bremen_final     Bremen by DerSaidin (Andrew Browne), reworked by Sid & Etch
+    caen2            Caen 2 (the maker is not named in the pack)
+    erdenberg_ga     Erdenberg Greater Access v6 by Pimm
+    et_mor           Marrakech Streets by Fix; et_mor_palms.pk3 holds four palm pictures from Fix's et_mor_pro
+    et_village       Village (the maker is not named in the pack)
+    pirates          Pirates Final by FireFly (lamp model by Detoeni)
+    raid_final       Raid by Magic
+    venice           Venice by Kevin "chavo one" Ferree (music and sounds mostly by Sonic)
+  The makers' own pages, where their readmes name one, are in etrtx_manifest.json ("pages") and INSTALL.md.
+  Free of charge; any maker who objects is taken out at once.
+
+Textures
+  etmain/q2rtx_et_2x.pkz and q2rtx_et_media.pkz hold sharpened (2x) copies of ET's and the maps' own pictures and surface
+  maps made from them; q2rtx_et_lights.pkz the per-map light lists. ET's licence (section 2 "Permitted New Creations")
+  allows free mods that include ET's textures, for use only with ET.

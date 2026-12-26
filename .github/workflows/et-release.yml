@@ -1,0 +1,320 @@
+name: ET release (downloaders)
+
+# THE RELEASE OF THE ENEMY TERRITORY WORK (branch etl_001). Pushing a tag that
+# starts with etrtx-v builds both downloader installers and publishes them as
+# a GitHub Release:
+#
+#     git tag etrtx-v0.1.0 && git push origin etrtx-v0.1.0
+#
+#   ETL-RTX-<v>-windows-x64-setup.exe     NSIS setup: programs, launchers,
+#                                         licences; it downloads the data
+#   ETL-RTX-<v>-linux-x86_64.tar.gz       programs, launchers, licences and
+#                                         install.sh, which downloads the data
+#   SHA256SUMS.txt                        (<v> = the tag without etrtx-)
+#
+# NO DATA FILE IS IN THE RELEASE: no pak0-2 (id Software's), no NVIDIA media,
+# no maps, no texture packs. The installers fetch each of them from the source
+# named in setup/etrtx/etrtx_manifest.json and check its sha256 (INSTALL.md).
+# The tag pattern is not v*, so release.yml (Quake II RTX's own release)
+# does not run for it.
+
+on:
+  push:
+    tags:
+      - 'etrtx-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: et-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DLSS_REF: v310.9.16
+
+jobs:
+  win-game:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+
+    - name: Checkout NVIDIA DLSS SDK
+      uses: actions/checkout@v4
+      with:
+        repository: NVIDIA/DLSS
+        ref: ${{ env.DLSS_REF }}
+        path: DLSS_SDK
+
+    - name: Configure
+      env:
+        DLSS_SDK2_PATH: ${{ github.workspace }}/DLSS_SDK
+      run: cmake -S . -B build-x64 -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release -DCONFIG_BUILD_GLSLANG=ON -DCONFIG_D3D12_RENDERER=OFF -DCONFIG_ETL_FAIR_LOCK=ON
+
+    - name: Build
+      env:
+        DLSS_SDK2_PATH: ${{ github.workspace }}/DLSS_SDK
+      run: cmake --build build-x64 --config Release --parallel
+
+    - name: Check what was made
+      shell: bash
+      run: |
+        grep -q '^CONFIG_ETL_FAIR_LOCK:BOOL=ON' build-x64/CMakeCache.txt || { echo "fair lock not ON"; exit 1; }
+        missing=0
+        for f in q2rtx.exe q2rtxded.exe baseq2/gamex86_64.dll baseq2/shaders.pkz baseq2/shader_vkpt/compositing.comp.spv baseq2/maps/et.cfg; do
+          if [ -s "$f" ]; then echo "ok   $f ($(du -h "$f" | cut -f1))"; else echo "MISSING $f"; missing=1; fi
+        done
+        exit $missing
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: win-game
+        retention-days: 3
+        if-no-files-found: error
+        path: |
+          q2rtx.exe
+          q2rtxded.exe
+          baseq2/
+          license.txt
+          notice.txt
+
+  win-engine:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: mod
+
+    - name: Checkout ET Legacy 2.86.2
+      uses: actions/checkout@v4
+      with:
+        repository: etlegacy/etlegacy
+        ref: v2.86.2
+        submodules: true
+        path: etlegacy
+
+    - name: Configure
+      shell: bash
+      run: |
+        W="$(pwd -W)"
+        cmake -S etlegacy -B build-etlengine -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PROJECT_INCLUDE=$W/mod/src/etl/etlengine.cmake"
+
+    - name: Build
+      run: cmake --build build-etlengine --config RelWithDebInfo --target etlengine
+
+    - name: Collect
+      shell: bash
+      run: |
+        f=$(find build-etlengine mod -name etlengine.dll | head -1)
+        [ -n "$f" ] || { echo "MISSING etlengine.dll"; exit 1; }
+        mkdir -p out/etlengine
+        cp "$f" out/etlengine/
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: win-engine
+        retention-days: 3
+        if-no-files-found: error
+        path: out/
+
+  win-setup:
+    needs: [ win-game, win-engine ]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Checkout NVIDIA DLSS SDK
+      uses: actions/checkout@v4
+      with:
+        repository: NVIDIA/DLSS
+        ref: ${{ env.DLSS_REF }}
+        path: DLSS_SDK
+
+    - name: Checkout ET Legacy 2.86.2 (licence texts)
+      uses: actions/checkout@v4
+      with:
+        repository: etlegacy/etlegacy
+        ref: v2.86.2
+        path: etlegacy
+        sparse-checkout: |
+          COPYING.txt
+          misc/wininstaller
+        sparse-checkout-cone-mode: false
+
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: win-*
+        merge-multiple: true
+        path: art
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: NSIS
+      shell: bash
+      run: |
+        m="/c/Program Files (x86)/NSIS/makensis.exe"
+        [ -x "$m" ] || choco install nsis -y --no-progress
+        [ -x "$m" ] || { echo "no makensis"; exit 1; }
+        "$m" -VERSION
+
+    - name: Make the setup
+      shell: bash
+      run: |
+        SRC="$(pwd)" ART="$(pwd)/art" ETLSRC="$(pwd)/etlegacy" DLSS="$(pwd)/DLSS_SDK" VERSION="${GITHUB_REF_NAME#etrtx-}" \
+        OUT="$(pwd)/out" PYTHON=python MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe" \
+          bash setup/etrtx/make_windows_setup.sh
+
+    # The same setup code with a small made-up data set served on 127.0.0.1: downloads with Windows' curl.exe (a 404
+    # first, then the second URL), a .tar.gz and a .zip unpacked with Windows' tar.exe, sha256 checks. Informative:
+    # it does not stop the release.
+    - name: Self-test of the setup's download and unpack steps
+      continue-on-error: true
+      shell: bash
+      run: |
+        T="$(cygpath -m "$RUNNER_TEMP")/st"
+        python setup/etrtx/tools/selftest.py make "$T" 8765
+        (cd "$T/srv" && python -m http.server 8765 --bind 127.0.0.1 > "$T/http.log" 2>&1 &)
+        sleep 3
+        SRC="$(pwd)" ART="$(pwd)/art" ETLSRC="$(pwd)/etlegacy" DLSS="$(pwd)/DLSS_SDK" VERSION=selftest OUT="$T/out" \
+        MANIFEST="$T/manifest.json" PYTHON=python MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe" \
+          bash setup/etrtx/make_windows_setup.sh
+        # no MSYS path conversion for the setup's own options (/S, /D=)
+        MSYS2_ARG_CONV_EXCL='*' "$T/out/ETL-RTX-selftest-windows-x64-setup.exe" /S "/D=$(cygpath -w "$T/inst")"
+        echo "setup exit code $?"
+        python setup/etrtx/tools/selftest.py check "$T/inst" "$T/manifest.json" windows
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: setup-windows
+        retention-days: 3
+        if-no-files-found: error
+        path: out/*.exe
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: debian:trixie
+    steps:
+    - name: Build tools
+      run: |
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          ca-certificates git curl unzip file build-essential cmake ninja-build pkg-config python3 nasm autoconf automake libtool \
+          m4 patch perl binutils libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libxss-dev \
+          libxfixes-dev libxrender-dev libxkbcommon-dev libwayland-dev wayland-protocols libasound2-dev libpulse-dev \
+          libdbus-1-dev libudev-dev libgl-dev libegl-dev libglu1-mesa-dev libopengl-dev libvulkan-dev zlib1g-dev libssl-dev
+        git config --global --add safe.directory '*'
+
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+
+    - name: Checkout NVIDIA DLSS SDK
+      uses: actions/checkout@v4
+      with:
+        repository: NVIDIA/DLSS
+        ref: ${{ env.DLSS_REF }}
+        path: DLSS_SDK
+
+    - name: Checkout ET Legacy 2.86.2
+      uses: actions/checkout@v4
+      with:
+        repository: etlegacy/etlegacy
+        ref: v2.86.2
+        submodules: true
+        path: etlegacy
+
+    - name: Build q2rtx
+      env:
+        DLSS_SDK2_PATH: ${{ github.workspace }}/DLSS_SDK
+      run: |
+        cmake -G Ninja -S . -B build-q2rtx -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCONFIG_ETL_FAIR_LOCK=ON -DCONFIG_USE_DLSS=ON \
+          -DCONFIG_VKPT_RENDERER=ON -DCONFIG_GL_RENDERER=ON -DCONFIG_SOFT_RENDERER=ON -DCONFIG_USE_CURL=ON \
+          -DCONFIG_BUILD_GLSLANG=ON -DCONFIG_D3D12_RENDERER=OFF -DCONFIG_LINUX_PACKAGING_SUPPORT=OFF
+        grep -q '^CONFIG_ETL_FAIR_LOCK:BOOL=ON' build-q2rtx/CMakeCache.txt
+        ninja -C build-q2rtx
+        ls -la q2rtx baseq2/gamex86_64.so baseq2/shaders.pkz
+
+    - name: Build etlengine
+      run: |
+        cmake -G Ninja -S etlegacy -B build-etl -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          "-DCMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/src/etl/etlengine.cmake"
+        ninja -C build-etl etlengine
+        find build-etl etlengine -name etlengine.so -printf '%p %s\n'
+
+    - name: Pack
+      run: |
+        ENGINE=$(find build-etl etlengine -name etlengine.so | head -1)
+        echo "highest glibc symbol: $(objdump -T q2rtx "$ENGINE" baseq2/gamex86_64.so | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+        SRC="$GITHUB_WORKSPACE" ENGINE="$GITHUB_WORKSPACE/$ENGINE" ETLSRC="$GITHUB_WORKSPACE/etlegacy" \
+        DLSS="$GITHUB_WORKSPACE/DLSS_SDK" VERSION="${GITHUB_REF_NAME#etrtx-}" OUT="$GITHUB_WORKSPACE/out" \
+          bash setup/etrtx/make_linux_pack.sh
+
+    - name: Self-test of install.sh (made-up data on 127.0.0.1)
+      continue-on-error: true
+      run: |
+        T="$RUNNER_TEMP/st"
+        python3 setup/etrtx/tools/selftest.py make "$T" 8765
+        (cd "$T/srv" && python3 -m http.server 8765 --bind 127.0.0.1 > "$T/http.log" 2>&1 &)
+        sleep 3
+        mkdir -p "$T/inst" && cp setup/etrtx/linux/install.sh "$T/inst/"
+        python3 setup/etrtx/tools/manifest_export.py "$T/manifest.json" tsv linux > "$T/inst/etrtx_files.tsv"
+        "$T/inst/install.sh" --yes
+        python3 setup/etrtx/tools/selftest.py check "$T/inst" "$T/manifest.json" linux
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pack-linux
+        retention-days: 3
+        if-no-files-found: error
+        path: out/*.tar.gz
+
+  release:
+    needs: [ win-setup, linux ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: setup-windows
+        path: dist
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: pack-linux
+        path: dist
+
+    - name: Sums and notes
+      run: |
+        cd dist
+        sha256sum -- * > SHA256SUMS.txt
+        cat SHA256SUMS.txt
+        {
+          echo "ETL-RTX ${GITHUB_REF_NAME}: Wolfenstein: Enemy Territory (ET: Legacy 2.86.2) drawn by the Quake II RTX path tracer."
+          echo
+          echo "Needs an NVIDIA RTX graphics card. Windows 10/11 x64: run the setup. Linux x86_64 (glibc 2.38+): unpack the .tar.gz and run ./install.sh."
+          echo
+          echo "These downloads hold programs only. The installers fetch the game data (about 3.6 GB) from its own sources and check every file's sha256:"
+          echo "ET's pak0-2 (your ET install, or mirror.etlegacy.com), NVIDIA's Quake II RTX 1.7.0 media (NVIDIA's GitHub release),"
+          echo "ET: Legacy 2.86.2's mod and Omni-Bot (etlegacy.com), and the project's texture packs and 19 maps (the project's server)."
+          echo
+          echo "Requirements, sources, licences, credits, manual install and troubleshooting: [INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/INSTALL.md)."
+          echo "Built from commit ${GITHUB_SHA}."
+        } > ../notes.md
+
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "ETL-RTX $GITHUB_REF_NAME" \
+          --notes-file notes.md --verify-tag

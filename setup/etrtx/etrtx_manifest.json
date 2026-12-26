@@ -1,0 +1,654 @@
+{
+ "schema": "etrtx-manifest/1",
+ "title": "ETL-RTX: every data file the game needs, where it comes from, and how to check it",
+ "updated": "2026-12-26",
+ "about": "None of these files is in git or in a GitHub release. The installers download them from the sources below and check each file's sha256 (path = relative to the install folder). A file with \"archive\" is one member of that archive: the installer downloads the archive, checks the archive's sha256, extracts the member and checks the member's sha256. \"et_install\": the file may also be copied from an ET or ET: Legacy install on the same PC. Not in any build: capuzzo, italyfp3, stiglitz, teuthonia (test maps).",
+ "mirror": "http://185.250.36.194/etrtx/",
+ "totals": {
+  "linux": {
+   "bytes": 3603114008,
+   "files": 29,
+   "trees": 1
+  },
+  "windows": {
+   "bytes": 3594918232,
+   "files": 29,
+   "trees": 1
+  }
+ },
+ "archives": [
+  {
+   "id": "q2rtx-1.7.0-linux",
+   "file": "q2rtx-1.7.0-linux.tar.gz",
+   "format": "tar.gz",
+   "size": 1041845763,
+   "sha256": "7309ad2f2d062275c651a5c0fc0552427682215a8099472e4778cb61517290f3",
+   "sha256_note": "computed by streaming the asset once on 2026-12-26 (NVIDIA publishes no checksum for it)",
+   "urls": [
+    "https://github.com/NVIDIA/Q2RTX/releases/download/v1.7.0/q2rtx-1.7.0-linux.tar.gz"
+   ],
+   "page": "https://github.com/NVIDIA/Q2RTX/releases/tag/v1.7.0",
+   "resume": true,
+   "used_for": "NVIDIA's Quake II RTX 1.7.0 media (q2rtx_media.pkz, blue_noise.pkz), on Windows and Linux alike",
+   "licence": "Quake II RTX: GPL v2 code; the media packs are NVIDIA's free Quake II RTX release data (its notice.txt)"
+  },
+  {
+   "id": "etlegacy-2.86.2-linux",
+   "file": "etlegacy-v2.86.2-x86_64.tar.gz",
+   "format": "tar.gz",
+   "size": 92464590,
+   "sha256": "7f0d5aa3f630cbe6574592d1f41b2feb5542c5e7decada30f84251b3f8908018",
+   "md5": "be9f55b08ef2c9528f3c93f445338e66",
+   "sha256_note": "MD5 and SHA-256 as published on etlegacy.com/download",
+   "urls": [
+    "https://www.etlegacy.com/download/file/785"
+   ],
+   "page": "https://www.etlegacy.com/download",
+   "resume": false,
+   "os": [
+    "linux"
+   ],
+   "used_for": "ET: Legacy 2.86.2's own mod (legacy_v2.86.2.pk3, qagame) and Omni-Bot 0.93, Linux",
+   "licence": "GPL v3 (ET: Legacy); Omni-Bot under its own terms (omni-bot/README.txt)"
+  },
+  {
+   "id": "etlegacy-2.86.2-win64",
+   "file": "etlegacy-v2.86.2-x64.zip",
+   "format": "zip",
+   "size": 71818852,
+   "sha256": "b516a01af3da376a7ec355b7c9a72675ad7cf1e06f08d3b5b2453e0250d7cf79",
+   "md5": "67d978ad7a798c2c25f19e7e683bdc1d",
+   "sha256_note": "MD5 and SHA-256 as published on etlegacy.com/download",
+   "urls": [
+    "https://www.etlegacy.com/download/file/793"
+   ],
+   "page": "https://www.etlegacy.com/download",
+   "resume": false,
+   "os": [
+    "windows"
+   ],
+   "used_for": "ET: Legacy 2.86.2's own mod (legacy_v2.86.2.pk3, qagame_mp_x64.dll) and Omni-Bot 0.93, Windows",
+   "licence": "GPL v3 (ET: Legacy); Omni-Bot under its own terms (omni-bot/README.txt)"
+  }
+ ],
+ "files": [
+  {
+   "path": "etmain/pak0.pk3",
+   "size": 228138631,
+   "sha256": "712966b20e06523fe81419516500e499c86b2b4fec823856ddbd333fcb3d26e5",
+   "md5": "9558347f477bfbdc65b06768ce2e31d1",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "et-data",
+   "et_install": true,
+   "urls": [
+    "https://mirror.etlegacy.com/etmain/pak0.pk3"
+   ],
+   "page": "https://mirror.etlegacy.com/etmain/",
+   "md5_note": "the MD5 ET: Legacy's own installer checks (cmake/NSIS.template.in)",
+   "licence": "Wolfenstein: Enemy Territory licence (EULA): free to play, not for sale; id Software / Splash Damage",
+   "credit": "id Software, Splash Damage (Wolfenstein: Enemy Territory 2.60b)"
+  },
+  {
+   "path": "etmain/pak1.pk3",
+   "size": 51616,
+   "sha256": "5610fd749024405b4425a7ce6397e58187b941d22092ef11d4844b427df53e5d",
+   "md5": "2502d531f5505d920ee1129baf392925",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "et-data",
+   "et_install": true,
+   "urls": [
+    "https://mirror.etlegacy.com/etmain/pak1.pk3"
+   ],
+   "page": "https://mirror.etlegacy.com/etmain/",
+   "md5_note": "the MD5 ET: Legacy's own installer checks (cmake/NSIS.template.in)",
+   "licence": "Wolfenstein: Enemy Territory licence (EULA): free to play, not for sale; id Software / Splash Damage",
+   "credit": "id Software, Splash Damage (Wolfenstein: Enemy Territory 2.60b)"
+  },
+  {
+   "path": "etmain/pak2.pk3",
+   "size": 89910,
+   "sha256": "a48ab749a1a12ab4d9137286b1f23d642c29da59845b2bafc8f64e052cf06f3e",
+   "md5": "256da2aa10c43728f36515ddad1aa582",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "et-data",
+   "et_install": true,
+   "urls": [
+    "https://mirror.etlegacy.com/etmain/pak2.pk3"
+   ],
+   "page": "https://mirror.etlegacy.com/etmain/",
+   "md5_note": "the MD5 ET: Legacy's own installer checks (cmake/NSIS.template.in)",
+   "licence": "Wolfenstein: Enemy Territory licence (EULA): free to play, not for sale; id Software / Splash Damage",
+   "credit": "id Software, Splash Damage (Wolfenstein: Enemy Territory 2.60b)"
+  },
+  {
+   "path": "baseq2/q2rtx_media.pkz",
+   "size": 906922790,
+   "sha256": "27d103354fb56edf9cc6d3d44a4cf860ec28d637e0d0aa4ca36cbbd0df12b18f",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "q2rtx-media",
+   "archive": "q2rtx-1.7.0-linux",
+   "member": "q2rtx/baseq2/q2rtx_media.pkz",
+   "member_note": "byte-identical to the archive member (sha256 of the member, 2026-12-26)",
+   "licence": "NVIDIA Quake II RTX 1.7.0 release data, unchanged",
+   "credit": "NVIDIA Corporation (Quake II RTX)"
+  },
+  {
+   "path": "baseq2/blue_noise.pkz",
+   "size": 100832224,
+   "sha256": "fc2ffdae1c9af625f093b9a863f93de3714e9dd651e75f94e1375d9d4575c065",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "q2rtx-media",
+   "archive": "q2rtx-1.7.0-linux",
+   "member": "q2rtx/baseq2/blue_noise.pkz",
+   "member_note": "byte-identical to the archive member (sha256 of the member, 2026-12-26)",
+   "licence": "NVIDIA Quake II RTX 1.7.0 release data, unchanged",
+   "credit": "NVIDIA Corporation (Quake II RTX)"
+  },
+  {
+   "path": "legacy/legacy_v2.86.2.pk3",
+   "size": 34337984,
+   "sha256": "5cf7dceefa33a0551e401c9ea6a4dc6baaa15d641ac37a182b11cdeab26f9e46",
+   "os": [
+    "linux"
+   ],
+   "group": "etlegacy",
+   "archive": "etlegacy-2.86.2-linux",
+   "member": "etlegacy-v2.86.2-x86_64/legacy/legacy_v2.86.2.pk3",
+   "licence": "GPL v3",
+   "credit": "the ET: Legacy team"
+  },
+  {
+   "path": "legacy/legacy_v2.86.2.pk3",
+   "size": 34337984,
+   "sha256": "5cf7dceefa33a0551e401c9ea6a4dc6baaa15d641ac37a182b11cdeab26f9e46",
+   "os": [
+    "windows"
+   ],
+   "group": "etlegacy",
+   "archive": "etlegacy-2.86.2-win64",
+   "member": "etlegacy-v2.86.2-x64/legacy/legacy_v2.86.2.pk3",
+   "licence": "GPL v3",
+   "credit": "the ET: Legacy team"
+  },
+  {
+   "path": "legacy/qagame.mp.x86_64.so",
+   "size": 10821824,
+   "sha256": "1453b1616a0687530b6a2cafde3bb4dcd1c4acc8f701053341ad0a2e385c9b05",
+   "os": [
+    "linux"
+   ],
+   "group": "etlegacy",
+   "archive": "etlegacy-2.86.2-linux",
+   "member": "etlegacy-v2.86.2-x86_64/legacy/qagame.mp.x86_64.so",
+   "licence": "GPL v3",
+   "credit": "the ET: Legacy team"
+  },
+  {
+   "path": "legacy/qagame_mp_x64.dll",
+   "size": 2626048,
+   "sha256": "03e33b65edbe4e69c96ef6f24eb983450a30e015b54f80118d31d4c457264e03",
+   "os": [
+    "windows"
+   ],
+   "group": "etlegacy",
+   "archive": "etlegacy-2.86.2-win64",
+   "member": "etlegacy-v2.86.2-x64/legacy/qagame_mp_x64.dll",
+   "licence": "GPL v3",
+   "credit": "the ET: Legacy team"
+  },
+  {
+   "path": "etmain/q2rtx_et_media.pkz",
+   "size": 855590015,
+   "sha256": "d298bbe4765f2b4fa9ba9e93a1197506004aada8db334a668fdda10d0bdae12a",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "etrtx-pack",
+   "urls": [
+    "http://185.250.36.194/etrtx/q2rtx_et_media.pkz"
+   ],
+   "contents": "surface (normal/roughness/emission) maps for ET and the maps",
+   "licence": "This project's pack: sharpened (2x) copies of ET's and the maps' pictures, surface maps made from them, light lists. ET's pictures under the ET licence section 2 \"Permitted New Creations\" (free, only with ET).",
+   "credit": "ETL-Q2RTX-MOD project (made from ET's and the map makers' own pictures)"
+  },
+  {
+   "path": "etmain/q2rtx_et_2x.pkz",
+   "size": 917500672,
+   "sha256": "c27e1f99323640e05be592d80d85f4173e1ef9f3ab853678d7ef44c033e1c632",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "etrtx-pack",
+   "urls": [
+    "http://185.250.36.194/etrtx/q2rtx_et_2x.pkz"
+   ],
+   "contents": "sharpened 2x copies of ET's and the maps' pictures",
+   "licence": "This project's pack: sharpened (2x) copies of ET's and the maps' pictures, surface maps made from them, light lists. ET's pictures under the ET licence section 2 \"Permitted New Creations\" (free, only with ET).",
+   "credit": "ETL-Q2RTX-MOD project (made from ET's and the map makers' own pictures)"
+  },
+  {
+   "path": "etmain/q2rtx_et_lights.pkz",
+   "size": 49088,
+   "sha256": "ebcfbcb2f64d48940efed962ccca083ffffede8fbf277914feeddf185bcefef5",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "etrtx-pack",
+   "urls": [
+    "http://185.250.36.194/etrtx/q2rtx_et_lights.pkz"
+   ],
+   "contents": "per-map light lists",
+   "licence": "This project's pack: sharpened (2x) copies of ET's and the maps' pictures, surface maps made from them, light lists. ET's pictures under the ET licence section 2 \"Permitted New Creations\" (free, only with ET).",
+   "credit": "ETL-Q2RTX-MOD project (made from ET's and the map makers' own pictures)"
+  },
+  {
+   "path": "etmain/etl_adlernest_v4.pk3",
+   "size": 24116732,
+   "sha256": "a4a11f53f10acc67f75886713172c6556b01b27bb1d3ae5957d2293c24a8918c",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_adlernest_v4.pk3"
+   ],
+   "title": "Adlernest (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by DerSaidin",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_base_v3.pk3",
+   "size": 31678651,
+   "sha256": "96b4f2e27d98456ce38c98b9ff2e1ed15954b72c371e1dc670057af1e9788c51",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_base_v3.pk3"
+   ],
+   "title": "Base (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); from RTCW's Base and Brewdog by crumbs",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_beach_v2.pk3",
+   "size": 23070679,
+   "sha256": "ae2444f4d0fc4624ae99b7589d60b3413a73253c48b204f92bb33fc2a0c759ec",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_beach_v2.pk3"
+   ],
+   "title": "Beach Invasion (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Nerve Software",
+   "pages": [
+    "https://www.etlegacy.com"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_bergen_v9.pk3",
+   "size": 36117389,
+   "sha256": "edc0ffda30322e0bbbac9b69e304a22763eec27bd86dbb8551dba51824e1a180",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_bergen_v9.pk3"
+   ],
+   "title": "Bergen (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Detoeni and the Wolf Project",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_braundorf_v2.pk3",
+   "size": 36392429,
+   "sha256": "09a97f51231b48b172e0e233901776c1a534e22d69745f1c474475c8ed759e6a",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_braundorf_v2.pk3"
+   ],
+   "title": "Braundorf (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Brevik",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_frostbite_v18.pk3",
+   "size": 18754671,
+   "sha256": "f7485c8e920962d3f2328ae7386a45b26afbd92d39769480b511e2cc9f458149",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_frostbite_v18.pk3"
+   ],
+   "title": "Frostbite (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Moonkey",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_ice_v12.pk3",
+   "size": 29023904,
+   "sha256": "f678b70aca0b488c6671c1b5b02e7f1e4d313a65814937595bd8f28df66c700d",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_ice_v12.pk3"
+   ],
+   "title": "Ice (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by id Software",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_special_delivery_v5.pk3",
+   "size": 42315809,
+   "sha256": "c66ba559872976b85b0e291158b2dbb2dff3bbb438c2cb69c534a6ab63b46e62",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_special_delivery_v5.pk3"
+   ],
+   "title": "Special Delivery (ET: Legacy)",
+   "credit": "overhaul by Aciz; original by Apple & GW, TE version by jump3r, eiM & Snake",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_supply_depot_v14.pk3",
+   "size": 30001061,
+   "sha256": "143a89866eacfeed7267514b086a5e21f6f424c9b8d933c7af843b5875224616",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_supply_depot_v14.pk3"
+   ],
+   "title": "Supply Depot (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by ginc",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/etl_warbell_v3.pk3",
+   "size": 71328896,
+   "sha256": "27af7d99c3ec92a70f9d1edd804984712fd483c687acd4b612df65c3447c67aa",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/etl_warbell_v3.pk3"
+   ],
+   "title": "Warbell (ET: Legacy remake)",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by McNite",
+   "pages": [
+    "https://www.etlegacy.com",
+    "https://github.com/realkemon"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/bremen_final_fix.pk3",
+   "size": 6926478,
+   "sha256": "23383b1763d3a87e92c5646eb704db82c2f96ecebc26fc9cca6f0c9e48e0b212",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/bremen_final_fix.pk3"
+   ],
+   "title": "Bremen (final, fix)",
+   "credit": "DerSaidin (Andrew Browne), reworked by Sid & Etch",
+   "pages": [
+    "http://www.adversus.com.au/"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/caen2_fixed.pk3",
+   "size": 6504516,
+   "sha256": "0f774ad56f23051c88cb9758835b4b710d2195269a224cd1abe3c0480a78b198",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/caen2_fixed.pk3"
+   ],
+   "title": "Caen 2 (fixed)",
+   "credit": "the maker is not named in the pack",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/erdenberg_ga_v6.pk3",
+   "size": 46218204,
+   "sha256": "445e4e51b9b4cf0da61388106f03b31c935f621ccc2b5d6784ea9bc90c2d8052",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/erdenberg_ga_v6.pk3"
+   ],
+   "title": "Erdenberg Greater Access v6",
+   "credit": "Pimm",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/et_mor.pk3",
+   "size": 6322439,
+   "sha256": "91f4f0b55faec4d7ede7d4298ca69a4bc1c681b17b7b7b7d14d352e3a4b6e5ab",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/et_mor.pk3"
+   ],
+   "title": "Marrakech Streets",
+   "credit": "Fix",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/et_mor_palms.pk3",
+   "size": 368184,
+   "sha256": "c9281e3249b6a2de43b575b4783e744209b7b2c3c920e4062b47053f1d15fae6",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/et_mor_palms.pk3"
+   ],
+   "title": "Marrakech Streets palms",
+   "credit": "Fix (four palm pictures from his et_mor_pro)",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/et_village.pk3",
+   "size": 4223009,
+   "sha256": "26390b145c71d535460ff4bc12bd7686d8fe1f4d711fcfb32b4dc7843e794ab9",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/et_village.pk3"
+   ],
+   "title": "Village",
+   "credit": "the maker is not named in the pack",
+   "pages": [],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/pirates.pk3",
+   "size": 9432416,
+   "sha256": "3eb36a39ba9ac074a47e8b2dd9249bccf07f1571a5195b2ce4539d6b8c56daa8",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/pirates.pk3"
+   ],
+   "title": "Pirates (final)",
+   "credit": "FireFly (lamp model by Detoeni)",
+   "pages": [
+    "http://www.wolfplayer.nl"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/raid_final.pk3",
+   "size": 27677449,
+   "sha256": "e8eb779619caa31f81742b838ec14d2d01d0ce09da5fedb0dccaac8a6c973ecc",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/raid_final.pk3"
+   ],
+   "title": "Raid (final)",
+   "credit": "Magic",
+   "pages": [
+    "http://www.magics-territory.com"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  },
+  {
+   "path": "etmain/venice.pk3",
+   "size": 20707193,
+   "sha256": "63e426d7d2abde17b6d49f076d9ed963540020fd3b2ef1d0e3b1f08a96de5c47",
+   "os": [
+    "linux",
+    "windows"
+   ],
+   "group": "map",
+   "urls": [
+    "http://185.250.36.194/etrtx/venice.pk3"
+   ],
+   "title": "Venice (final)",
+   "credit": "Kevin \"chavo one\" Ferree (music and sounds mostly by Sonic)",
+   "pages": [
+    "http://chavo-one.com"
+   ],
+   "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
+  }
+ ],
+ "trees": [
+  {
+   "path": "etlengine/etlhome/omni-bot",
+   "os": [
+    "linux"
+   ],
+   "archive": "etlegacy-2.86.2-linux",
+   "member": "etlegacy-v2.86.2-x86_64/legacy/omni-bot",
+   "files": 3192,
+   "bytes": 77599145,
+   "check": {
+    "omnibot_et.x86_64.so": "5a0f334aefa896bb55190c1078821137e9b775b6172af4c37e2333a8822cffd4"
+   },
+   "group": "etlegacy",
+   "credit": "the Omni-Bot team",
+   "licence": "Omni-Bot's own terms (README.txt in the folder)"
+  },
+  {
+   "path": "etlengine/etlhome/omni-bot",
+   "os": [
+    "windows"
+   ],
+   "archive": "etlegacy-2.86.2-win64",
+   "member": "etlegacy-v2.86.2-x64/legacy/omni-bot",
+   "files": 3192,
+   "bytes": 77599145,
+   "check": {
+    "omnibot_et_x64.dll": "250bf1324f3b282c3460e9a8a7ccdd7a919bf6fa66dee538feaa29875bf58323"
+   },
+   "group": "etlegacy",
+   "credit": "the Omni-Bot team",
+   "licence": "Omni-Bot's own terms (README.txt in the folder)"
+  }
+ ]
+}
