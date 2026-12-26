@@ -86,6 +86,7 @@ static cvar_t *etl_favorites;       // servers put in ET's own browser's Favouri
 static cvar_t *etl_password_file;   // a file whose first line is their join password: given to ET only joining one of them
 static bool etl_fav_sent;           // etl_favorites told to this engine (etl_favorites_frame)
 static cvar_t *etl_net_port;        // online: ET's client socket (0: 27990, as before; another number: that one - two games on one machine)
+static cvar_t *etl_local_server;    // 1: a local bot game's server (ET's game + Omni-Bot) in a process of its own (OUR OWN LOCAL SERVER), 0: in ours
 static cvar_t *etl_script_after_game;   // 1: etl_script's clock starts when ET's game first shows this map (its cgame is up), not at ours' start
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
 static cvar_t *etl_fair_lock;       // 1: online, every picture cvar that could show more than stock held at its default (common/cmd.c Cmd_FairLock); built with CONFIG_ETL_FAIR_LOCK: always online, this is not read
@@ -386,20 +387,845 @@ bool CL_ETL_Active(void)
     return etl.active && etl.state == ETL_RUNNING;
 }
 
+/*
+===============================================================================
+
+OUR OWN LOCAL SERVER (etl_local_server; perf43 plan A, fixes/srv45 + srv47, 2026-12-24)
+
+A local bot game (etl_game 1 with etl_bots / etl_devmap, no etl_connect) runs
+ET's server - its game code and Omni-Bot - on our main thread: ETE_Frame's
+Com_Frame runs SV_Frame every 50 ms in series with our frame (perf43: 8.6-8.9
+ms a tick at 24 bots, a longer frame 20 times a second). etl_local_server 1
+starts that server as a process of its own instead: ET: Legacy's dedicated
+server (etlded, built from the same 2.86.2 source as etlengine and installed
+beside it in <basedir>/<etl_engine_dir>), on 127.0.0.1 at a port nobody holds,
+with the same map, mod, bots, cheats (devmap), player slots and server
+settings (the seta lines of ET's etconfig.cfg in etlhome, which the engine in
+our process reads at its start), with a home of its own (etlhome_srv: its
+session and XP files) and a random join and rcon password. ET's client in our
+process joins it over 127.0.0.1, its own socket bound to 127.0.0.1.
+
+STILL A LOCAL GAME FOR FAIR PLAY: CL_ETL_Online() stays false while
+  - the server is the process we started (its pid; the binary in the
+    install), running, and the only owner of UDP 127.0.0.1:<port> (/proc);
+  - ET's client opened its socket on 127.0.0.1 only and joined nothing but
+    127.0.0.1:<port> (its "Opening IP socket" / "resolved to" lines).
+Anything else - a connect elsewhere, net_ip changed, the port shared with
+another process, the server gone and not started again - is online from then
+on (etl_net_open, fail closed, as before). Only loopback reaches either socket
+and the server lets no one in without the password: no other human can be in
+this game.
+
+Ours going to another map stops the server and starts it on that map (as
+"devmap" restarts ET's server in our process), and ET's client joins it
+again; ET's game going to its next map by itself is followed as before
+(etl_follow_world). Server items of etl_script and "etl" commands (map,
+devmap, map_restart, timelimit, g_*, sv_*, bot, kick, ...) go to it by rcon,
+each ';'-separated part on its own. Ours disconnecting or quitting stops it
+(SIGTERM, SIGKILL after 3 s); should our process die, the kernel sends it
+SIGTERM (PR_SET_PDEATHSIG). If it stops by itself it is started again on its
+map (3 times at most) and joined; if it cannot be, the game is online from
+then on (fail closed; ET's client has no server). If it cannot be started or
+verified at a game's start, the game is played in our process as before.
+
+ITS EDGES (fixes/srv47):
+  - A network client can be timed out, one in our process cannot: a long
+    stall of ours (a vid_restart with a cold shader cache, a slow load) past
+    ET's sv_timeout (60 s) dropped ET's client to its menu with our game
+    stuck. The server gets sv_timeout ETL_OWN_TIMEOUT on its command line,
+    and should ET's client still fall out (no view of its game for
+    ETL_OWN_REJOIN_MS of our frames while the server runs) it joins again
+    (at most ETL_OWN_REJOINS times a map, 30 s apart).
+  - Two games on one install: each server's settings and passwords go to a
+    file of its own (etlhome_srv/<mod>/etl_own_<our pid>_<port>.cfg, 0600,
+    "+exec" on its command line, removed when it stops; a dead game's left
+    file is removed at the next start), and its log (2) to
+    etlhome_srv/server_<port>.log. etconfig_server.cfg is not written.
+  - The player's sv_protect (rcon limited to 10 then 1 a second, the rest
+    dropped) is not copied: our rcon items must all arrive.
+
+0 (default): ET's server in our process, as before. 1: its own process.
+2: as 1, and its console kept in etlhome_srv/server_<port>.log (it names the
+players' GUIDs: for tests). Read when ET's engine starts. Linux only so far
+(Windows: CreateProcess + a kill-on-close job object, GetExtendedUdpTable
+for the port's owner - not written; there 1 warns and plays in our process;
+ETL_OWN_SERVER_OFF builds that path on Linux too, to test it).
+
+===============================================================================
+*/
+#if defined(__linux__) && !defined(ETL_OWN_SERVER_OFF)
+#define ETL_OWN_SERVER  1
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#else
+#define ETL_OWN_SERVER  0
+#endif
+
+#define ETL_OWN_NAME        "etlded"
+#define ETL_OWN_HOME        "etlhome_srv"
+#define ETL_OWN_RESTARTS    3
+#define ETL_OWN_TIMEOUT     "3600"  // s: its sv_timeout (ET's 60 s dropped ours in a long stall)
+#define ETL_OWN_REJOIN_MS   15000   // ET's client with no view of its game this long (our frames' time) AT ITS MENU: joined again
+#define ETL_OWN_REJOIN_ANY_MS 120000 // ... this long in any state (a connect that never ends): joined again
+#define ETL_OWN_REJOINS     5       // at most, a map
+#define ETL_OWN_CA_DISCONNECTED 1   // ET's connstate_t (q_shared.h): at its menu, talking to no server
+#define ETL_OWN_INFO_HEAD   "--------- Client Information ---------"     // ET's clientinfo (cl_main.c CL_Clientinfo_f)
+#define ETL_OWN_INFO_TAIL   "--------------------------------------"
+
+static struct {
+    bool        wanted;         // this engine plays local games on a server of ours (decided at its start)
+    bool        up;             // one runs, verified
+#if ETL_OWN_SERVER
+    pid_t       pid;
+#endif
+    int         port;           // its UDP port on 127.0.0.1
+    char        addr[32];       // "127.0.0.1:<port>"
+    char        map[MAX_QPATH];
+    char        password[40];   // its g_password (the token ET's client joins with)
+    char        rcon[40];
+    char        cfg[MAX_OSPATH];    // its settings file (passwords): removed when it stops
+    unsigned    check_ms;
+    int         restarts;
+    // ET's client fallen out (ITS EDGES)
+    unsigned    frame_ms, noview_ms, rejoin_ms;
+    int         rejoins;
+    // ET's client asked where it is (clientinfo; fixes/srv49 F4, F5): the answer off the console
+    bool        info_wait, info_in;     // asked; its lines coming
+    unsigned    info_ms;                // when asked
+    int         info_lines;
+    int         client_state;           // its "state: N" (-1: not known)
+    bool        client_local;           // its "Server: localhost" (a server of its own in our process)
+    bool        check_local;            // ET printed a server start: ask
+    bool        check_asked;
+} etl_own;
+
+static bool etl_net_open;
+static bool etl_own_start(const char *map);
+static void etl_own_stop(const char *why);
+
+#if ETL_OWN_SERVER
+// 32 hex digits from the kernel's random source
+static void etl_own_token(char *out, size_t size)
+{
+    unsigned char b[16];
+    ssize_t n = -1;
+    int f = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+
+    if (f >= 0) {
+        n = read(f, b, sizeof(b));
+        close(f);
+    }
+    if (n != (ssize_t)sizeof(b)) {
+        unsigned x = Sys_Milliseconds() ^ ((unsigned)getpid() * 2654435761u);
+        for (int i = 0; i < 16; i++) {
+            x = x * 1103515245u + 12345u;
+            b[i] = x >> 16;
+        }
+    }
+    out[0] = 0;
+    for (int i = 0; i < 16 && (size_t)(i * 2 + 2) < size; i++)
+        Q_snprintf(out + i * 2, size - i * 2, "%02x", b[i]);
+}
+
+// a UDP port on 127.0.0.1 that nobody holds now (the kernel's pick), 0 if none
+static int etl_own_free_port(void)
+{
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+    int port = 0, s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    if (s < 0)
+        return 0;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (!bind(s, (struct sockaddr *)&a, sizeof(a)) && !getsockname(s, (struct sockaddr *)&a, &len))
+        port = ntohs(a.sin_port);
+    close(s);
+    return port;
+}
+
+/* Who holds UDP <port>: 1 = the process <pid> alone, one of its sockets on
+   127.0.0.1; 0 = nobody yet; -1 = another process holds a socket on it (any
+   address, IPv4 or IPv6), <pid> holds any OTHER socket, or <pid> is gone.
+   The port's sockets are read first, then the process's own: a socket it
+   opens in between is seen at the next look, never taken for another's.
+   ITS ONLY SOCKET (srv45 REVIEW A5, fixes/srv47): ET's dedicated server on
+   127.0.0.1 with IPv4 only holds one socket, the game's port (srv47 s2: one
+   socket among its 31 descriptors); a program in etlded's place that also
+   reaches out (a forwarder to a real server) needs a second one - and then
+   the game is online (fail closed). */
+static int etl_own_port_owner(pid_t pid, int port)
+{
+    unsigned long on_port[16];
+    bool loopback[16];
+    int nport = 0, result;
+    char dir[64], path[96], link[64], line[512];
+    DIR *d;
+    struct dirent *e;
+
+    for (int v6 = 0; v6 < 2; v6++) {
+        FILE *f = fopen(v6 ? "/proc/net/udp6" : "/proc/net/udp", "r");
+        if (!f) {
+            if (!v6)
+                return -1;
+            continue;
+        }
+        if (!fgets(line, sizeof(line), f))
+            line[0] = 0;    // the header
+        while (fgets(line, sizeof(line), f)) {
+            char local[64], remote[64];
+            unsigned st;
+            unsigned long ino;
+            int sl;
+            //  sl  local_address rem_address   st tx_queue:rx_queue tr:tm->when retrnsmt   uid  timeout inode
+            if (sscanf(line, " %d: %63s %63s %x %*s %*s %*s %*s %*s %lu", &sl, local, remote, &st, &ino) != 5)
+                continue;
+            const char *colon = strrchr(local, ':');
+            if (!colon || (int)strtoul(colon + 1, NULL, 16) != port)
+                continue;
+            if (nport == (int)q_countof(on_port)) {
+                fclose(f);
+                return -1;
+            }
+            loopback[nport] = !v6 && !strncmp(local, "0100007F:", 9);
+            on_port[nport++] = ino;
+        }
+        fclose(f);
+    }
+    if (!nport)
+        return 0;
+
+    bool mine[16] = { false };
+    int others = 0;     // its sockets not on the port
+    Q_snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
+    if (!(d = opendir(dir)))
+        return -1;
+    while ((e = readdir(d))) {
+        Q_snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        ssize_t n = readlink(path, link, sizeof(link) - 1);
+        unsigned long ino;
+        if (n > 0) {
+            link[n] = 0;
+            if (sscanf(link, "socket:[%lu]", &ino) == 1) {
+                bool on = false;
+                for (int i = 0; i < nport; i++)
+                    if (on_port[i] == ino)
+                        on = mine[i] = true;
+                others += !on;
+            }
+        }
+    }
+    closedir(d);
+    if (others)
+        return -1;
+    result = 0;
+    for (int i = 0; i < nport; i++) {
+        if (!mine[i])
+            return -1;
+        if (loopback[i])
+            result = 1;
+    }
+    return result;
+}
+
+static bool etl_own_alive(void)
+{
+    if (etl_own.pid <= 0)
+        return false;
+    int status;
+    pid_t r = waitpid(etl_own.pid, &status, WNOHANG);
+    if (r == 0)
+        return true;
+    if (r == etl_own.pid) {
+        if (WIFSIGNALED(status))
+            Com_WPrintf("ET: our server (pid %d) stopped by signal %d\n", (int)etl_own.pid, WTERMSIG(status));
+        else
+            Com_WPrintf("ET: our server (pid %d) quit (exit %d)\n", (int)etl_own.pid, WEXITSTATUS(status));
+    }
+    etl_own.pid = 0;
+    etl_own.up = false;
+    return false;
+}
+
+/* The settings files of games that are gone (killed: no stop of ours ran)
+   in <dir>: etl_own_<pid>_<port>.cfg whose pid is not running */
+static void etl_own_clean_cfgs(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    char path[MAX_OSPATH];
+
+    while (d && (e = readdir(d))) {
+        int pid, port;
+        if (sscanf(e->d_name, "etl_own_%d_%d.cfg", &pid, &port) != 2 || pid <= 0 || pid == (int)getpid())
+            continue;
+        if (kill(pid, 0) == 0 || errno != ESRCH)
+            continue;   // (running, or another user's: not ours to judge)
+        Q_snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        remove(path);
+    }
+    if (d)
+        closedir(d);
+}
+
+/* Its settings: the seta lines of the config ET's engine in our process reads
+   (etlhome/<mod>/etconfig.cfg; the server settings of a game played in our
+   process come from it), minus what its command line sets and what is the
+   client's alone, and its passwords - in a file of this game's own (two games
+   on one install, ITS EDGES), exec'd from its command line after its own
+   etconfig_server.cfg. Its name (in <mod>/) is put in <name>. */
+static bool etl_own_config(const char *home_srv, int port, char *name, size_t name_size)
+{
+    // (its passwords here, not on its command line: /proc/<pid>/cmdline is any local user's to read)
+    static const char *const skip[] = {
+        "net_", "fs_", "omnibot_", "cl_", "cg_", "r_", "s_", "ui_", "in_", "m_", "vid_", "con_", "rconpassword",
+        "g_password", "password", "sv_maxclients", "sv_pure", "sv_allowdownload", "sv_privatepassword", "dedicated",
+        "logfile", "ttycon", "com_motd", "com_pidfile", "sv_master",
+        "sv_protect",       // rcon limits (10, then 1 a second, the rest dropped): our items must all arrive
+        "sv_timeout", "sv_zombietime"   // ITS EDGES: ours on the command line
+    };
+    char src[MAX_OSPATH], dir[MAX_OSPATH], line[MAX_STRING_CHARS];
+
+    Q_snprintf(dir, sizeof(dir), "%s/%s", home_srv, etl_fs_game->string);
+    mkdir(home_srv, 0700);
+    mkdir(dir, 0700);
+    etl_own_clean_cfgs(dir);
+    Q_snprintf(name, name_size, "etl_own_%d_%d.cfg", (int)getpid(), port);
+    Q_snprintf(src, sizeof(src), "%s/%s/etconfig.cfg", etl_home_path, etl_fs_game->string);
+    Q_snprintf(etl_own.cfg, sizeof(etl_own.cfg), "%s/%s", dir, name);
+    FILE *in = fopen(src, "rb"), *out = NULL;
+    const int fd = open(etl_own.cfg, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0)
+        fchmod(fd, 0600);
+    if (fd >= 0 && !(out = fdopen(fd, "wb")))
+        close(fd);
+    if (!out) {
+        Com_WPrintf("ET: cannot write %s\n", etl_own.cfg);
+        etl_own.cfg[0] = 0;
+        if (in)
+            fclose(in);
+        return false;
+    }
+    fprintf(out, "// written by q2rtx (client/etl.c, etl_local_server) from %s for one game; removed when it stops\n", src);
+    while (in && fgets(line, sizeof(line), in)) {
+        if (Q_strncasecmp(line, "seta ", 5))
+            continue;
+        const char *cvar = line + 5;
+        bool keep = true;
+        for (size_t i = 0; i < q_countof(skip) && keep; i++)
+            keep = Q_strncasecmp(cvar, skip[i], strlen(skip[i])) != 0;
+        if (!Q_strncasecmp(cvar, "com_", 4))
+            keep = !Q_strncasecmp(cvar, "com_hunkMegs ", 13) || !Q_strncasecmp(cvar, "com_zoneMegs ", 13);
+        if (keep && strchr(line, ';') == NULL)
+            fputs(line, out);
+    }
+    // last: nothing above can change them
+    fprintf(out, "set g_password \"%s\"\nset rconPassword \"%s\"\n", etl_own.password, etl_own.rcon);
+    if (in)
+        fclose(in);
+    return fclose(out) == 0;
+}
+
+/* One server on <map>: started, and verified as ours on 127.0.0.1:<port>
+   (the port a free one; ET takes the next one up when it is taken, then it is
+   not ours and another is tried). Runs on the main thread only (etl_start,
+   CL_ETL_MapLoaded, CL_ETL_Frame): PR_SET_PDEATHSIG fires when the THREAD
+   that started the child exits, and the main thread lives as long as we do. */
+static bool etl_own_spawn(const char *map)
+{
+    char exe[MAX_OSPATH], home_srv[MAX_OSPATH], omni[MAX_OSPATH], logpath[MAX_OSPATH], real_exe[MAX_OSPATH];
+    char port[16], maxclients[16], cfg[64];
+
+    Q_snprintf(exe, sizeof(exe), "%s/%s/" ETL_OWN_NAME, sys_basedir->string, etl_engine_dir->string);
+    Q_snprintf(home_srv, sizeof(home_srv), "%s/%s/" ETL_OWN_HOME, sys_basedir->string, etl_engine_dir->string);
+    Q_snprintf(omni, sizeof(omni), "%s/omni-bot", etl_home_path);
+    if (access(exe, X_OK) || !realpath(exe, real_exe)) {
+        Com_WPrintf("ET: no %s: the game's server runs in ours\n", exe);
+        return false;
+    }
+    // (the child closes every descriptor of ours above 2: up to this, if close_range is not there)
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 256 || max_fd > 65536)
+        max_fd = 65536;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        const int p = etl_own_free_port();
+        if (!p)
+            break;
+        Q_snprintf(port, sizeof(port), "%d", p);
+        Q_snprintf(maxclients, sizeof(maxclients), "%d", max(20, min(etl_bots->integer + 4, 64)));
+        Q_snprintf(logpath, sizeof(logpath), "%s/server_%d.log", home_srv, p);
+        etl_own_token(etl_own.password, sizeof(etl_own.password));
+        etl_own_token(etl_own.rcon, sizeof(etl_own.rcon));
+        if (!etl_own_config(home_srv, p, cfg, sizeof(cfg)))
+            return false;
+        const bool bots = etl_bots->integer > 0;
+        const char *argv[72];
+        int argc = 0;
+#define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
+        argv[argc++] = real_exe;
+        ARG3("+set", "dedicated", "1");     // LAN: no master server heartbeat (sv_main.c: only dedicated 2)
+        ARG3("+set", "ttycon", "0");
+        ARG3("+set", "com_ansiColor", "0");
+        ARG3("+set", "net_enabled", "1");   // IPv4 only
+        ARG3("+set", "net_ip", "127.0.0.1");
+        ARG3("+set", "net_port", port);
+        ARG3("+set", "fs_basepath", etl_base_path);
+        ARG3("+set", "fs_homepath", home_srv);
+        ARG3("+set", "fs_game", etl_fs_game->string);
+        ARG3("+set", "sv_maxclients", maxclients);
+        ARG3("+set", "sv_pure", "0");       // as our process's own server: ET's client reads its paks unchecked
+        ARG3("+set", "sv_allowDownload", "0");
+        ARG3("+set", "sv_timeout", ETL_OWN_TIMEOUT);    // ITS EDGES
+        ARG3("+set", "logfile", "0");
+        ARG3("+set", "omnibot_enable", bots ? "1" : "0");
+        if (bots)
+            ARG3("+set", "omnibot_path", omni);
+#undef ARG3
+        argv[argc++] = "+exec";
+        argv[argc++] = cfg;
+        argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
+        argv[argc++] = map;
+        argv[argc] = NULL;
+
+        const int log = etl_local_server->integer >= 2;
+        if (!log)
+            remove(logpath);    // (an old test's log names GUIDs)
+        const pid_t parent = getpid();
+        pid_t pid = vfork();
+        if (pid == 0) {
+            // (a vfork child: system calls only, then exec)
+            sigset_t all;
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent)
+                _exit(127);
+            sigemptyset(&all);
+            sigprocmask(SIG_SETMASK, &all, NULL);
+            signal(SIGPIPE, SIG_DFL);
+            signal(SIGTTIN, SIG_DFL);
+            signal(SIGTTOU, SIG_DFL);
+            int fin = open("/dev/null", O_RDONLY);
+            int fout = log ? open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0600) : open("/dev/null", O_WRONLY);
+            if (fin >= 0)
+                dup2(fin, 0);
+            if (fout >= 0) {
+                dup2(fout, 1);
+                dup2(fout, 2);
+            }
+            // our sockets, the GPU's device files, the caches: all of them (Linux 5.9+), else one by one
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+#endif
+                for (long fd = 3; fd < max_fd; fd++)
+                    close((int)fd);
+            if (chdir(home_srv))
+                _exit(126);
+            execv(real_exe, (char *const *)argv);
+            _exit(127);
+        }
+        if (pid < 0) {
+            Com_WPrintf("ET: cannot start %s: %s\n", exe, strerror(errno));
+            remove(etl_own.cfg);
+            etl_own.cfg[0] = 0;
+            return false;
+        }
+        etl_own.pid = pid;
+        etl_own.port = p;
+        Q_snprintf(etl_own.addr, sizeof(etl_own.addr), "127.0.0.1:%d", p);
+
+        // bound by it within 20 s (its NET_Init comes before the map's load)
+        const unsigned t0 = Sys_Milliseconds();
+        int owner = 0;
+        // (vfork: by now it runs the binary - its /proc/<pid>/exe says which)
+        char link[MAX_OSPATH], path[64];
+        Q_snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+        ssize_t n = readlink(path, link, sizeof(link) - 1);
+        if (n > 0)
+            link[n] = 0;
+        if (n <= 0 || strcmp(link, real_exe)) {
+            Com_WPrintf("ET: pid %d is not %s\n", (int)pid, real_exe);
+            owner = -1;
+        }
+        while (!owner && Sys_Milliseconds() - t0 < 20000) {
+            if (!etl_own_alive())
+                break;
+            if ((owner = etl_own_port_owner(pid, p)) != 0)
+                break;
+            Sys_Sleep(10);
+        }
+        if (owner == 1) {
+            etl_own.up = true;
+            etl_own.check_ms = Sys_Milliseconds();
+            etl_own.rejoins = 0;
+            etl_own.rejoin_ms = etl_own.noview_ms = 0;
+            Q_strlcpy(etl_own.map, map, sizeof(etl_own.map));
+            Com_Printf("ET: our own server: pid %d bound %s after %u ms (%s %s, %d bots%s%s)\n", (int)pid, etl_own.addr,
+                       Sys_Milliseconds() - t0, etl_devmap->integer ? "devmap" : "map", map, bots ? etl_bots->integer : 0,
+                       log ? ", log " : "", log ? logpath : "");
+            return true;
+        }
+        Com_WPrintf("ET: our server did not hold %s (%s); %s\n", etl_own.addr,
+                    etl_own.pid ? (owner < 0 ? "another process has it, or it holds another socket" : "not bound in 20 s") : "it quit",
+                    attempt < 2 ? "another port" : "giving up");
+        etl_own_stop(NULL);
+    }
+    return false;
+}
+#else
+static int etl_own_free_port(void)
+{
+    return 0;
+}
+#endif  // ETL_OWN_SERVER
+
+static bool etl_own_start(const char *map)
+{
+#if ETL_OWN_SERVER
+    if (etl_own_spawn(map))
+        return true;
+#else
+    (void)map;
+    Com_WPrintf("ET: etl_local_server is not written for this system yet: the game's server runs in ours\n");
+#endif
+    return false;
+}
+
+// stopped: SIGTERM (ET's server says goodbye to its clients and quits), SIGKILL after 3 s
+static void etl_own_stop(const char *why)
+{
+#if ETL_OWN_SERVER
+    if (etl_own.pid > 0) {
+        const pid_t pid = etl_own.pid;
+        const unsigned t0 = Sys_Milliseconds();
+        kill(pid, SIGTERM);
+        while (Sys_Milliseconds() - t0 < 3000 && waitpid(pid, NULL, WNOHANG) == 0)
+            Sys_Sleep(5);
+        if (waitpid(pid, NULL, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
+        if (why)
+            Com_Printf("ET: our server (pid %d) stopped after %u ms (%s)\n", (int)pid, Sys_Milliseconds() - t0, why);
+    }
+    etl_own.pid = 0;
+    if (etl_own.cfg[0]) {
+        remove(etl_own.cfg);    // (its passwords)
+        etl_own.cfg[0] = 0;
+    }
+#else
+    (void)why;
+#endif
+    etl_own.up = false;
+}
+
+/* ET's client to our server: the address it may join, its password and the
+   rcon it uses (also when not joined: rconAddress), then the join */
+static void etl_own_join(void)
+{
+    char cmd[MAX_STRING_CHARS];
+
+    Q_snprintf(cmd, sizeof(cmd), "set password %s; set rconPassword %s; set rconAddress %s; connect %s",
+               etl_own.password, etl_own.rcon, etl_own.addr, etl_own.addr);
+    etl.api->command(cmd);
+    etl_own.noview_ms = 0;
+    etl_own.info_ms = 0;
+    etl_own.client_state = -1;
+}
+
+/* A command for ET's game server: in our process ET's console has it; on our
+   own server it goes by rcon. ET's client and server share one console in our
+   process, so etl_script and "etl" mix the two: the server's are known by
+   name (its settings and commands a local game is driven with). */
+static bool etl_own_server_command(const char *cmd)
+{
+    static const char *const words[] = {
+        "map", "devmap", "spmap", "spdevmap", "map_restart", "nextmap", "timelimit", "bot", "kick", "clientkick",
+        "kickall", "kickbots", "addbot", "fraglimit", "dumpuser", "status", "serverinfo", "systeminfo", "ref", "killserver"
+    };
+    // "set g_x 1", "seta sv_x 2", ...: the cvar decides (fixes/srv49 F5; srv47 REVIEW claim 4)
+    static const char *const sets[] = { "set", "seta", "sets", "setu", "reset", "toggle" };
+    char word[64];
+
+    for (int pass = 0; pass < 2; pass++) {
+        size_t n = 0;
+        while (*cmd == ' ' || *cmd == '\t')
+            cmd++;
+        while (cmd[n] && cmd[n] != ' ' && cmd[n] != '\t' && cmd[n] != ';' && n < sizeof(word) - 1) {
+            word[n] = cmd[n];
+            n++;
+        }
+        word[n] = 0;
+        cmd += n;
+        if (!Q_strncasecmp(word, "g_", 2) || !Q_strncasecmp(word, "sv_", 3) || !Q_strncasecmp(word, "match_", 6) ||
+            !Q_strncasecmp(word, "team_", 5) || !Q_strncasecmp(word, "omnibot", 7))
+            return true;
+        if (pass)
+            return false;   // set <a client's cvar>
+        for (size_t i = 0; i < q_countof(words); i++)
+            if (!Q_stricmp(word, words[i]))
+                return true;
+        bool set = false;
+        for (size_t i = 0; i < q_countof(sets); i++)
+            set |= !Q_stricmp(word, sets[i]);
+        if (!set)
+            return false;
+    }
+    return false;
+}
+
+/* One command line for ET's game, ';' as its console splits it (not inside
+   quotes): each part to the server or the client on its own - "cg_x 1; map
+   oasis" in one piece went whole to ET's client, whose "map" started a server
+   in OUR process beside our own (srv45 REVIEW M3) */
+static void etl_command_to_game(const char *cmd)
+{
+    if (!etl_own.up) {
+        etl.api->command(cmd);
+        return;
+    }
+    char part[MAX_STRING_CHARS], buf[MAX_STRING_CHARS + 8];
+    bool quoted = false;
+    size_t n = 0;
+
+    for (const char *s = cmd;; s++) {
+        if (*s == '"')
+            quoted = !quoted;
+        if (*s && (quoted || *s != ';')) {
+            if (n < sizeof(part) - 1)
+                part[n++] = *s;
+            continue;
+        }
+        part[n] = 0;
+        const char *p = part;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p) {
+            if (etl_own_server_command(p)) {
+                Q_snprintf(buf, sizeof(buf), "rcon %s", p);
+                etl.api->command(buf);
+            } else {
+                etl.api->command(p);
+            }
+        }
+        n = 0;
+        if (!*s)
+            break;
+    }
+}
+
+/* Each second: still ours? It quit: started again on the map (and joined);
+   it cannot be: online from now on (ET's client has no server of ours - fail
+   closed, srv45 REVIEW A2); the port not its alone any more: online. */
+static void etl_own_frame(void)
+{
+#if ETL_OWN_SERVER
+    if (!etl_own.wanted || !etl_own.port || Sys_Milliseconds() - etl_own.check_ms < 1000)
+        return;
+    etl_own.check_ms = Sys_Milliseconds();
+    if (!etl_own.pid) {
+        if (!etl_own.up)
+            return;
+    } else if (etl_own_alive()) {
+        if (etl_own_port_owner(etl_own.pid, etl_own.port) != 1 && !etl_net_open) {
+            etl_net_open = true;
+            Com_Printf("ET: %s is not our server's alone any more (or it holds another socket): playing online from now on (fair play)\n",
+                       etl_own.addr);
+        }
+        return;
+    }
+    // it is gone
+    etl_own_stop(NULL);
+    if (etl.state == ETL_RUNNING && etl_own.restarts < ETL_OWN_RESTARTS && etl_own.map[0]) {
+        etl_own.restarts++;
+        if (etl_own_start(etl_own.map)) {
+            Com_Printf("ET: our server started again (%d of %d)\n", etl_own.restarts, ETL_OWN_RESTARTS);
+            etl_own_join();
+            return;
+        }
+    }
+    etl_own.port = 0;   // (no more checks)
+    if (etl.state == ETL_RUNNING && !etl_net_open) {
+        etl_net_open = true;
+        Com_WPrintf("ET: our server is gone and was not started again (%d restarts): playing online from now on (fair play)\n",
+                    etl_own.restarts);
+    }
+    if (etl.state == ETL_RUNNING) {
+        // (srv47 REVIEW F6: not left on a frozen game - ET's client to its menu, and said so)
+        etl.api->command("disconnect\n");
+        /* (srv49 REVIEW G2) the online lock taken just above is the session's
+           (cmd.c fair_locked): a new map does not lift it, so it is said here */
+        Com_WPrintf("ET: the game's server is gone: start the map again (map et/%s) to play on; the picture "
+                    "lock (fair play, as online) stays on until the game is restarted\n", etl_own.map);
+    }
+#endif
+}
+
+/* ET'S CLIENT ASKED WHERE IT IS (fixes/srv49): "clientinfo" prints its
+   connection state ("state: N", connstate_t) and its server ("Server:
+   localhost" = a server in our process), then its userinfo - which holds
+   the join password - between two lines of dashes. The answer is taken out
+   of ET's console text (etl_print): none of it is shown or logged. At most
+   64 lines, 3 s: a lost tail cannot swallow ET's console for good. */
+static void etl_own_ask_client(void)
+{
+    etl_own.info_wait = true;
+    etl_own.info_in = false;
+    etl_own.info_lines = 0;
+    etl_own.info_ms = Sys_Milliseconds();
+    etl_own.client_state = -1;
+    etl_own.client_local = false;
+    etl.api->command("clientinfo\n");
+}
+
+static bool etl_own_info_print(const char *buf)
+{
+    if (!etl_own.info_wait)
+        return false;
+    if (!etl_own.info_in) {
+        if (strstr(buf, ETL_OWN_INFO_HEAD)) {
+            etl_own.info_in = true;
+            return true;
+        }
+        if (Sys_Milliseconds() - etl_own.info_ms > 3000)
+            etl_own.info_wait = false;  // (no answer: state unknown)
+        return false;
+    }
+    const char *v;
+    if (etl_own.client_state < 0 && (v = strstr(buf, "state: ")))
+        etl_own.client_state = atoi(v + 7);
+    if (etl_own.info_lines == 1 && (v = strstr(buf, "Server: ")))     // (the line after state)
+        etl_own.client_local = !Q_strncasecmp(v + 8, "localhost", 9) && (!v[17] || v[17] == '\n' || v[17] == '\r');
+    if (strstr(buf, ETL_OWN_INFO_TAIL) || ++etl_own.info_lines > 64 || Sys_Milliseconds() - etl_own.info_ms > 3000)
+        etl_own.info_wait = etl_own.info_in = false;
+    return true;
+}
+
+/* ET's client fallen out of our server while it runs (ITS EDGES): no view of
+   its game for ETL_OWN_REJOIN_MS of our frames - each frame counts at most
+   0.25 s, so our own loads and stalls do not - and AT ITS MENU (its state
+   CA_DISCONNECTED: a kick, a timeout; srv47 REVIEW F4: a load of ET's own
+   longer than that, cold disk or a big map, is waited out), and it joins
+   again; in any state after ETL_OWN_REJOIN_ANY_MS (a connect that never
+   ends). And ET's client on a server in our process (a "map" that reached
+   it inside an exec'd file or a vstr, F5): that server is stopped and ours
+   joined again. Each frame ET's game runs, after its frame. */
+static void etl_own_watch_join(void)
+{
+    const unsigned now = Sys_Milliseconds(), dt = now - etl_own.frame_ms;
+
+    etl_own.frame_ms = now;
+    if (etl_own.info_wait && now - etl_own.info_ms > 3000)
+        etl_own.info_wait = etl_own.info_in = false;     // (no answer, or no line after it: state unknown)
+    if (etl_own.check_local && !etl_own.info_wait) {
+        // (ET printed a server start: one in our process, or an rcon answer of ours) - asked, then answered;
+        // also while ours follows ET's game to that map (etl_follow_world): the server in our process goes either way
+        if (!etl_own.check_asked) {
+            etl_own_ask_client();
+            etl_own.check_asked = true;
+        } else {
+            etl_own.check_local = etl_own.check_asked = false;
+            if (etl_own.client_state >= 0 && etl_own.client_local) {
+                const bool join = etl_own.up && !etl.following[0];
+                Com_WPrintf("ET: a map command reached ET's client (an exec'd file or a vstr?) and started a server "
+                            "in our process: stopped%s\n", join ? ", ours joined again" : "");
+                etl.api->command("killserver\n");
+                if (join)
+                    etl_own_join();
+                return;
+            }
+        }
+    }
+    if (!etl_own.up || etl.following[0]) {
+        etl_own.noview_ms = 0;
+        return;
+    }
+    const ete_scene_t *scene = etl.api->scene();
+    if (scene && scene->num_views > 0) {
+        etl_own.noview_ms = 0;
+        return;
+    }
+    etl_own.noview_ms += min(dt, 250u);
+    if (etl_own.noview_ms < ETL_OWN_REJOIN_MS || etl_own.rejoins >= ETL_OWN_REJOINS ||
+        (etl_own.rejoin_ms && now - etl_own.rejoin_ms < 30000))
+        return;
+    if (etl_own.noview_ms < ETL_OWN_REJOIN_ANY_MS) {
+        if (etl_own.info_wait || etl_own.check_local)
+            return;
+        // its state, asked every 2 s while it shows no view; joined again only at its menu
+        if (!etl_own.info_ms || now - etl_own.info_ms >= 2000 || etl_own.client_state < 0) {
+            if (!etl_own.info_ms || now - etl_own.info_ms >= 2000)
+                etl_own_ask_client();
+            return;
+        }
+        if (etl_own.client_state != ETL_OWN_CA_DISCONNECTED)
+            return;
+    }
+    etl_own.rejoins++;
+    etl_own.rejoin_ms = now;
+    Com_WPrintf("ET: its game shows no view for %.1f s while our server runs (%s): joining it again (%d of %d)\n",
+                etl_own.noview_ms / 1000.0f, etl_own.client_state == ETL_OWN_CA_DISCONNECTED ? "at its menu" : "not joined",
+                etl_own.rejoins, ETL_OWN_REJOINS);
+    etl_own_join();
+}
+
+/* ET's client lines about its network that a game on our own server makes:
+   its socket on 127.0.0.1 (any port: it takes the next one up when one is
+   held), and the join of our server's exact address - each the whole line
+   after ET's time stamp (its console's "%8d " in front) */
+static bool etl_own_line(const char *buf, const char *want, bool any_port)
+{
+    const char *at = strstr(buf, want);
+    const size_t n = strlen(want);
+
+    if (!at)
+        return false;
+    for (const char *s = buf; s < at; s++)
+        if (*s != ' ' && (*s < '0' || *s > '9'))
+            return false;
+    at += n;
+    if (any_port)
+        while (*at >= '0' && *at <= '9')
+            at++;
+    return *at == '\n' || *at == '\r' || !*at;
+}
+
+static bool etl_own_expected(const char *buf)
+{
+    char want[96];
+
+    if (!etl_own.up)
+        return false;
+    if (etl_own_line(buf, "Opening IP socket: 127.0.0.1:", true))
+        return true;
+    Q_snprintf(want, sizeof(want), "%s resolved to %s", etl_own.addr, etl_own.addr);
+    return etl_own_line(buf, want, false);
+}
+
 /* ONLINE, FOR FAIR PLAY (common/cmd.c Cmd_FairLock): a server to join was given
    (etl_connect, ET's network on from its start), or ET's network opened later -
    started without one, its socket is closed (net_enabled 0), so "Opening IP
    socket" or a resolved server address in its console means the player turned
    it on (ET's console: net_enabled 1, net_restart, connect). Kept until the
    engine stops (it cannot start again): fail closed. A server's print that
-   carries the words can only lock, never unlock. */
-static bool etl_net_open;
-
+   carries the words can only lock, never unlock. On our own local server
+   (etl_local_server) the lines its game makes are expected: etl_own_expected. */
 static void etl_net_watch(const char *buf)
 {
     if (etl_net_open || etl.state != ETL_RUNNING)
         return;
-    if (strstr(buf, "Opening IP socket") || strstr(buf, "Opening IP6 socket") || strstr(buf, " resolved to ")) {
+    if ((strstr(buf, "Opening IP socket") || strstr(buf, "Opening IP6 socket") || strstr(buf, " resolved to ")) &&
+        !etl_own_expected(buf)) {
         etl_net_open = true;
         if (!etl_connect->string[0])
             Com_Printf("ET: its network is open: playing online from now on (fair play)\n");
@@ -884,6 +1710,10 @@ static void etl_print(const char *text)
         return;     // fs_et_home_mod: the answer to our question about the server's paks
     if (etl_rw_cs_print(buf))
         return;     // etl_reconnect_watch: ET's serverinfo, asked before a reconnect
+    if (etl_own_info_print(buf))
+        return;     // etl_local_server: ET's client's state and server, asked (its userinfo holds the join password)
+    if (etl_own.up && strstr(buf, "----- Server Initialization ----"))
+        etl_own.check_local = true;     // (in our process? asked after ET's frame: etl_own_watch_join)
     /* (online47; vps45 fix 3) ET's console text in our console and log, NOT in the
        notify lines at the screen's top: ET's own game draws what of it a player is
        to see (its kill feed, chat, objective lines) - echoed there it came twice, in
@@ -1068,8 +1898,10 @@ static void etl_take_remaps(const ete_scene_t *scene)
 
 static void etl_stop(const char *why)
 {
-    if (etl.state != ETL_RUNNING)
+    if (etl.state != ETL_RUNNING) {
+        etl_own_stop(why);
         return;
+    }
     Com_Printf("ET: stopping the engine (%s)\n", why);
     etl.api->shutdown();
     // the DLL stays loaded: an engine that has shut down cannot start again
@@ -1078,6 +1910,8 @@ static void etl_stop(const char *why)
     etl.active = false;
     etl_net_open = false;
     etl_rw_close();
+    // (after its client: it said goodbye to our server)
+    etl_own_stop(why);
 }
 
 /* THE BOTS ASKED FOR (etl_bots): Omni-Bot fills the game to its own cfg's
@@ -1253,6 +2087,13 @@ static bool etl_start(const char *map)
     const bool online = etl_connect->string[0] != 0;
     if (etl_bots->integer > 0 && !online)
         etl_omni_bot_counts(omni, etl_bots->integer);
+    /* OUR OWN LOCAL SERVER (etl_local_server): a local game's server started
+       first, ET's client joins it; not started or not ours: in our process */
+    etl_own.wanted = !online && etl_local_server->integer > 0;
+    etl_own.restarts = 0;
+    if (etl_own.wanted && !etl_own_start(map))
+        etl_own.wanted = false;
+    const bool own = etl_own.wanted;
 
     memset(&etl_import, 0, sizeof(etl_import));
     etl_import.api_version = ETE_API_VERSION;
@@ -1284,15 +2125,24 @@ static bool etl_start(const char *map)
     char rain_skip[MAX_STRING_CHARS], rain_atm[ETE_RAIN_ATMOSPHERE_MAX + 1];
     etl_rain_skip_value(rain_skip, sizeof(rain_skip));
     etl_rain_atmosphere_value(rain_atm, sizeof(rain_atm));
-    const char *argv[52];
+    const char *argv[72];
     int argc = 0;
 #define ARG3(a, b, c)   (argv[argc++] = (a), argv[argc++] = (b), argv[argc++] = (c))
     const char *et_game = etl_start_game(online);
     ARG3("+set", "fs_game", et_game);
     ARG3("+set", "s_initsound", etl_sound->integer ? "1" : "0");
-    ARG3("+set", "net_enabled", online ? "1" : "0");
+    ARG3("+set", "net_enabled", online || own ? "1" : "0");
     char port[16];      // (argv's strings live until init below)
-    if (online) {
+    if (own) {
+        // its socket on 127.0.0.1 only, at a port nobody holds (two games on one machine)
+        Q_snprintf(port, sizeof(port), "%d", etl_own_free_port());
+        ARG3("+set", "net_ip", "127.0.0.1");
+        ARG3("+set", "net_port", port);
+        ARG3("+set", "com_motd", "0");
+        ARG3("+set", "password", etl_own.password);
+        ARG3("+set", "rconPassword", etl_own.rcon);
+        ARG3("+set", "rconAddress", etl_own.addr);
+    } else if (online) {
         Q_snprintf(port, sizeof(port), "%d", etl_net_port->integer > 0 && etl_net_port->integer < 65536 ? etl_net_port->integer : 27990);
         ARG3("+set", "net_port", port);
         ARG3("+set", "com_motd", "0");     // no message-of-the-day request to etlegacy.com
@@ -1314,15 +2164,18 @@ static bool etl_start(const char *map)
     if (strcmp(rain_atm, ETE_RAIN_ATMOSPHERE))
         ARG3("+set", "etl_rain_atmosphere", rain_atm);     // the default is the engine's own
 #undef ARG3
-    if (online) {
+    if (online || own) {
         argv[argc++] = "+connect";
-        argv[argc++] = etl_connect->string;
+        argv[argc++] = own ? etl_own.addr : etl_connect->string;
     } else {
         argv[argc++] = etl_devmap->integer ? "+devmap" : "+map";
         argv[argc++] = map;
     }
 
-    if (online)
+    if (own)
+        Com_Printf("ET: starting the engine (%s), joining our own server on %s, map %s\n", et_game,
+                   etl_own.addr, map);
+    else if (online)
         Com_Printf("ET: starting the engine (%s), joining a server\n", et_game);
     else
         Com_Printf("ET: starting the engine (%s), map %s\n", et_game, map);
@@ -1344,6 +2197,7 @@ static bool etl_start(const char *map)
             Q_strlcpy(etl_start_why, "its engine stopped while starting", sizeof(etl_start_why));
         Com_EPrintf("ET: the engine did not start: %s\n", etl.api->error());
         etl.state = ETL_DEAD;
+        etl_own_stop("ET's engine did not start");
         return false;
     }
 
@@ -1425,6 +2279,7 @@ void CL_ETL_MapLoaded(void)
     if (!cl.bsp || !cl.bsp->et || Q_strncasecmp(cl.mapname, "et/", 3)) {
         if (etl.state == ETL_RUNNING)
             etl.api->command("disconnect");
+        etl_own_stop("not an ET map");
         return;
     }
     if (!etl_game->integer)
@@ -1435,6 +2290,10 @@ void CL_ETL_MapLoaded(void)
     if (etl.state == ETL_RUNNING && etl.following[0] && !Q_stricmp(name, etl.following)) {
         etl.following[0] = 0;
         Q_strlcpy(etl.map, name, sizeof(etl.map));
+        if (etl_own.up) {
+            Q_strlcpy(etl_own.map, name, sizeof(etl_own.map));     // (where it starts again, should it stop)
+            etl_own.rejoins = 0;
+        }
         etl.active = true;
         etl.have_view = false;
         etl.have_clock = false;
@@ -1472,7 +2331,19 @@ void CL_ETL_MapLoaded(void)
             // the world it has now is not the one asked for, even if it is this map (etl_hold_ready)
             const ete_scene_t *scene = etl.api->scene();
             etl.hold_old_world = scene ? scene->world_serial : -1;
-            etl.api->command(cmd);
+            /* OUR OWN LOCAL SERVER: started on the new map (ET's devmap restarts its
+               server in our process the same way) and joined again; if it will
+               not start, the map is played in our process (devmap, as before) */
+            if (etl_own.wanted) {
+                etl_own_stop("ours goes to another map");
+                etl_own.restarts = 0;
+                if (etl_own_start(name))
+                    etl_own_join();
+                else
+                    etl.api->command(cmd);
+            } else {
+                etl.api->command(cmd);
+            }
             // the map ET's game is leaving, not to be followed back to (etl_follow_world)
             const char *old = etl.map[0] ? etl.map : etl.left_map;
             etl.stale_world[0] = 0;
@@ -1499,6 +2370,8 @@ void CL_ETL_Disconnect(void)
         return;     // ours is changing map to follow ET's game
     if (etl.state == ETL_RUNNING && etl.active)
         etl.api->command("disconnect");
+    // (ET's "disconnect" ends the server in our process too)
+    etl_own_stop("ours disconnected");
     etl.active = false;
     if (etl.map[0])
         Q_strlcpy(etl.left_map, etl.map, sizeof(etl.left_map));
@@ -1569,7 +2442,7 @@ static void etl_run_script(void)
             Cbuf_AddText(&cmd_buffer, cmd + 1);
             Cbuf_AddText(&cmd_buffer, "\n");
         } else {
-            etl.api->command(cmd);
+            etl_command_to_game(cmd);
         }
     }
 }
@@ -1719,6 +2592,7 @@ void CL_ETL_Frame(void)
     Cmd_FairLockFrame();
     etl_rw_frame();
 
+    etl_own_frame();
     if (!CL_ETL_Active())
         return;
 
@@ -1745,6 +2619,7 @@ void CL_ETL_Frame(void)
     }
     etl_paks_poll();
     etl_follow_world();
+    etl_own_watch_join();
     if (etl.draw_models && etl_show->integer)
         Com_Printf("ET: %u models asked for while drawing, %.1f ms\n", etl.draw_models, etl.draw_models_us / 1000.0);
     etl.draw_models = etl.draw_models_us = 0;
@@ -1964,7 +2839,7 @@ static void CL_ETL_f(void)
         Com_Printf("ET's engine is not running\n");
         return;
     }
-    etl.api->command(Cmd_RawArgs());
+    etl_command_to_game(Cmd_RawArgs());
 }
 
 /*
@@ -6840,6 +7715,7 @@ void CL_ETL_Init(void)
     etl_favorites = Cvar_Get("etl_favorites", "", 0);
     etl_password_file = Cvar_Get("etl_password_file", "", CVAR_PRIVATE);
     etl_net_port = Cvar_Get("etl_net_port", "0", 0);
+    etl_local_server = Cvar_Get("etl_local_server", "0", 0);
     etl_script_after_game = Cvar_Get("etl_script_after_game", "0", 0);
     etl_script = Cvar_Get("etl_script", "", 0);
     etl_show = Cvar_Get("etl_show", "0", 0);

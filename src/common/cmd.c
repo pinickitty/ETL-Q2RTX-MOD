@@ -2189,6 +2189,7 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "etl_game", LOCK_FREE },
     { "etl_input", LOCK_FREE },
     { "etl_load_hold", LOCK_FREE },
+    { "etl_local_server", LOCK_FREE },     // (where a local game's server runs; read at the engine's start, offline only)
     { "etl_net_port", LOCK_FREE },
     { "etl_password", LOCK_FREE },
     { "etl_password_file", LOCK_FREE },     // (client/etl.c etl_favorites: the player's servers in ET's browser; no picture)
