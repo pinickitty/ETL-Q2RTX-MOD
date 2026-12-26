@@ -1205,6 +1205,10 @@ q3_game_far_clip(vec3 dir, float t_max)
 /* (core35) this pixel's layer holds the own gun's flash as numbers to add
    (pt_q3_layer_add_numbers 2): store_particle_motion marks it */
 bool q3_flash_numbers = false;
+/* (tracer56, pt_q3_plain_after_rr) this pixel's effects are only a stack of plain adds (an ET
+   tracer): store_particle_motion marks it, and compositing.comp hands it past Ray
+   Reconstruction (IMG_PT_PLAIN_FX), laid over RR's output in tone_mapping_apply.comp */
+bool q3_plain_colour = false;
 
 void
 store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
@@ -1245,14 +1249,21 @@ store_particle_motion(ivec2 ipos, Ray ray, vec4 overlay)
 	{
 		const float share = clamp(et_soft_layer(ray_payload_effects).a
 			* (1.0 - clamp(unpackHalf4x16(ray_payload_effects.transparency).a, 0.0, 1.0)), 0.0, 1.0);
-		motion.z = (motion.z > 0.5) ? 1.0 + share : -share;
+		/* (thin52) a stack of plain adds (a tracer; etl_fx_add_gl1): 2 further out - 3 + it with a
+		   vector, -2 - it without - so compositing.comp lets ALL of what is behind through, GL1's
+		   s + behind; (thin54) 4 further out - 5 + it / -4 - it - where they are the only effects
+		   here (q3_plain_colour): compositing.comp hands them past RR (tracer56, pt_q3_plain_after_rr).
+		   So .z is in -5..6 (checkerboard_interleave.comp still fills where it is under 0.5) */
+		const float plain = (share > 0.0 && et_soft_plain(ray_payload_effects)) ? (q3_plain_colour ? 4.0 : 2.0) : 0.0;
+		motion.z = (motion.z > 0.5) ? 1.0 + plain + share : -plain - share;
 	}
 	/* (core35, pt_q3_layer_add_numbers 2) the own gun's flash handed over here as the
-	   numbers it adds: marked in .z, + 8 (compositing.comp takes the 8 off and adds
+	   numbers it adds: marked in .z, + 16 (compositing.comp takes the 16 off and adds
 	   what the layer holds past its alpha to the picture's numbers here only;
-	   checkerboard_interleave.comp's fill reads .z without it) */
+	   checkerboard_interleave.comp's fill reads .z without it). (thin54) 16, not 8: past
+	   the marks above (-5..6), so a marked pixel is any .z over 8.5 */
 	if (q3_flash_numbers)
-		motion.z += 8.0;
+		motion.z += 16.0;
 	imageStore(IMG_DLSS_PARTICLE_MOTION, ipos, motion);
 }
 
@@ -1524,6 +1535,163 @@ bool view_weapon_solid(uint m)
 	return kind == MATERIAL_KIND_REGULAR || kind == MATERIAL_KIND_CHROME || kind == MATERIAL_KIND_CHROME_MODEL;
 }
 
+/* A THIN TUBE AS BOLD AS THE GAME'S (pt_thin_floor, global_ubo.h; main.c fill_thin_tubes;
+   common/bsp_q3.c THIN TUBES; review_day/fixes/thin52, thin54). A far cable one or two
+   pixels across: the game's rasteriser draws a DISPLAY pixel whole where the pixel's centre
+   falls on the cable - a bold dark line - and ours, meeting it at a new jittered place each
+   frame (at DLSS's render size), handed Ray Reconstruction a pale line it thinned further.
+   Online, for the tubes main.c listed (radius under pt_thin_floor display pixels), each
+   sample is decided by its display pixel's centre, as GL1 decides the pixel: within the
+   tube's radius of the axis - or within half the floor, if that is wider - it is turned
+   onto the axis and meets the tube (lit and shadowed as itself, or whatever is in front);
+   outside, a sample that would graze the tube is moved just off it. Every sample of a
+   display pixel agrees, frame after frame: the pixel is the cable or it is not. The nearest
+   such tube wins; a ray moves less than a pixel. */
+/* (cable56) the ray a sample had before thin_tube_snap turned it, and how far along the
+   turned ray the tube's front lies (less a margin): main() traces the turned ray, and where
+   it meets something nearer - a wall, a player, the own gun in front of the cable - traces
+   this one again instead (pt_thin_floor_hidden), so a hidden cable leaves no line on it */
+bool thin_turned = false;
+Ray thin_ray_before;
+float thin_front = 0.0;
+/* (cable58) the display pixel's centre ray and how far along it the tube's front lies (less
+   a margin): GL1's depth test is made at the pixel's centre, so main() first traces this ray
+   and, where it meets something nearer than the tube (a pole, an insulator, a player in
+   front of the cable), the sample is not turned at all (pt_thin_floor_hidden 2) */
+bool thin_in = false;
+Ray thin_centre_ray;
+float thin_centre_front = 0.0;
+
+void thin_tube_snap(inout Ray ray, vec2 uv)
+{
+	thin_turned = false;
+	thin_in = false;
+	const int n = min(int(global_ubo.thin_tube_info.x), MAX_THIN_TUBES);
+	if (n <= 0)
+		return;
+	const float pixel = global_ubo.thin_tube_info.y, floor_px = global_ubo.thin_tube_info.z;
+	// the ray through this sample's display pixel's centre
+	const vec2 dsize = vec2(max(global_ubo.unscaled_width, 1), max(global_ubo.unscaled_height, 1));
+	const Ray centre = get_primary_ray((floor(uv * dsize) + vec2(0.5)) / dsize);
+	const vec3 fwd = normalize(global_ubo.invV[2].xyz);
+	float best_in = 1e30, best_off = 1e30, r_in = 0.0, r_off = 0.0;
+	vec3 target_in = vec3(0), target_off = vec3(0), p0_in = vec3(0), v_in = vec3(0), out_in = vec3(0);
+	float rpx_in = 0.0;
+	// (cable56) only the segments listed for this display pixel's screen tile (main.c fill_thin_tubes)
+	const ivec2 tile = clamp(ivec2(floor(uv * vec2(THIN_TILES_X, THIN_TILES_Y))), ivec2(0), ivec2(THIN_TILES_X - 1, THIN_TILES_Y - 1));
+	const int ti = tile.y * THIN_TILES_X + tile.x;
+	const uint entry = global_ubo.thin_tile_list[ti >> 2][ti & 3];
+	const int first = int(entry >> 16), count = int(entry & 0xffffu);
+	for (int j = 0; j < count; j++)
+	{
+		const int ref = first + j;
+		const uint pair = global_ubo.thin_tile_refs[ref >> 3][(ref >> 1) & 3];
+		const int i = int((ref & 1) != 0 ? (pair >> 16) : (pair & 0xffffu));
+		if (i >= n)
+			continue;
+		// (cable56) the plane through the eye and the segment first: a ray not near it is not near the segment
+		const vec4 plane = global_ubo.thin_tubes[i * 3 + 2];
+		if (abs(dot(centre.direction, plane.xyz)) > plane.w)
+			continue;
+		const vec4 p0 = global_ubo.thin_tubes[i * 3];
+		const vec3 v = global_ubo.thin_tubes[i * 3 + 1].xyz - p0.xyz;
+		const float c = dot(v, v);
+		// the axis' point nearest the centre's ray (a unit direction)
+		vec3 w0 = centre.origin - p0.xyz;
+		float b = dot(centre.direction, v), d = dot(centre.direction, w0), e = dot(v, w0);
+		float den = c - b * b;
+		float k = clamp(den > 1e-6 * c ? (e - b * d) / den : 0.0, 0.0, 1.0);
+		const vec3 axis = p0.xyz + k * v;
+		const float along = dot(axis - centre.origin, centre.direction);
+		if (along <= 1.0)
+			continue;
+		// the pixel's size there (by its depth), and the tube's half-width as drawn: its radius, at least half the floor
+		const float px = pixel * along * abs(dot(centre.direction, fwd));
+		if (p0.w >= floor_px * px)
+			continue;   // as wide as the floor's reach: drawn as it is
+		const float half_w = max(p0.w, 0.5 * floor_px * px);
+		const vec3 out_c = centre.origin + along * centre.direction - axis;
+		if (length(out_c) < half_w)
+		{
+			if (along < best_in)
+			{
+				best_in = along;
+				target_in = axis;
+				r_in = p0.w;
+				p0_in = p0.xyz;
+				v_in = v;
+				out_in = out_c;
+				rpx_in = p0.w / max(px, 1e-6);
+			}
+			continue;
+		}
+		// the centre is off it: this sample should not meet the tube either (GL1 leaves the pixel)
+		w0 = ray.origin - p0.xyz;
+		b = dot(ray.direction, v); d = dot(ray.direction, w0); e = dot(v, w0);
+		den = c - b * b;
+		k = clamp(den > 1e-6 * c ? (e - b * d) / den : 0.0, 0.0, 1.0);
+		const vec3 axis_r = p0.xyz + k * v;
+		const float along_r = dot(axis_r - ray.origin, ray.direction);
+		if (along_r > 1.0 && along_r < best_off && length(ray.origin + along_r * ray.direction - axis_r) < 1.05 * p0.w)
+		{
+			best_off = along_r;
+			r_off = p0.w;
+			// past the tube, on the centre's side of it
+			target_off = axis_r + normalize(out_c) * (1.1 * p0.w);
+		}
+	}
+	const int across = int(global_ubo.pt_thin_floor_across);
+	if (best_in < 1e30 && across >= 1)
+	{
+		/* (cable58) ACROSS THE CABLE ONLY. cable56 aimed every sample of a display pixel at the
+		   one axis point nearest the pixel's centre: a steep cable's staircase came out of Ray
+		   Reconstruction as a chain of dashes. Now the sample keeps its own place along the
+		   cable - the axis point nearest ITS ray - and is moved only across it, so the samples
+		   of a pixel, and of neighbouring pixels, spread along the line as the game's
+		   rasterised pixels do. 2 (default): a tube wider than 1.5 pixels (radius over 0.75)
+		   also keeps its shading across its width as GL1 shows it: a sample whose own ray meets
+		   the tube is left as it is, and a moved one lands where the pixel's centre is across
+		   the tube (its offset from the axis, at most 0.8 of the radius) - fully from 2.5 pixels
+		   wide, eased in from 1.5. A thinner tube lands on its axis (its front: the darkest,
+		   boldest line, as 1; offset toward the lit top made oasis' cables 10% paler, cable58) */
+		const float c = dot(v_in, v_in);
+		const vec3 w0 = ray.origin - p0_in;
+		const float b = dot(ray.direction, v_in), d = dot(ray.direction, w0), e = dot(v_in, w0);
+		const float den = c - b * b;
+		const float k = clamp(den > 1e-6 * c ? (e - b * d) / den : 0.0, 0.0, 1.0);
+		const vec3 axis_s = p0_in + k * v_in;
+		const float along_s = dot(axis_s - ray.origin, ray.direction);
+		const vec3 off_s = ray.origin + max(along_s, 0.0) * ray.direction - axis_s;
+		const float dist_s = length(off_s);
+		thin_in = true;
+		thin_centre_ray = centre;
+		// the tube's own surface along the centre ray is at most its radius (and the axis' quarter-radius error) nearer than the axis
+		thin_centre_front = best_in - 1.3 * r_in - 0.1;
+		const float wide = across >= 2 ? clamp((rpx_in - 0.75) / 0.5, 0.0, 1.0) : 0.0;
+		if (wide > 0.0 && along_s > 1.0 && dist_s < 0.9 * r_in)
+			return;   // its own ray meets the tube: left as it is
+		const float oc = length(out_in);
+		target_in = axis_s + (oc > 1e-4 ? out_in * (wide * min(oc, 0.8 * r_in) / oc) : vec3(0));
+	}
+	else if (best_in < 1e30)
+	{
+		thin_in = true;
+		thin_centre_ray = centre;
+		// the tube's own surface along the centre ray is at most its radius (and the axis' quarter-radius error) nearer than the axis
+		thin_centre_front = best_in - 1.3 * r_in - 0.1;
+	}
+	if (best_in < 1e30 || best_off < 1e30)
+	{
+		thin_ray_before = ray;
+		thin_turned = true;
+		const vec3 target = best_in < 1e30 ? target_in : target_off;
+		const float r = best_in < 1e30 ? r_in : r_off;
+		ray.direction = normalize(target - ray.origin);
+		// the tube's front along it is about its distance less one radius: nearer than two, something hides it
+		thin_front = length(target - ray.origin) - 2.0 * r - 0.5;
+	}
+}
+
 void
 main()
 {
@@ -1578,6 +1746,8 @@ main()
 	const vec2 inUV = primary_sample_uv(pixel_center);
 
 	Ray ray = get_primary_ray(inUV);
+	// (thin52, thin54) a far thin cable met as the game's pixel meets it, online (pt_thin_floor)
+	thin_tube_snap(ray, inUV);
 	// the game's far plane (pt_fog_q3_far_clip): past it the sky
 	if (global_ubo.pt_fog_q3_far_clip > 0.0)
 		ray.t_max = q3_game_far_clip(ray.direction, ray.t_max);
@@ -1655,6 +1825,7 @@ main()
 	// it met (half floats), added at the end; and where the effects stop (< 0: the hit)
 	uvec2 view_weapon_glow = uvec2(0);
 	q3_flash_numbers = false;
+	q3_plain_colour = false;
 	float effects_t_max = -1.0;
 	{
 		int cull_mask = PRIMARY_RAY_CULL_MASK;
@@ -1662,7 +1833,39 @@ main()
 		if(global_ubo.pt_show_sky != 0)
 			cull_mask |= AS_FLAG_CUSTOM_SKY;
 
+		/* (cable58, pt_thin_floor_hidden 2) GL1 decides a pixel's depth at its centre: where the
+		   display pixel's centre ray meets something nearer than the cable (a pole, an insulator,
+		   a player, the own gun), that pixel is the nearer thing, so the sample is not turned -
+		   it is traced as it was. Only samples thin_tube_snap turned pay this trace, and it stops
+		   at the tube's front */
+		if (thin_turned && thin_in && global_ubo.pt_thin_floor_hidden >= 2.0 && thin_centre_front > 1.0)
+		{
+			Ray c = thin_centre_ray;
+			c.t_max = min(c.t_max, thin_centre_front);
+			trace_geometry_ray(c, true, cull_mask);
+			if (found_intersection(ray_payload_geometry) && ray_payload_geometry.hit_distance < thin_centre_front)
+			{
+				ray = thin_ray_before;
+				if (global_ubo.pt_fog_q3_far_clip > 0.0)
+					ray.t_max = q3_game_far_clip(ray.direction, ray.t_max);
+				thin_turned = false;
+			}
+		}
+
 		trace_geometry_ray(ray, true, cull_mask);
+
+		/* (cable56, pt_thin_floor_hidden) a sample thin_tube_snap turned onto a far cable that
+		   met something in front of the cable - a wall's edge, a player, the own gun: the cable
+		   is hidden there (GL1's depth test), so the sample is traced again as it was. Turned,
+		   every sample of the band would have met that wall or player along the one line */
+		if (thin_turned && global_ubo.pt_thin_floor_hidden > 0.0 && found_intersection(ray_payload_geometry)
+			&& ray_payload_geometry.hit_distance < thin_front)
+		{
+			ray = thin_ray_before;
+			if (global_ubo.pt_fog_q3_far_clip > 0.0)
+				ray.t_max = q3_game_far_clip(ray.direction, ray.t_max);
+			trace_geometry_ray(ray, true, cull_mask);
+		}
 
 		/* (pt_fog_q3_far_clip: past PRIMARY_RAY_T_MAX only a plain surface is
 		   taken. Water, glass, a mirror or a see-through sheet there would go on
@@ -2141,6 +2344,14 @@ main()
 			}
 		}
 		const float effects_alpha = effects.a;
+		/* (tracer56, pt_q3_plain_after_rr) only a stack of plain adds in front (an ET tracer,
+		   its bullet debris): stored in the layer as any effect - so the map's fog takes it at
+		   its own depth there - and marked (store_particle_motion); compositing.comp then lays
+		   it over the picture's fogged mean (the sky too) in the screen's numbers as GL1 adds
+		   it, hands that past Ray Reconstruction (IMG_PT_PLAIN_FX) and empties RR's layer
+		   there. Not with a blended card or the own gun's flash in the same pixel */
+		q3_plain_colour = particle_layer && global_ubo.pt_q3_plain_after_rr > 0.0 && !q3_flash_numbers
+			&& et_soft_plain(ray_payload_effects) && unpackHalf4x16(ray_payload_effects.transparency).a <= 1.0 / 512.0;
 		if (particle_layer)
 		{
 			// stored now, not after the march: holding the overlay through it as well

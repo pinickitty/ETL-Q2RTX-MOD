@@ -164,24 +164,40 @@ void update_payload_d3glow(inout RayPayloadEffects rp, vec3 shown)
 /* (gl1_19) one more Enemy Territory soft add (pt_logic_sprite, etl_fx_soft_add): its
    -ln(1 - s) summed in the same place, .w 1 marking the sum as ET's (Doom 3's never
    share a map with it) */
-void update_payload_etsoft(inout RayPayloadEffects rp, vec3 v)
+/* (thin52) `plain`: an ET plain add (a tracer, GL_ONE GL_ONE; etl_fx_add_gl1). While the stack
+   holds only plain adds its .w is negative (-1, or -(2 + the place)): compositing.comp adds it
+   to the screen's numbers in full, as GL1 adds it; one soft add in it makes it a soft stack */
+float et_soft_mark(float w_old, float w_new, bool plain)
+{
+	const bool all_plain = plain && (abs(w_old) < 0.5 || w_old < 0.0);
+	return all_plain ? -w_new : w_new;
+}
+
+void update_payload_etsoft(inout RayPayloadEffects rp, vec3 v, bool plain)
 {
 	vec4 sum = unpackHalf4x16(rp.d3_glow);
 	sum.rgb = min(sum.rgb + max(v, vec3(0)), vec3(64.0));
-	sum.w = 1.0;
+	sum.w = et_soft_mark(sum.w, 1.0, plain);
 	rp.d3_glow = packHalf4x16(sum);
 }
 
 /* (fx21, etl_fx_soft_order) the same, the stack's place kept in .w as 2 + the place of its
    front card - sprite_order_t's: its place in GL1's drawing order, or its depth - for
    et_soft_compose */
-void update_payload_etsoft_ordered(inout RayPayloadEffects rp, vec3 v, float place)
+void update_payload_etsoft_ordered(inout RayPayloadEffects rp, vec3 v, float place, bool plain)
 {
 	vec4 sum = unpackHalf4x16(rp.d3_glow);
 	sum.rgb = min(sum.rgb + max(v, vec3(0)), vec3(64.0));
 	place = clamp(place, 0.0, 60000.0);
-	sum.w = 2.0 + (sum.w >= 1.5 ? min(sum.w - 2.0, place) : place);
+	const float w = abs(sum.w);
+	sum.w = et_soft_mark(sum.w, 2.0 + (w >= 1.5 ? min(w - 2.0, place) : place), plain);
 	rp.d3_glow = packHalf4x16(sum);
+}
+
+// (thin52) the stack holds only plain adds (et_soft_mark)
+bool et_soft_plain(in RayPayloadEffects rp)
+{
+	return unpackHalf4x16(rp.d3_glow).w < -0.5;
 }
 
 /* ... and the stack as the game's screen has it: S = 1 - (1 - s1)(1 - s2).. channel
@@ -193,7 +209,7 @@ void update_payload_etsoft_ordered(inout RayPayloadEffects rp, vec3 v, float pla
 vec4 et_soft_layer(in RayPayloadEffects rp)
 {
 	vec4 g = unpackHalf4x16(rp.d3_glow);
-	if (g.w < 0.5 || global_ubo.pt_maxlight <= 0.0)
+	if (abs(g.w) < 0.5 || global_ubo.pt_maxlight <= 0.0)
 		return vec4(0);
 	vec3 S = clamp(vec3(1.0) - exp(-max(g.rgb, vec3(0))), vec3(0), vec3(1));
 	float a = max(S.r, max(S.g, S.b));
@@ -212,7 +228,7 @@ vec3 d3_glow_radiance(in RayPayloadEffects rp)
 {
 	vec4 g4 = unpackHalf4x16(rp.d3_glow);
 	vec3 g = g4.rgb;
-	if (max(g.r, max(g.g, g.b)) <= 0.0 || global_ubo.pt_d3_glow <= 0.0 || g4.w > 0.5)
+	if (max(g.r, max(g.g, g.b)) <= 0.0 || global_ubo.pt_d3_glow <= 0.0 || abs(g4.w) > 0.5)
 		return vec3(0);
 	vec3 shown = pow(clamp(g, vec3(0), vec3(1)), vec3(2.2));
 	float lum_shown = luminance(shown);
@@ -232,7 +248,7 @@ vec4 et_soft_compose(in RayPayloadEffects rp, vec4 et, vec4 t)
 {
 	// k: 0 the stack in front of the other effects, 1 under them
 	float k = 0.0;
-	float w = unpackHalf4x16(rp.d3_glow).w;
+	float w = abs(unpackHalf4x16(rp.d3_glow).w);
 	if (w >= 1.5 && t.a > 0.0)
 	{
 		float place = w - 2.0;
@@ -256,7 +272,9 @@ vec4 et_soft_compose(in RayPayloadEffects rp, vec4 et, vec4 t)
 		const vec4 ne = vec4(linear_to_srgb(ce) * et.a, et.a);
 		const vec4 nt = vec4(linear_to_srgb(ct) * t.a, t.a);
 		// over the others: S + (1 - S) x theirs, channel by channel, as GL1 lays it
-		const vec4 n = mix(vec4(ne.rgb + (vec3(1.0) - ne.rgb) * nt.rgb, ne.a + (1.0 - ne.a) * nt.a), nt + (1.0 - t.a) * ne, k);
+		// (thin52) a plain add's stack (a tracer): S + theirs, held at full scale
+		const vec3 over = et_soft_plain(rp) ? min(ne.rgb + nt.rgb, vec3(1.0)) : ne.rgb + (vec3(1.0) - ne.rgb) * nt.rgb;
+		const vec4 n = mix(vec4(over, ne.a + (1.0 - ne.a) * nt.a), nt + (1.0 - t.a) * ne, k);
 		const vec3 extra = mix(xe + (1.0 - et.a) * xt, xt + (1.0 - t.a) * xe, k);
 		if (n.a <= 1.0 / 512.0)
 			return vec4(extra, n.a);

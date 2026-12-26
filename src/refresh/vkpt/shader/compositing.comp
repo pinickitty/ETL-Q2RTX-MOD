@@ -96,11 +96,17 @@ bool q3_layer_flash = false;
 /* pt_q3_effect_layer_in_numbers (global_ubo.h): what the game's framebuffer shows for a
    layer of premultiplied numbers `n` at alpha `a` over the light `b`, in the numbers of
    full light `white`, made light again */
+// (thin52) the layer is a plain add's stack (a tracer): held at full scale as GL1's screen is
+bool q3_layer_plain = false;
+
 vec3 q3_layer_over_in_numbers(vec3 n, float a, vec3 b, float white, vec3 e)
 {
 	// (fx23) e: what more of the picture behind each channel lets through (pt_q3_soft_through)
 	// (fog33, pt_q3_layer_add_numbers) q3_layer_add_n: an added glow's numbers, added here
-	vec3 shown = n + q3_layer_add_n + ((1.0 - a) + e) * linear_to_srgb(max(b, vec3(0.0)) / white);
+	const vec3 bn = linear_to_srgb(max(b, vec3(0.0)) / white);
+	vec3 shown = n + q3_layer_add_n + ((1.0 - a) + e) * bn;
+	if (q3_layer_plain)
+		shown = min(shown, max(vec3(1.0), bn));
 	return srgb_to_linear(clamp(shown, vec3(0.0), vec3(64.0))) * white;
 }
 
@@ -144,7 +150,11 @@ vec4 q3_layer_in_numbers(vec4 layer, vec3 behind, float soft)
 		extra = vec3(0.0);
 	}
 	const vec3 n = linear_to_srgb(c) * a;
-	const vec3 e = clamp(soft, 0.0, 1.0) * clamp(vec3(1.0) - n / max(max(n.r, max(n.g, n.b)), 1e-4), vec3(0.0), vec3(1.0));
+	/* (thin52) a plain add's stack (a tracer, GL_ONE GL_ONE): all of what is behind through,
+	   s + behind as GL1 adds it - not the soft add's 1 - s (short by s x behind: over
+	   fueldump's snow two thirds of a tracer's added red) */
+	const vec3 e = q3_layer_plain ? vec3(clamp(soft, 0.0, 1.0))
+		: clamp(soft, 0.0, 1.0) * clamp(vec3(1.0) - n / max(max(n.r, max(n.g, n.b)), 1e-4), vec3(0.0), vec3(1.0));
 	const vec3 b = clamp(behind, vec3(0.0), vec3(64.0 * white));
 	const vec3 target = q3_layer_over_in_numbers(n, a, b, white, e);
 	const vec3 h = max(b * 0.05, vec3(white * 1e-3));
@@ -358,29 +368,80 @@ main()
 	   this picture as the game lays them, in the numbers of full light, at the picture's
 	   mean (fogged as the colour is). Only where the eye's surface is the whole pixel:
 	   a split's two fields are put together after this pass. */
-	// (core35) the own flash's mark (primary_rays.rgen store_particle_motion: .z + 8)
+	// (core35) the own flash's mark (primary_rays.rgen store_particle_motion: .z + 16; thin54: was 8,
+	// which a plain add's mark without a vector, -2..-3, reached)
 	float layer_z = 0.0;
 	if (layer_numbers && (global_ubo.pt_q3_soft_through > 0.0 || global_ubo.pt_q3_layer_add_numbers > 1.5))
 	{
 		layer_z = imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).z;
-		q3_layer_flash = global_ubo.pt_q3_layer_add_numbers > 1.5 && layer_z > 6.5;
-		if (layer_z > 6.5)
-			layer_z -= 8.0;
+		q3_layer_flash = global_ubo.pt_q3_layer_add_numbers > 1.5 && layer_z > 8.5;
+		if (layer_z > 8.5)
+			layer_z -= 16.0;
 	}
+	bool plain_colour = false;
+	vec4 plain_fx = vec4(0.0);   // (tracer56) what goes past RR here: premultiplied, x STORAGE_SCALE_HDR
+	bool layer_laid = false;     // (tracer58, pt_q3_plain_debug) the block below ran
+	/* (tracer58) A TRACER OVER A SPLIT PIXEL (ice, water, glass: reflection and refraction fields,
+	   put together after this pass) is handed past RR too, laid over this field's picture - in the
+	   screen's numbers a plain add is s + behind, so which field is behind only moves where the
+	   sum clips. It stayed in RR's layer before: fueldump's frozen river took the first ~200 pixels
+	   of every side-on tracer from its gun, faint (pt_q3_plain_debug 1: magenta) */
+	const bool split_pixel = bitCount(checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) > 1;
+	const bool split_plain = split_pixel && global_ubo.pt_q3_plain_after_rr > 0.0 && global_ubo.pt_q3_soft_through > 0.0
+		&& (layer_z >= 4.5 || layer_z <= -3.5);
 	if(layer_numbers && (fx_layer.a > 1.0 / 512.0 || (global_ubo.pt_q3_layer_add_numbers > 0.0
 		&& (global_ubo.pt_q3_layer_add_numbers < 1.5 || q3_layer_flash) && any(greaterThan(fx_layer.rgb, vec3(0.0)))))
-		&& bitCount(checkerboard_flags & CHECKERBOARD_FLAG_FIELD_MASK) <= 1)
+		&& (!split_pixel || split_plain))
 	{
 		const vec3 behind = q3_compose_fog(ipos, mean_color, mean_color);
 		float soft = 0.0;
 		if (global_ubo.pt_q3_soft_through > 0.0)
 		{
-			const float z = layer_z;
+			float z = layer_z;
+			/* (thin52) 3 + share / -2 - share: a plain add's stack; (thin54, tracer56) 5 + share /
+			   -4 - share: one that is the pixel's only effect, to be handed past Ray Reconstruction
+			   (primary_rays.rgen store_particle_motion, q3_plain_colour; pt_q3_plain_after_rr) */
+			plain_colour = global_ubo.pt_q3_plain_after_rr > 0.0 && (z >= 4.5 || z <= -3.5);
+			if (z >= 4.5 || z <= -3.5)
+				z = (z >= 4.5) ? z - 2.0 : z + 2.0;
+			q3_layer_plain = z >= 2.5 || z <= -1.5;
+			if (q3_layer_plain)
+				z = (z >= 2.5) ? z - 2.0 : z + 2.0;
 			soft = (z >= 0.5) ? z - 1.0 : -z;
 		}
 		vec4 laid = q3_layer_in_numbers(vec4(fx_layer.rgb / STORAGE_SCALE_HDR, fx_layer.a), behind, soft);
-		imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, vec4(laid.rgb * STORAGE_SCALE_HDR, laid.a));
+		const bool layer_was_plain = q3_layer_plain;
+		layer_laid = true;
+		q3_layer_plain = false;
+		/* (tracer56, pt_q3_plain_after_rr) an ET tracer alone: laid here as RR would lay its layer
+		   (rgb + (1 - a) x the picture) - fogged at its own depth above (pt_fog_q3_effects), over
+		   the fogged picture, the sky's too, in the screen's numbers (GL1's s + behind) - and
+		   handed PAST Ray Reconstruction: IMG_PT_PLAIN_FX, laid over RR's output, at the display's
+		   pixels, by tone_mapping_apply.comp. RR's layer is emptied here. In RR's layer (and,
+		   thin54, in the colour RR denoises) a line two pixels wide that moves ~100 pixels a
+		   frame met no history of itself: RR's upscale blended it with the frames before, and
+		   kept under half its light and two thirds of its length (thin52, thin54). */
+		if (plain_colour)
+		{
+			plain_fx = vec4(laid.rgb * STORAGE_SCALE_HDR, laid.a);
+			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, vec4(0.0));
+		}
+		else
+		{
+			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, vec4(laid.rgb * STORAGE_SCALE_HDR, laid.a));
+			/* (tracer58, pt_q3_plain_debug) what stayed in RR's layer: alpha -1 a tracer's stack that
+			   shared its pixel with another effect, -2 any other effect (tone_mapping_apply.comp) */
+			if (global_ubo.pt_q3_plain_debug > 0.0)
+				plain_fx = vec4(0.0, max(laid.r, max(laid.g, laid.b)) * STORAGE_SCALE_HDR, 0.0, layer_was_plain ? -1.0 : -2.0);
+		}
 	}
+	// (tracer58, pt_q3_plain_debug) an effect in RR's layer that the block above never saw (a split
+	// pixel's two fields, or the layer not laid in numbers): alpha -3
+	if (global_ubo.pt_q3_plain_debug > 0.0 && !layer_laid && any(notEqual(fx_layer, vec4(0.0))))
+		plain_fx = vec4(0.0, max(fx_layer.r, max(fx_layer.g, fx_layer.b)), 0.0, -3.0);
+	// (tracer56) every pixel of field 0 written each frame the image is read (main.c resolves the cvar)
+	if (global_ubo.pt_q3_plain_after_rr > 0.0 && ipos.x < global_ubo.pt_field_offset)
+		imageStore(IMG_PT_PLAIN_FX, ipos, plain_fx);
 
 	// pt_dlss_bt_guide 1: put back the OPAQUE part of the overlay - sky and emissive -
 	// that primary_rays / reflect_refract accumulated in IMG_PT_BEFORE_TRANSPARENT, blended

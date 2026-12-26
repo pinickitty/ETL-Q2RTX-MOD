@@ -171,6 +171,10 @@ typedef struct r_quad_s {
 // alpha, in the game's numbers, laid on the albedo of the surface behind it as the darkening marks are, not as a black
 // colour in the effects' layer (an ET bullet hole; client etl.c etl_decals_ink, review_day/fixes/far29)
 #define R_QUAD_INK 32768
+// with R_QUAD_SOFT_ADD: a PLAIN add (GL_ONE GL_ONE: ET's tracers) - added to the screen's numbers in full, as GL1 adds
+// it (s + what is behind, clipped at full scale), not as a soft add's s + (1 - s) x behind (client etl.c
+// etl_fx_add_gl1; review_day/fixes/thin52)
+#define R_QUAD_PLAIN_ADD 65536
 
 #define DLIGHT_CUTOFF       64
 

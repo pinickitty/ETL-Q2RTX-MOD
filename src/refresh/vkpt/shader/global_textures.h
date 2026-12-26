@@ -121,6 +121,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	IMG_DO(PT_REFLECT_FLOW_TARGET,    73, R32G32B32A32_SFLOAT, rgba32f, IMG_WIDTH,           IMG_HEIGHT     ) \
 	IMG_DO(PT_FLOW_FILTER,            74, R32G32_UINT,         rg32ui,  IMG_WIDTH,           IMG_HEIGHT     ) \
 	IMG_DO(UI_NUMBERS,                75, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_UNSCALED,  IMG_HEIGHT_UNSCALED) \
+	IMG_DO(PT_PLAIN_FX,               76, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_TAA,       IMG_HEIGHT_TAA ) \
 
 
 /* PT_PRIMARY_DIST: THE DISTANCE TO THE FIRST HIT, KEPT WHERE reflect_refract CANNOT
@@ -198,7 +199,14 @@ with this program; if not, write to the Free Software Foundation, Inc.,
    numbers before the screen's gamma - rgb what it adds, alpha what is left of the
    picture under it (premultiplied; cleared to 0 0 0 1). Drawn and read only by the
    2D layer's passes (stretch_pic.vert/.frag, spec_ui_mode 1 and 2). */
-#define NUM_IMAGES_BASE     76
+/* PT_PLAIN_FX: AN ENEMY TERRITORY TRACER PAST RAY RECONSTRUCTION (pt_q3_plain_after_rr,
+   global_ubo.h; review_day/fixes/tracer56). Where the only effect in front of the eye's
+   surface is a stack of plain adds (a tracer, its debris), compositing.comp lays it here, as
+   RR's layer would hold it (premultiplied rgb x STORAGE_SCALE_HDR, alpha), and empties RR's
+   layer there; every other pixel of field 0 0. tone_mapping_apply.comp lays it over RR's
+   output at the display's pixels, read where each sample was traced (its jitter). Render
+   pixels, as DLSS_PARTICLE_LAYER; written and read only while the cvar is on. */
+#define NUM_IMAGES_BASE     77
 
 #define LIST_IMAGES_A_B \
 	IMG_DO(PT_VISBUF_PRIM_A,          NUM_IMAGES_BASE + 0,  R32G32_UINT,         rg32ui,  IMG_WIDTH_MGPU,      IMG_HEIGHT     ) \

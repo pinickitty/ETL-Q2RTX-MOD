@@ -199,6 +199,7 @@ typedef struct {
     q3array_t               clipbrushes;    // q3clipbrush_t
 #if USE_REF
     q3array_t               tris;           // q3tri_t
+    q3array_t               tubes;          // float[8]: THIN TUBES
     int                     numfoliage;     // Enemy Territory: places a foliage mesh stands at
     int                     numtufts;       // ... of them lit by their own light (A TUFT'S OWN LIGHT)
     float                   *vertlight;     // per drawvert (A DECAL'S OWN LIGHT), or NULL
@@ -239,6 +240,7 @@ static void free_load(q3load_t *L)
     array_free(&L->clipbrushes);
 #if USE_REF
     array_free(&L->tris);
+    array_free(&L->tubes);
     Z_Free(L->weldverts);
     Z_Free(L->edges);
     Z_Free(L->surfedgeedge);
@@ -1217,6 +1219,10 @@ static bool curve_own_light(const q3load_t *L, const q3dsurface_t *s, int shader
 }
 #endif
 
+#if USE_REF
+static void note_thin_tube(q3load_t *L, int surfnum, const q3vtx_t *grid, int cols, int rows);
+#endif
+
 static void build_patch(q3load_t *L, int surfnum)
 {
     const q3dsurface_t *s = &L->surfaces[surfnum];
@@ -1270,6 +1276,7 @@ static void build_patch(q3load_t *L, int surfnum)
 
     q3vtx_t *grid = tessellate_patch(ctrl, width, height, L->drawsteps + base,
                                      L->drawsteps + base + uspans, &cols, &rows, curve_own_light(L, s, shader));
+    note_thin_tube(L, surfnum, grid, cols, rows);
 
     /* A curved decal is lifted off what it lies on as a flat one is
        (build_trisurf, A DECAL LYING ON ITS WALL): fueldump's tank tracks are
@@ -1314,6 +1321,90 @@ static void build_patch(q3load_t *L, int surfnum)
 }
 
 #if USE_REF
+/* THIN TUBES (2026-12-25, review_day/fixes/thin52; vkpt main.c pt_thin_floor). oasis' cables
+   from the pole to the roof are curved patches of textures/metal_misc/ametal_m03dm, 9 x 3
+   control points: a ring 2 units across, drawn along the cable - real geometry, not a
+   cut-out picture, so the far wire's floor (pt_mask_floor) never reaches them. Past ~1000
+   units they are thinner than a pixel: the game draws a pixel whole where its centre falls
+   on the cable (a bold dark line), ours sees it at a new place each frame and the average is
+   a pale grey line. Noted here: a world patch whose every row (or every column) of its
+   tessellated grid is a closed ring no wider than Q3_TUBE_RADIUS round its centre, as the
+   segments between those centres - each p0, radius, p1 (vkpt main.c fill_thin_tubes,
+   primary_rays.rgen thin_tube_snap) */
+#define Q3_TUBE_RADIUS  3.0f
+
+static void note_thin_tube(q3load_t *L, int surfnum, const q3vtx_t *grid, int cols, int rows)
+{
+    const int fs = LittleLong(L->models[0].firstSurface), ns = LittleLong(L->models[0].numSurfaces);
+    if (surfnum < fs || surfnum >= fs + ns)
+        return;     // a brush model's (a mover's) patch: not where the world is
+    for (int dir = 0; dir < 2; dir++) {
+        // dir 0: each row of the grid a ring (round its columns), the cable along the rows; 1: the other way
+        const int nring = dir ? rows : cols, nalong = dir ? cols : rows;
+        if (nring < 4 || nalong < 2 || nalong > 129)
+            continue;
+        vec3_t centre[129];
+        float radius[129], widest = 0.f, length = 0.f;
+        bool tube = true;
+        for (int a = 0; a < nalong && tube; a++) {
+            const q3vtx_t *first = dir ? &grid[a] : &grid[a * cols];
+            const q3vtx_t *last = dir ? &grid[(nring - 1) * cols + a] : &grid[a * cols + nring - 1];
+            if (Distance(first->xyz, last->xyz) > 0.05f) {
+                tube = false;
+                break;
+            }
+            VectorClear(centre[a]);
+            for (int k = 0; k < nring - 1; k++)
+                VectorAdd(centre[a], (dir ? &grid[k * cols + a] : &grid[a * cols + k])->xyz, centre[a]);
+            VectorScale(centre[a], 1.f / (nring - 1), centre[a]);
+            radius[a] = 0.f;
+            for (int k = 0; k < nring - 1; k++)
+                radius[a] = max(radius[a], Distance(centre[a], (dir ? &grid[k * cols + a] : &grid[a * cols + k])->xyz));
+            if (radius[a] > Q3_TUBE_RADIUS || radius[a] < 0.05f)
+                tube = false;
+            widest = max(widest, radius[a]);
+            if (a > 0)
+                length += Distance(centre[a - 1], centre[a]);
+        }
+        // a cable, not a knob or a ring: at least four of its widths long
+        if (!tube || length < 8.f * widest)
+            continue;
+        /* as few segments as keep to the axis within a quarter of its radius (a sagging cable
+           of 16 rows is 2-4 of them): fewer for vkpt's per-frame list (MAX_THIN_TUBES) */
+        for (int a = 0; a + 1 < nalong; ) {
+            int b = a + 1;
+            for (int c = b + 1; c < nalong; c++) {
+                vec3_t ac, ak;
+                VectorSubtract(centre[c], centre[a], ac);
+                const float acl2 = DotProduct(ac, ac);
+                bool straight = acl2 > 1e-4f;
+                for (int k = a + 1; k < c && straight; k++) {
+                    VectorSubtract(centre[k], centre[a], ak);
+                    const float along = DotProduct(ak, ac) / acl2;
+                    vec3_t off;
+                    VectorMA(ak, -along, ac, off);
+                    straight = VectorLength(off) <= 0.25f * widest;
+                }
+                if (!straight)
+                    break;
+                b = c;
+            }
+            if (Distance(centre[a], centre[b]) >= 0.01f) {
+                float r = 0.f;
+                for (int k = a; k <= b; k++)
+                    r = max(r, radius[k]);
+                float *t = array_push(&L->tubes);
+                VectorCopy(centre[a], t);
+                t[3] = r;
+                VectorCopy(centre[b], t + 4);
+                t[7] = 0.f;
+            }
+            a = b;
+        }
+        return;
+    }
+}
+
 // a polygonOffset decal that only darkens what is under it, while decals are
 // lifted (map_q3_decal_lift) and map_q3_decal_dark is 0: not drawn - see
 // build_trisurf's "BUT NOT ONE THAT ONLY DARKENS"
@@ -3800,6 +3891,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     L.clipbrushes = (q3array_t)ARRAY(q3clipbrush_t);
 #if USE_REF
     L.tris = (q3array_t)ARRAY(q3tri_t);
+    L.tubes = (q3array_t)ARRAY(float[8]);
 #endif
     L.leafbrushlist = (q3array_t)ARRAY(int);
 
@@ -3900,6 +3992,7 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     memsize += HUNK_SIZE(numfaces, mface_t);
     memsize += HUNK_SIZE(numfaces, byte);       // corner_light_shown
     memsize += HUNK_SIZE(numfaces, byte);       // q3_lightmapped
+    memsize += HUNK_SIZE(max(L.tubes.count, 1), float[8]);     // q3_tubes
     memsize += HUNK_SIZE(L.numweldverts, mvertex_t);
     memsize += HUNK_SIZE(L.numedges, medge_t);
     memsize += HUNK_SIZE(numfaces * 3, msurfedge_t);
@@ -4353,6 +4446,13 @@ int BSP_LoadQ3(bsp_t *bsp, const byte *buf, size_t filelen)
     bsp->numfogvolumes = numfogvolumes;
     bsp->fogvolumes = ALLOC(sizeof(mfogvolume_t) * max(numfogvolumes, 1));
     build_fog_volumes(&L, bsp->fogvolumes);
+
+    // THIN TUBES
+    bsp->q3_numtubes = L.tubes.count;
+    bsp->q3_tubes = ALLOC(sizeof(float[8]) * max(L.tubes.count, 1));
+    if (L.tubes.count)
+        memcpy(bsp->q3_tubes, L.tubes.data, sizeof(float[8]) * L.tubes.count);
+    Com_DPrintf("%s: %d thin tube segments\n", __func__, L.tubes.count);
 #endif
 
     //

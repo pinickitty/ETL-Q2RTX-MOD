@@ -800,11 +800,13 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				if (transparent.a < -2.5)
 				{
 					// (fx21) -3.5: at its place, unfogged - etl_fx_soft_order
-					const bool ordered = transparent.a < -3.25;
+					// (thin52) -4 / -4.5: a plain add (a tracer), the same with that mark
+					const bool plain = transparent.a < -3.75;
+					const bool ordered = transparent.a < (plain ? -4.25 : -3.25);
 					if (ordered)
-						update_payload_etsoft_ordered(ray_payload_effects, transparent.rgb, sprite_order_t(primitiveID, hitT));
+						update_payload_etsoft_ordered(ray_payload_effects, transparent.rgb, sprite_order_t(primitiveID, hitT), plain);
 					else
-						update_payload_etsoft(ray_payload_effects, transparent.rgb);
+						update_payload_etsoft(ray_payload_effects, transparent.rgb, plain);
 					update_payload_dominant(ray_payload_effects, clamp(1.0 - exp(-max(transparent.r, max(transparent.g, transparent.b))), 1e-3, 1.0), hitT, ordered ? DOMINANT_NOFOG : 0u);
 					transparent = vec4(0);
 				}

@@ -64,6 +64,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define SPRITE_INFO_MIP        8192 // r_quad_t R_QUAD_MIP: its picture mipped by the pixel's footprint; sprite_info[4] its side in world units (etl_fx_stages)
 #define SPRITE_INFO_STAGE      16384 // r_quad_t R_QUAD_STAGE: a further stage, drawn only as the game lays it (etl_fx_stages)
 #define SPRITE_INFO_INK        32768 // r_quad_t R_QUAD_INK (with DARKEN): what is under it times 1 - its picture's alpha (etl_decals_ink)
+/* (thin52) SPRITE_INFO_FILTER with SPRITE_INFO_SOFT_ADD (not DARKEN): r_quad_t R_QUAD_PLAIN_ADD - a plain add (an ET
+   tracer, GL_ONE GL_ONE), added to the screen's numbers in full (etl_fx_add_gl1) */
+#define SPRITE_INFO_PLAIN_ADD  SPRITE_INFO_FILTER
 #define SPRITE_INFO_ORDER_SHIFT 16  // bits 16-31: r_quad_t.order, its place in the game's drawing order (GL1 ORDER, pt_q3_effect_gl_order); 0 by distance
 #define SPRITE_UV_SCALE        4096.0f  // 16 bits signed: +-8, in 1/4096ths
 
@@ -1646,6 +1649,29 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 				s = max(-32768, min(32767, s));
 				t = max(-32768, min(32767, t));
 				sprite_info[4 + k] = ((uint32_t)(uint16_t)(int16_t)t << 16) | (uint32_t)(uint16_t)(int16_t)s;
+			}
+		}
+		/* (thin52, etl_fx_add_gl1) an ET plain add (a tracer): added in full to the screen's
+		   numbers - the soft add's flag stays (its picture's numbers, the game's full light) */
+		if ((q->flags & R_QUAD_PLAIN_ADD) && (sprite_info[3] & SPRITE_INFO_SOFT_ADD) && q->blend == DECAL_ADD)
+		{
+			sprite_info[3] |= SPRITE_INFO_PLAIN_ADD;
+			/* (tracer56, pt_q3_plain_after_rr) its short edge for the read across the pixel
+			   (path_tracer_hit_shaders.h): the world length, 7 bits of log2 in eighths, in
+			   the tint's spare low byte (a soft add's tint is its rgb), bit 7 the edge */
+			if (sprite_info[3] & SPRITE_INFO_UV)
+			{
+				vec3_t e1, e2;
+				VectorSubtract(q->corner[1], q->corner[0], e1);
+				VectorSubtract(q->corner[3], q->corner[0], e2);
+				const float l1 = VectorLength(e1), l2 = VectorLength(e2);
+				const float edge = min(l1, l2);
+				sprite_info[2] &= ~0xffu;
+				if (edge > 0.f)
+				{
+					const int b = (int)floorf(log2f(edge) * 8.f + 64.5f);
+					sprite_info[2] |= (uint32_t)max(1, min(b, 127)) | (l2 < l1 ? 128u : 0u);
+				}
 			}
 		}
 		if (q->order > 0)

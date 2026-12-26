@@ -2687,6 +2687,10 @@ static int etl_fx_shader(const char *name)
         if (etl.fx[index].blend == DECAL_ADD && stage->dst_blend == Q3BF_ONE &&
             (stage->src_blend == Q3BF_ONE || stage->src_blend == Q3BF_SRC_ALPHA))
             etl.fx[index].plain_add = stage->src_blend == Q3BF_SRC_ALPHA ? 2 : 1;
+        // (thin54) which effects etl_fx_add_gl1 reaches (once a shader a world; developer 1)
+        if (etl.fx[index].plain_add)
+            Com_DPrintf("etl_fx_add_gl1: %s is a plain add (%s GL_ONE)\n", name,
+                        etl.fx[index].plain_add == 2 ? "GL_SRC_ALPHA" : "GL_ONE");
         etl.fx[index].black = black;
         if (black) {
             etl.fx[index].rgbgen = Q3RGB_CONST;
@@ -3277,6 +3281,45 @@ static void etl_add_rail(const ete_entity_t *e)
     }
 }
 
+/* A TRACER AS GL1 ADDS IT (etl_fx_add_gl1, 2026-12-25, review_day/fixes/thin52). The game's
+   tracer (cg_weapons.c CG_DrawTracer, CG_AddMovingTracer: gfx/misc/tracer, blendFunc GL_ONE
+   GL_ONE, tracer2.jpg, a round orange glow) is a poly 160 units long and 1.6 wide flying 4500
+   units a second along itself. Side-on 450 units off over fueldump's snow the game showed a
+   thin orange streak ~180 pixels long, red +56 along it and +135 at its middle, in a third
+   of the frames; ours a faint short one (+24, +47). Two causes:
+   - GL1 ADDS IT IN FULL: s + what is behind. Ours laid it as a soft add (etl_fx_add_numbers:
+     s + (1 - s) x behind), short by s x behind - two thirds of a dim streak over the snow
+     (~0.7). 1: a plain add's poly is marked (R_QUAD_PLAIN_ADD): vkpt compositing.comp
+     q3_layer_in_numbers lets all of what is behind through, s + behind in the screen's
+     numbers, clipped at full scale as GL1's screen is.
+   - RAY RECONSTRUCTION'S EFFECTS LAYER KEPT LITTLE OF IT: RR's upscale is temporal, and a
+     2-pixel line ~100 pixels further on each frame finds no history of itself (offline A/B:
+     peak +32 in the layer, +86 with the effects in the colour). (tracer56) vkpt
+     pt_q3_plain_after_rr: a pixel whose only effects are such polys is handed PAST RR and
+     laid over its output (compositing.comp, tone_mapping_apply.comp), the picture read across
+     the display pixel as GL1's anisotropic filter reads it; online side-on over snow red +55
+     -> ~+90 at the middle of a whole tracer (stock +137), over the sky as stock.
+   Polys of a plain-add shader only (the tracers, the bullet debris of the same shader).
+   1 (alone): the add above. pt_q3_plain_after_rr above 0 marks them too, the mark being how
+   the renderer tells them. 0 (and pt_q3_plain_after_rr 0) = as before. */
+static cvar_t *etl_fx_add_gl1;
+
+static bool etl_plain_add_marked(void)
+{
+    static cvar_t *after_rr;
+    if (etl_fx_add_gl1 && etl_fx_add_gl1->integer > 0)
+        return true;
+    if (!after_rr)
+        after_rr = Cvar_FindVar("pt_q3_plain_after_rr");   // the renderer's (vkpt global_ubo.h)
+    return after_rr && after_rr->value > 0.0f;
+}
+
+static void etl_poly_gl1_add(r_quad_t *q, int fx)
+{
+    if (etl.fx[fx].plain_add && (q->flags & R_QUAD_SOFT_ADD) && q->blend == DECAL_ADD && etl_plain_add_marked())
+        q->flags |= R_QUAD_PLAIN_ADD;
+}
+
 // a poly: a convex fan, or triangles, in quads of their own texture coordinates
 static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
 {
@@ -3309,6 +3352,7 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
             etl_quad_corner(q, 3, &v[ix[t + 2]]);
             if (etl.fx[fx].rain)
                 etl_widen_drop(q, v[ix[t + 1]].rgba[3]);
+            etl_poly_gl1_add(q, fx);
         }
         return;
     }
@@ -3323,6 +3367,7 @@ static void etl_add_poly(const ete_scene_t *scene, const ete_poly_t *p)
         etl_quad_corner(q, 1, &v[i]);
         etl_quad_corner(q, 2, &v[i + 1]);
         etl_quad_corner(q, 3, &v[i + 2 < p->num_verts ? i + 2 : i + 1]);
+        etl_poly_gl1_add(q, fx);
     }
 }
 
@@ -6772,6 +6817,7 @@ void CL_ETL_Init(void)
     etl_fx_preload = Cvar_Get("etl_fx_preload", "1", 0);
     etl_fx_soft_add = Cvar_Get("etl_fx_soft_add", "0", 0);
     etl_fx_add_numbers = Cvar_Get("etl_fx_add_numbers", "0", 0);
+    etl_fx_add_gl1 = Cvar_Get("etl_fx_add_gl1", "0", 0);
     etl_fx_soft_order = Cvar_Get("etl_fx_soft_order", "0", 0);
     etl_fx_nofog = Cvar_Get("etl_fx_nofog", "0", 0);
     etl_fx_stages = Cvar_Get("etl_fx_stages", "0", 0);

@@ -169,6 +169,48 @@ vec3 author_overlay(vec3 color, ivec2 ipos, ivec2 screenSize)
     return color;
 }
 
+vec4 plain_fx_at(ivec2 p, ivec2 size)
+{
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size)))
+        return vec4(0.0);
+    return imageLoad(IMG_PT_PLAIN_FX, p);
+}
+
+vec3 plain_fx_over(vec3 color, ivec2 ipos, ivec2 screenSize)
+{
+    const ivec2 rsize = ivec2(global_ubo.width, global_ubo.height);
+    const vec2 at = (vec2(ipos) + vec2(0.5)) * (vec2(rsize) / vec2(screenSize)) - vec2(0.5) - global_ubo.sub_pixel_jitter;
+    vec4 fx;
+    if (global_ubo.pt_q3_plain_after_rr < 1.5)
+        fx = plain_fx_at(ivec2(floor(at + vec2(0.5))), rsize);
+    else
+    {
+        const ivec2 p0 = ivec2(floor(at));
+        const vec2 f = at - vec2(p0);
+        fx = mix(mix(plain_fx_at(p0, rsize), plain_fx_at(p0 + ivec2(1, 0), rsize), f.x),
+                 mix(plain_fx_at(p0 + ivec2(0, 1), rsize), plain_fx_at(p0 + ivec2(1, 1), rsize), f.x), f.y);
+    }
+    /* (tracer58, pt_q3_plain_debug) IMG_PT_PLAIN_FX alone: 1 over black, 2 over a fifth of the
+       picture; what stayed in RR's layer (compositing.comp: alpha -1 / -2) green / blue */
+    if (global_ubo.pt_q3_plain_debug > 2.5)
+        return color;   // 3: RR's output alone, nothing laid over it
+    if (global_ubo.pt_q3_plain_debug > 0.0)
+    {
+        const vec3 under = (global_ubo.pt_q3_plain_debug > 1.5) ? color * 0.2 : vec3(0.0);
+        const float k = max(fx.g, STORAGE_SCALE_HDR * 0.25);
+        if (fx.a < -2.5)
+            return under + vec3(k, 0.0, k);
+        if (fx.a < -1.5)
+            return under + vec3(0.0, 0.0, k);
+        if (fx.a < -0.5)
+            return under + vec3(0.0, k, 0.0);
+        return max(fx.rgb, vec3(0.0)) + (1.0 - clamp(fx.a, 0.0, 1.0)) * under;
+    }
+    if (!(fx.a > 0.0) && !any(greaterThan(fx.rgb, vec3(0.0))))
+        return color;
+    return max(fx.rgb, vec3(0.0)) + (1.0 - clamp(fx.a, 0.0, 1.0)) * color;
+}
+
 void main()
 {
     ivec2 ipos = ivec2(gl_GlobalInvocationID);
@@ -194,6 +236,15 @@ void main()
         input_color = imageLoad(IMG_DLSS_OUTPUT, ipos).rgb;
     }
     
+    /* AN ENEMY TERRITORY TRACER PAST RAY RECONSTRUCTION (pt_q3_plain_after_rr, global_ubo.h;
+       IMG_PT_PLAIN_FX, compositing.comp; review_day/fixes/tracer56): laid over RR's output as
+       RR lays its transparency layer (rgb + (1 - alpha) x the output), read at the place each
+       render sample was traced - its pixel's centre plus this frame's jitter, as
+       asvgf_taau.comp reads - 1: the nearest sample, as GL1 decides a pixel whole; 2: between the
+       four nearest (softer, and dimmer at the line's middle: offline +81 against +147) */
+    if (global_ubo.pt_q3_plain_after_rr > 0.0 && global_ubo.pt_dlss != 0)
+        input_color = plain_fx_over(input_color, ipos, screenSize);
+
     input_color /= STORAGE_SCALE_HDR;
 
     // Mix in full screen blend color. Scale it up so it's noticeable against bright pixels as well.

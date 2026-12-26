@@ -237,6 +237,39 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 			          + global_ubo.pt_texture_lod_bias, 0.0);
 	}
 	vec4 color = global_textureLod(texture_index, uv, lod);
+	/* (tracer56, pt_q3_plain_after_rr) AN ET TRACER'S PICTURE ACROSS THE PIXEL, AS GL1'S
+	   ANISOTROPIC FILTER READS IT. gfx/misc/tracer's picture is bright only along its middle
+	   (2 of 16 texels across a poly 1.6 units wide); GL1 (ET's high preset: anisotropy x16)
+	   averages it across each display pixel, an even line ~2.6 pixels wide at 450 units. One
+	   point a ray met the core or not: dashes, and over a whole stretch of the line, where
+	   the core fell between the samples' rows, none. Corners' (s, t) (bit 2), a plain add
+	   (bit 6 with bit 8): its short edge's world length in tint's spare low byte (7 bits,
+	   2^((b - 64) / 8) units) and which edge (bit 7: corner 0 to 3, else 0 to 1)
+	   (transparency.c); eight reads across one display pixel there, along that edge's (s, t) */
+	if (global_ubo.pt_q3_plain_after_rr > 0.0 && (info.w & (4u | 64u | 256u | 2u)) == (4u | 64u | 256u) && (info.z & 127u) != 0u)
+	{
+		uvec4 st = texelFetch(sprite_texure_buffer, sprite_index * 2 + 1);
+		vec2 c[4];
+		for (int k = 0; k < 4; k++)
+			c[k] = vec2(float(int(st[k] << 16) >> 16), float(int(st[k]) >> 16)) * (1.0 / 4096.0);
+		const vec2 across = ((info.z & 128u) != 0u) ? c[3] - c[0] : c[1] - c[0];
+		const float edge = exp2((float(info.z & 127u) - 64.0) / 8.0);
+		/* (tracer58, pt_q3_plain_read) across the spacing of the eye's rays - pt_q3_plain_read render
+		   pixels - so the reads of two neighbouring rays meet and the middle cannot fall between
+		   them; 0: one display pixel (tracer56: 2/3 of the spacing at DLSS Quality, a gap of 1/3) */
+		const float pixel_angle = (global_ubo.pt_q3_plain_read > 0.0)
+			? 2.0 * global_ubo.pt_q3_plain_read / (abs(global_ubo.P[1][1]) * float(max(global_ubo.height, 1)))
+			: 2.0 / (abs(global_ubo.P[1][1]) * float(max(global_ubo.unscaled_height, 1)));
+		const float f = min(length(at - global_ubo.cam_pos.xyz) * pixel_angle / edge, 1.0);
+		vec4 sum = vec4(0.0);
+		for (int k = 0; k < 8; k++)
+		{
+			vec2 u = uv + across * (f * ((float(k) + 0.5) / 8.0 - 0.5));
+			u = ((info.w & 8u) != 0u) ? clamp(u, 0.0, 1.0) : fract(u);
+			sum += global_textureLod(texture_index, u, 0.0);
+		}
+		color = sum * 0.125;
+	}
 	const vec3 picture = color.rgb;    // (before its tint: pt_q3_effect_numbers)
 
 	/* info.w bit 5 (SPRITE_INFO_GLOW): a Doom 3 added particle - fire, smoke
@@ -397,7 +430,11 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 		if (max(s.r, max(s.g, s.b)) <= 1.0 / 512.0)
 			return vec4(0.0);
 		// (fx21) bit 10 (SPRITE_INFO_SOFT_ORDER, etl_fx_soft_order): -3.5 - laid at its place, unfogged
-		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), (info.w & 1024u) != 0u ? -3.5 : -3.0);
+		/* (thin52) bit 6 (SPRITE_INFO_PLAIN_ADD: an ET tracer, GL_ONE GL_ONE; etl_fx_add_gl1): -4 / -4.5 -
+		   summed with the stack, which, while it holds only plain adds, compositing.comp adds to the
+		   screen's numbers in full (s + behind, as GL1 adds it), not as s + (1 - s) x behind */
+		const bool plain = (info.w & 64u) != 0u;
+		return vec4(-log(vec3(1.0) - min(s, vec3(0.996))), ((info.w & 1024u) != 0u ? -3.5 : -3.0) - (plain ? 1.0 : 0.0));
 	}
 
 	/* info.w bit 14 (SPRITE_INFO_STAGE, etl_fx_stages): a further stage of an ET effect's

@@ -1096,12 +1096,13 @@ void combine_fullres_fields(ivec2 opos)
     imageStore(IMG_FLAT_MOTION,             opos, primary_motion);
     // pt_dlss_particle_layer 2: where primary_rays found no effect to give the
     // transparency layer a vector of its own (.z 0), it moves with the colour
-    // (core35: the own flash's mark, + 8 - pt_q3_layer_add_numbers 2 - read without it)
+    // (core35: the own flash's mark, + 16 - pt_q3_layer_add_numbers 2 - read without it;
+    // thin54: the other marks are -5..6, primary_rays.rgen store_particle_motion)
     if (global_ubo.pt_dlss_particle_layer >= 2.0)
     {
         float particle_z = imageLoad(IMG_DLSS_PARTICLE_MOTION, opos).z;
-        if (particle_z > 6.5)
-            particle_z -= 8.0;
+        if (particle_z > 8.5)
+            particle_z -= 16.0;
         if (particle_z < 0.5)   // (fx23: -share, pt_q3_soft_through)
             imageStore(IMG_DLSS_PARTICLE_MOTION, opos, vec4(primary_motion.xy, 0, 0));
     }

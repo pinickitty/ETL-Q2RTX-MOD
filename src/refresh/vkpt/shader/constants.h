@@ -70,6 +70,16 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // through a frame, the nearest first, each HAZE_QUAD_VEC4S vec4s of the UBO
 #define MAX_HAZE_QUADS 32
 #define HAZE_QUAD_VEC4S 6
+// THIN TUBES (pt_thin_floor, global_ubo.h thin_tubes): the far cable segments the eye's rays look for
+// (cable56: 384, was 64 - oasis' ten cables alone are 71 segments, all in view from 1500 units, and the
+// farthest fell off the list; battery shows 321 at once. Each has a plane the shader tests first, so a ray
+// pays one dot product for a segment it is not near; main.c pt_thin_floor_log 2 tells when a view needs more)
+#define MAX_THIN_TUBES 384
+// ... and the screen in THIN_TILES_X x THIN_TILES_Y tiles, each listing the segments that may reach it (cable56:
+// battery's 365 far pipe and rail segments, every one tested by every ray, cost 1.5-1.8 ms of primary rays)
+#define THIN_TILES_X 16
+#define THIN_TILES_Y 9
+#define MAX_THIN_TILE_REFS 4096
 
 /* QUAKE III CODE, COMPILED IN OR OUT (spec_q3, global_ubo.h). The specialization
    constant every shader with Quake III code reads; the C side passes it with this

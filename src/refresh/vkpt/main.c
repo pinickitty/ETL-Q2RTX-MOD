@@ -7222,6 +7222,227 @@ et_view_far(bsp_t *bsp, const refdef_t *fd)
 	return sqrtf(far2);
 }
 
+/* THIN TUBES (pt_thin_floor, global_ubo.h; common/bsp_q3.c THIN TUBES): the world's thin
+   cable segments the eye's rays look for this frame (primary_rays.rgen thin_tube_snap) -
+   those in front of the eye and within the view whose radius is under pt_thin_floor display
+   pixels somewhere along them (at their FARTHEST end: cable56 - a long cable seen from
+   along it starts near and ends far; the shader checks each ray's own depth), the nearest
+   first, at most MAX_THIN_TUBES. pt_thin_floor_log 1 prints this frame's list once (each
+   segment in view: its near and far distance, radius in display pixels there, listed or
+   why not); 2 prints a line whenever the counts change (a walk: is the cap reached?) */
+#define MAX_Q3_TUBES_LISTED 4096
+/* (cable58) THE UBO'S SIZE. The thin tube lists (thin_tubes, thin_tile_list, thin_tile_refs: about
+   27 KB at MAX_THIN_TUBES 384 and MAX_THIN_TILE_REFS 4096) live in the global UBO, which D3D12 binds
+   as one constant buffer (at most 64 KB) and Vulkan as one uniform buffer (NVIDIA's
+   maxUniformBufferRange is 65536): a bigger cap that pushed it past fails the build here */
+static_assert(sizeof(QVKUniformBuffer_t) <= 65536, "QVKUniformBuffer_t over 64 KB: lower MAX_THIN_TUBES / MAX_THIN_TILE_REFS");
+static int thin_tube_nearer(const void *a, const void *b)
+{
+	const float da = *(const float *)a, db = *(const float *)b;
+	return da < db ? -1 : da > db ? 1 : 0;
+}
+
+static void fill_thin_tubes(const refdef_t *fd, QVKUniformBuffer_t *ubo)
+{
+	static cvar_t *cv_log;
+	static int last_seen = -1, last_n = -1;
+	if (!cv_log)
+		cv_log = Cvar_Get("pt_thin_floor_log", "0", 0);
+	memset(ubo->thin_tube_info, 0, sizeof(ubo->thin_tube_info));
+	const bsp_t *bsp = bsp_world_model;
+	const float floor_px = ubo->pt_thin_floor;
+	if (!(floor_px > 0.f) || !bsp || !bsp->q3 || bsp->q3_numtubes <= 0 || !bsp->q3_tubes || !fd)
+		return;
+
+	// one display pixel (the game's pixel) in world units per unit of depth: P[1][1] = 1 / tan(half the vertical fov)
+	const float p11 = fabsf(ubo->P[1][1]);
+	if (!(p11 > 1e-3f) || ubo->unscaled_height <= 0)
+		return;
+	const float pixel = 2.f / (p11 * (float)ubo->unscaled_height);
+	vec3_t fwd, right, up;
+	AngleVectors(fd->viewangles, fwd, right, up);
+	const float tan_x = tanf(DEG2RAD(min(max(fd->fov_x, 1.f), 179.f)) * 0.5f);
+	const float tan_y = tanf(DEG2RAD(min(max(fd->fov_y, 1.f), 179.f)) * 0.5f);
+	const int log_all = cv_log->integer == 1;
+	if (log_all)
+		Com_Printf("thin tubes at %.0f %.0f %.0f (pitch %.2f yaw %.2f), pixel %.6f, floor %.2f, %d segments in the map:\n",
+			fd->vieworg[0], fd->vieworg[1], fd->vieworg[2], fd->viewangles[PITCH], fd->viewangles[YAW], pixel, floor_px, bsp->q3_numtubes);
+
+	typedef struct { float d; int i; } tube_pick_t;
+	static tube_pick_t pick[MAX_Q3_TUBES_LISTED];
+	int n = 0, in_view = 0, wanted = 0;
+	for (int i = 0; i < bsp->q3_numtubes; i++)
+	{
+		const float *t = bsp->q3_tubes[i];
+		// the segment's point nearest the eye, and its distance; its farthest (an end)
+		vec3_t seg, to, closest;
+		VectorSubtract(t + 4, t, seg);
+		VectorSubtract(fd->vieworg, t, to);
+		const float len2 = DotProduct(seg, seg);
+		const float k = len2 > 0.f ? min(max(DotProduct(to, seg) / len2, 0.f), 1.f) : 0.f;
+		VectorMA(t, k, seg, closest);
+		const float d = Distance(closest, fd->vieworg);
+		const float d_far = max(Distance(t, fd->vieworg), Distance(t + 4, fd->vieworg));
+		const float floor_r = 0.5f * floor_px * pixel * d_far;
+		// in view: either end, or the nearest point, within the view widened by the floor
+		bool seen = false;
+		const float *pts[3] = { t, t + 4, closest };
+		for (int j = 0; j < 3 && !seen; j++)
+		{
+			vec3_t v;
+			VectorSubtract(pts[j], fd->vieworg, v);
+			const float z = DotProduct(v, fwd);
+			if (z <= 1.f)
+				continue;
+			const float m = floor_r + t[3] + 8.f;
+			seen = fabsf(DotProduct(v, right)) <= z * tan_x + m && fabsf(DotProduct(v, up)) <= z * tan_y + m;
+		}
+		if (!seen)
+		{
+			// a long segment across the view, both ends outside: the ends on either side of the eye's axis
+			vec3_t a, b;
+			VectorSubtract(t, fd->vieworg, a);
+			VectorSubtract(t + 4, fd->vieworg, b);
+			seen = DotProduct(a, fwd) > 1.f && DotProduct(b, fwd) > 1.f
+				&& (DotProduct(a, right) > 0.f) != (DotProduct(b, right) > 0.f);
+		}
+		if (!seen)
+			continue;
+		in_view++;
+		// thinner than the floor somewhere along it: at its far end
+		const bool thin = t[3] < floor_px * pixel * d_far;
+		if (log_all)
+			Com_Printf("  seg %4d  r %.2f  len %6.1f  d %6.0f..%6.0f  radius px %.2f..%.2f  %s\n", i, t[3], sqrtf(len2), d, d_far,
+				t[3] / (pixel * max(d, 1.f)), t[3] / (pixel * max(d_far, 1.f)), thin ? "listed" : "not listed (wider than the floor)");
+		if (!thin)
+			continue;
+		wanted++;
+		if (n < MAX_Q3_TUBES_LISTED)
+		{
+			pick[n].d = d;
+			pick[n].i = i;
+			n++;
+		}
+	}
+	// more than the shader takes: the nearest (cable56: sorted only then - a sort of hundreds each frame cost the CPU)
+	if (n > MAX_THIN_TUBES)
+	{
+		qsort(pick, n, sizeof(pick[0]), thin_tube_nearer);
+		n = MAX_THIN_TUBES;
+	}
+	for (int j = 0; j < n; j++)
+	{
+		const float *t = bsp->q3_tubes[pick[j].i];
+		memcpy(ubo->thin_tubes[j * 3], t, sizeof(float) * 4);
+		memcpy(ubo->thin_tubes[j * 3 + 1], t + 4, sizeof(float) * 4);
+		/* the plane through the eye and the segment, and how far off it (the sine) a pixel
+		   centre's ray can be and still be turned onto the tube, or a sample graze it: the
+		   tube's radius over its nearest distance, half the floor, and two display pixels
+		   for a sample's own ray (a render pixel is up to 1.5 of them) and the axis' error */
+		vec3_t a, b, nrm;
+		VectorSubtract(t, fd->vieworg, a);
+		VectorSubtract(t + 4, fd->vieworg, b);
+		CrossProduct(a, b, nrm);
+		const float len = VectorNormalize(nrm);
+		float *pl = ubo->thin_tubes[j * 3 + 2];
+		VectorCopy(nrm, pl);
+		pl[3] = len > 1e-3f * VectorLength(a) * VectorLength(b)
+			? 1.1f * t[3] / max(pick[j].d, 1.f) + (0.5f * floor_px + 2.f) * pixel : 2.f;   // 2: end on, always tested
+	}
+	ubo->thin_tube_info[0] = (float)n;
+	ubo->thin_tube_info[1] = pixel;
+	ubo->thin_tube_info[2] = floor_px;
+
+	/* (cable56) the screen tiles each segment may reach: its part in front of the eye, cut in
+	   up to 24 pieces by its length on the screen, each piece's box on the screen (through V and P, as primary_rays.rgen's ray
+	   leaves the screen) widened by the drawn half-width and four pixels; then each tile's
+	   list. Past MAX_THIN_TILE_REFS references a tile's list is cut short (logged) */
+	enum { NT = THIN_TILES_X * THIN_TILES_Y, PIECES = 24 };
+	static uint16_t tile_n[NT], tile_seg[NT][MAX_THIN_TUBES];
+	memset(tile_n, 0, sizeof(tile_n));
+	const float W = (float)max(ubo->unscaled_width, 1), H = (float)ubo->unscaled_height;
+	float PV[4][4];   // P V, column by column as the UBO's matrices
+	for (int c = 0; c < 4; c++)
+		for (int r = 0; r < 4; r++)
+			PV[c][r] = ubo->P[0][r] * ubo->V[c][0] + ubo->P[1][r] * ubo->V[c][1] + ubo->P[2][r] * ubo->V[c][2] + ubo->P[3][r] * ubo->V[c][3];
+	for (int j = 0; j < n; j++)
+	{
+		const float *t = bsp->q3_tubes[pick[j].i];
+		float clip[2][4];
+		for (int e = 0; e < 2; e++)
+			for (int r = 0; r < 4; r++)
+				clip[e][r] = PV[0][r] * t[e * 4] + PV[1][r] * t[e * 4 + 1] + PV[2][r] * t[e * 4 + 2] + PV[3][r];
+		// the part in front of the eye (w >= 1)
+		float s0 = 0.f, s1 = 1.f;
+		const float wa = clip[0][3], wb = clip[1][3];
+		if (wa < 1.f && wb < 1.f)
+			continue;
+		if (wa < 1.f)
+			s0 = (1.f - wa) / (wb - wa);
+		if (wb < 1.f)
+			s1 = (1.f - wa) / (wb - wa);
+		const float margin_px = t[3] / (pixel * max(pick[j].d, 1.f)) + 0.5f * floor_px + 4.f;
+		const float mx = margin_px / W, my = margin_px / H;
+		// as many pieces as its length on the screen in quarter tiles, at most PIECES
+		float e0[2], e1[2];
+		for (int e = 0; e < 2; e++)
+		{
+			const float u = e ? s1 : s0;
+			const float cw = clip[0][3] + u * (clip[1][3] - clip[0][3]);
+			float *o = e ? e1 : e0;
+			o[0] = (clip[0][0] + u * (clip[1][0] - clip[0][0])) / cw * THIN_TILES_X;
+			o[1] = (clip[0][1] + u * (clip[1][1] - clip[0][1])) / cw * THIN_TILES_Y;
+		}
+		const int pieces = min(max((int)ceilf(4.f * max(fabsf(e1[0] - e0[0]), fabsf(e1[1] - e0[1]))), 1), PIECES);
+		float pu = 0.f, pv = 0.f;
+		for (int k = 0; k <= pieces; k++)
+		{
+			const float u = s0 + (s1 - s0) * (float)k / pieces;
+			float c[4];
+			for (int r = 0; r < 4; r++)
+				c[r] = clip[0][r] + u * (clip[1][r] - clip[0][r]);
+			const float cu = c[0] / c[3] * 0.5f + 0.5f, cv = c[1] / c[3] * 0.5f + 0.5f;
+			if (k > 0)
+			{
+				const int tx0 = (int)floorf((min(pu, cu) - mx) * THIN_TILES_X), tx1 = (int)floorf((max(pu, cu) + mx) * THIN_TILES_X);
+				const int ty0 = (int)floorf((min(pv, cv) - my) * THIN_TILES_Y), ty1 = (int)floorf((max(pv, cv) + my) * THIN_TILES_Y);
+				for (int ty = max(ty0, 0); ty <= min(ty1, THIN_TILES_Y - 1); ty++)
+					for (int tx = max(tx0, 0); tx <= min(tx1, THIN_TILES_X - 1); tx++)
+					{
+						const int ti = ty * THIN_TILES_X + tx;
+						if (tile_n[ti] == 0 || tile_seg[ti][tile_n[ti] - 1] != j)
+							tile_seg[ti][tile_n[ti]++] = (uint16_t)j;
+					}
+			}
+			pu = cu;
+			pv = cv;
+		}
+	}
+	memset(ubo->thin_tile_list, 0, sizeof(ubo->thin_tile_list));
+	memset(ubo->thin_tile_refs, 0, sizeof(ubo->thin_tile_refs));
+	uint32_t *list = (uint32_t *)ubo->thin_tile_list, *refs = (uint32_t *)ubo->thin_tile_refs;
+	int used = 0, cut = 0, most = 0;
+	for (int ti = 0; ti < NT; ti++)
+	{
+		const int cnt = min((int)tile_n[ti], MAX_THIN_TILE_REFS - used);
+		cut += tile_n[ti] - cnt;
+		most = max(most, cnt);
+		list[ti] = ((uint32_t)used << 16) | (uint32_t)cnt;
+		for (int k = 0; k < cnt; k++, used++)
+			refs[used >> 1] |= (uint32_t)tile_seg[ti][k] << ((used & 1) * 16);
+	}
+	if (log_all || (cut && cv_log->integer == 2))
+		Com_Printf("thin tubes: %d tile references, the most in one tile %d%s\n", used, most,
+			cut ? va(", %d CUT (MAX_THIN_TILE_REFS)", cut) : "");
+	if (log_all || (cv_log->integer == 2 && (in_view != last_seen || n != last_n)))
+		Com_Printf("thin tubes: %d in view, %d thinner than the floor, %d listed (cap %d)%s at %.0f %.0f %.0f\n", in_view, wanted, n,
+			MAX_THIN_TUBES, wanted > n ? " - CAP REACHED" : "", fd->vieworg[0], fd->vieworg[1], fd->vieworg[2]);
+	last_seen = in_view;
+	last_n = n;
+	if (log_all)
+		Cvar_Set("pt_thin_floor_log", "0");   // one shot
+}
+
 static void
 prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, const vec3_t sky_matrix[3], bool render_world, int waterLevel)
 {
@@ -7871,6 +8092,11 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		ubo->pt_mask_floor = 0.f;
 	ubo->pt_mask_floor = max(ubo->pt_mask_floor, 0.f);
 
+	// pt_thin_floor (global_ubo.h A THIN TUBE AS BOLD AS THE GAME'S): online only, as pt_mask_floor
+	if (!Cmd_FairLocked() && cvar_pt_thin_floor_offline->integer != 1)
+		ubo->pt_thin_floor = 0.f;
+	fill_thin_tubes(fd, ubo);
+
 	// pt_sun_needs_sky (global_ubo.h): 1 is Doom 3 maps only, the ones with no
 	// hull round them; 2 every map
 	ubo->pt_sun_needs_sky = (cvar_pt_sun_needs_sky->integer >= 2
@@ -8009,6 +8235,14 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 	if (!(DLSSRayReconstructionActive() && !ref_mode->enable_accumulation
 	      && ubo->pt_fullres_fields != PT_FIELDS_CHECKERBOARD && frame_fills_images))
 		ubo->pt_dlss_particle_layer = 0.f;
+	// pt_q3_plain_after_rr (tracer56): only where RR's layer is - compositing.comp hands a tracer
+	// over from it, and tone_mapping_apply.comp lays it over the upscaled output
+	// (tracer58) and only while tone mapping runs: tone_mapping_apply.comp is what lays it, and
+	// with tm_enable 0 that pass is skipped - the tracer then stays in RR's layer, as before
+	if (ubo->pt_dlss_particle_layer == 0.f || !DLSSEnabled() || ubo->tm_enable == 0.f)
+		ubo->pt_q3_plain_after_rr = 0.f;
+	if (ubo->pt_q3_plain_after_rr == 0.f)
+		ubo->pt_q3_plain_debug = 0.f;
 
 	// HDR output: the peak in use (tm_hdr_peak_nits 0 = what the screen reports), and
 	// the test patterns only while a menu is in front of the world (hdr_display.c)

@@ -477,6 +477,11 @@ typedef struct bsp_s {
     const byte      *q3_lightgrid;
     vec3_t          q3_lightgrid_origin, q3_lightgrid_size;
     int             q3_lightgrid_bounds[3];
+    // Quake III and Enemy Territory maps (bsp_q3.c THIN TUBES): the world's curved patches
+    // that are tubes no thicker than Q3_TUBE_RADIUS - oasis' cables, 2 units thick - as
+    // segments of their axis, each p0 xyz, radius, p1 xyz, 0 (vkpt main.c pt_thin_floor)
+    int             q3_numtubes;
+    float           (*q3_tubes)[8];
     // how many lightmap pages its surfaces name (the highest lightmapNum + 1, 0
     // none), and how many of the first are in the file itself; the rest are
     // maps/<map>/lm_NNNN.tga (BSP_Q3_LoadLightmaps)
