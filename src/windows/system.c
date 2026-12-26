@@ -1489,14 +1489,27 @@ static void Sys_ParseCommandLine(char *line)
         if (*line == 0) {
             break;
         }
+        // A token runs to the next space outside double quotes; the quote
+        // marks themselves are dropped, so +set basedir "C:\My Games\ET"
+        // arrives as one value without quotes (the .bat launchers need this).
         sys_argv[sys_argc++] = line;
-        while (*line > 32) {
-            line++;
+        {
+            char *out = line;
+            bool quoted = false;
+            while (*line && (quoted || *line > 32)) {
+                if (*line == '"') {
+                    quoted = !quoted;
+                } else {
+                    *out++ = *line;
+                }
+                line++;
+            }
+            bool end = (*line == 0);
+            *out = 0;
+            if (end) {
+                break;
+            }
         }
-        if (*line == 0) {
-            break;
-        }
-        *line = 0;
         if (sys_argc == MAX_LINE_TOKENS) {
             break;
         }
