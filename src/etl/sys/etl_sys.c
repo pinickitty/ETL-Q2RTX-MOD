@@ -118,6 +118,10 @@ static void ETE_AppendArg(char *line, int size, const char *arg)   /* int: Q_str
 	Q_strcat(line, size, " ");
 }
 
+/* sys/etl_fav.c: the host's servers in ET's Favourites (no API change: a console command) */
+void ETE_FavInit(void);
+void ETE_FavFrame(void);
+
 static int ETE_Init(int argc, const char **argv)
 {
 	static char line[MAX_STRING_CHARS];
@@ -170,6 +174,7 @@ static int ETE_Init(int argc, const char **argv)
 	}
 
 	Com_Init(line);
+	ETE_FavInit();
 	return ETE_RUNNING;
 }
 
@@ -188,7 +193,9 @@ static int ETE_Frame(void)
 		return ETE_Stopped(code);
 	}
 
+	ETE_FavFrame();
 	Com_Frame();
+	ETE_FavFrame();
 	return ETE_RUNNING;
 }
 

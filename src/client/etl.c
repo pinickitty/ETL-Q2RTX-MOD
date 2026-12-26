@@ -82,6 +82,9 @@ static cvar_t *etl_bots;            // bots to fill the game with (Omni-Bot), 0 
 static cvar_t *etl_devmap;          // 1: devmap (cheats: setviewpos, noclip), 0: map
 static cvar_t *etl_connect;         // a server to join (host:port): ET's network on, no local game
 static cvar_t *etl_password;        // its join password (ET's "password")
+static cvar_t *etl_favorites;       // servers put in ET's own browser's Favourites ("host:port host:port"), sys/etl_fav.c
+static cvar_t *etl_password_file;   // a file whose first line is their join password: given to ET only joining one of them
+static bool etl_fav_sent;           // etl_favorites told to this engine (etl_favorites_frame)
 static cvar_t *etl_net_port;        // online: ET's client socket (0: 27990, as before; another number: that one - two games on one machine)
 static cvar_t *etl_script_after_game;   // 1: etl_script's clock starts when ET's game first shows this map (its cgame is up), not at ours' start
 static cvar_t *etl_fair_play;       // hold the map cfg's render cvars: 0 never, 1 without cheats (map, online), 2 always
@@ -1345,6 +1348,7 @@ static bool etl_start(const char *map)
     }
 
     etl.state = ETL_RUNNING;
+    etl_fav_sent = false;   // (the new engine: etl_favorites_frame tells it)
     return true;
 }
 
@@ -1639,6 +1643,36 @@ static void etl_follow_world(void)
     Cbuf_AddText(&cmd_buffer, va("map et/%s\n", name));
 }
 
+/* THE PLAYER'S OWN SERVERS IN ET'S SERVER BROWSER (etl_favorites; 2026-12-26).
+   A test server that does not report to the master is not in the browser's
+   Internet list; reached only by CONNECT TO IP. etl_favorites "host:port ..."
+   puts each one in ET's own Favourites (its engine's LAN_AddServer: the list
+   the browser shows and the profile's etl.db rows - every profile, no address
+   twice), where ET's browser asks it for its name, map and players like any
+   other. etl_password_file names a file whose first line is their join
+   password; the engine reads it itself (never console text, never printed)
+   and sets ET's "password" only while it connects to one of these addresses -
+   connecting anywhere else that password is taken away. Sent to the engine
+   once it runs, and again when either cvar changes (sys/etl_fav.c). An older
+   engine without the command only prints "unknown command". "" = nothing. */
+static void etl_favorites_frame(void)
+{
+    if (etl_fav_sent && !etl_favorites->modified && !etl_password_file->modified)
+        return;
+    const bool first = !etl_fav_sent;
+    etl_fav_sent = true;
+    etl_favorites->modified = qfalse;
+    etl_password_file->modified = qfalse;
+    if (first && !etl_favorites->string[0])
+        return;     // (emptied later, the engine is told: it forgets the list and the password)
+    if (strchr(etl_favorites->string, '"') || strchr(etl_password_file->string, '"')
+        || strpbrk(etl_favorites->string, ";\n\r") || strpbrk(etl_password_file->string, ";\n\r")) {
+        Com_WPrintf("ET: etl_favorites / etl_password_file cannot carry a quote, ';' or a line end: not sent\n");
+        return;
+    }
+    etl.api->command(va("ete_favorites \"%s\" \"%s\"\n", etl_favorites->string, etl_password_file->string));
+}
+
 void CL_ETL_Frame(void)
 {
     /* FAIR PLAY (common/cmd.c Cmd_HoldMapCvars; Step 7): a game without cheats -
@@ -1688,6 +1722,7 @@ void CL_ETL_Frame(void)
     if (!CL_ETL_Active())
         return;
 
+    etl_favorites_frame();
     etl_run_script();
     if (!etl_has_input())
         etl_release_keys();
@@ -6802,6 +6837,8 @@ void CL_ETL_Init(void)
     etl_reconnect_poll = Cvar_Get("etl_reconnect_poll", "5", 0);
     etl_reconnect_test = Cvar_Get("etl_reconnect_test", "", 0);
     etl_password = Cvar_Get("etl_password", "", CVAR_PRIVATE);
+    etl_favorites = Cvar_Get("etl_favorites", "", 0);
+    etl_password_file = Cvar_Get("etl_password_file", "", CVAR_PRIVATE);
     etl_net_port = Cvar_Get("etl_net_port", "0", 0);
     etl_script_after_game = Cvar_Get("etl_script_after_game", "0", 0);
     etl_script = Cvar_Get("etl_script", "", 0);

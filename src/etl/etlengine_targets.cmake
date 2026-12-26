@@ -157,6 +157,7 @@ add_library(etlengine SHARED
 	"${ETE_DIR}/sys/etl_nullgl.c"
 	"${ETE_DIR}/sys/etl_input.c"
 	"${ETE_DIR}/sys/etl_capture.c"
+	"${ETE_DIR}/sys/etl_fav.c"
 	"${ETE_INC}/etl/etlengine.h"
 )
 set_target_properties(etlengine PROPERTIES PREFIX "" FOLDER "Q2RTX")
@@ -225,7 +226,8 @@ endforeach()
 
 # the source list, for the record (configure output)
 set(ete_sources_all ${COMMON_SRC} ${ete_client} ${ete_platform} ${PLATFORM_CLIENT_SRC} "${ete_sys_main_out}"
-	"${ETE_DIR}/sys/etl_sys.c" "${ETE_DIR}/sys/etl_nullgl.c" "${ETE_DIR}/sys/etl_input.c" "${ETE_DIR}/sys/etl_capture.c")
+	"${ETE_DIR}/sys/etl_sys.c" "${ETE_DIR}/sys/etl_nullgl.c" "${ETE_DIR}/sys/etl_input.c" "${ETE_DIR}/sys/etl_capture.c"
+	"${ETE_DIR}/sys/etl_fav.c")
 list(FILTER ete_sources_all INCLUDE REGEX "\\.(c|cpp|rc)$")
 list(LENGTH ete_sources_all ete_source_count)
 message(STATUS "etlengine: ${ete_source_count} sources, GL1 renderer static (renderer1), etl.exe not in ALL")
