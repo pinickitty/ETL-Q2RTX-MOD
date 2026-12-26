@@ -4325,6 +4325,52 @@ compute_cluster_aabbs(bsp_mesh_t* wm)
 }
 
 static void
+aabb_add_point(aabb_t* aabb, const float* p)
+{
+	for (int k = 0; k < 3; k++)
+	{
+		aabb->mins[k] = min(aabb->mins[k], p[k]);
+		aabb->maxs[k] = max(aabb->maxs[k], p[k]);
+	}
+}
+
+// bsp_mesh_t cluster_reach_aabbs: the cluster's leaves and all its world primitives
+static void
+compute_cluster_reach_aabbs(bsp_mesh_t* wm, const bsp_t* bsp)
+{
+	wm->cluster_reach_aabbs = Z_Malloc(wm->num_clusters * sizeof(aabb_t));
+	memcpy(wm->cluster_reach_aabbs, wm->cluster_aabbs, wm->num_clusters * sizeof(aabb_t));
+
+	for (int i = 0; i < bsp->numleafs; i++)
+	{
+		const mleaf_t* leaf = bsp->leafs + i;
+		const int c = leaf->cluster;
+		if (c < 0 || c >= wm->num_clusters || !(leaf->mins[0] <= leaf->maxs[0]))
+			continue;
+		aabb_add_point(wm->cluster_reach_aabbs + c, leaf->mins);
+		aabb_add_point(wm->cluster_reach_aabbs + c, leaf->maxs);
+	}
+
+	const struct { uint32_t first, count; } ranges[] = {
+		{ wm->geom_transparent.prim_offsets[0], wm->geom_transparent.prim_counts[0] },
+		{ wm->geom_masked.prim_offsets[0], wm->geom_masked.prim_counts[0] },
+	};
+	for (int r = 0; r < (int)(sizeof(ranges) / sizeof(ranges[0])); r++)
+	{
+		for (uint32_t i = 0; i < ranges[r].count; i++)
+		{
+			const VboPrimitive* prim = wm->primitives + ranges[r].first + i;
+			const int c = prim->cluster;
+			if (c < 0 || c >= wm->num_clusters)
+				continue;
+			aabb_add_point(wm->cluster_reach_aabbs + c, prim->pos0);
+			aabb_add_point(wm->cluster_reach_aabbs + c, prim->pos1);
+			aabb_add_point(wm->cluster_reach_aabbs + c, prim->pos2);
+		}
+	}
+}
+
+static void
 get_aabb_corner(const aabb_t* aabb, int corner_idx, vec3_t corner)
 {
 	corner[0] = (corner_idx & 1) ? aabb->maxs[0] : aabb->mins[0];
@@ -4987,6 +5033,7 @@ bsp_mesh_create_from_bsp(bsp_mesh_t *wm, bsp_t *bsp, const char* map_name)
 	VectorAdd(wm->world_aabb.maxs, margin, wm->world_aabb.maxs);
 
 	compute_cluster_aabbs(wm);
+	compute_cluster_reach_aabbs(wm, bsp);
 
 	collect_light_polys(wm, bsp, -1, &wm->num_light_polys, &wm->allocated_light_polys, &wm->light_polys);
 	collect_sky_and_lava_light_polys(wm, bsp);
@@ -5050,6 +5097,7 @@ bsp_mesh_destroy(bsp_mesh_t *wm)
 	Z_Free(wm->fog_cluster_lights);
 	Z_Free(wm->fog_cluster_light_offsets);
 	Z_Free(wm->cluster_aabbs);
+	Z_Free(wm->cluster_reach_aabbs);
 
 	memset(wm, 0, sizeof(*wm));
 }

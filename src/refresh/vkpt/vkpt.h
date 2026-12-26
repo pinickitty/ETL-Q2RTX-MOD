@@ -682,6 +682,12 @@ typedef struct bsp_mesh_s {
 	byte sky_cluster_mask[VIS_MAX_BYTES];
 
 	aabb_t* cluster_aabbs;
+	/* Where a point shaded with a cluster's light list can be, for the model
+	   lights' REACH CULL (vertex_buffer.c, pt_light_reach_cull): the cluster's
+	   leaves' bounds with every world primitive of the cluster (opaque,
+	   transparent, masked). cluster_aabbs above is the opaque geometry's only,
+	   which is flat for a cluster with only a floor in it. */
+	aabb_t* cluster_reach_aabbs;
 
 	/* MATERIAL INSTANCE IDENTITY, one entry per world primitive.
 

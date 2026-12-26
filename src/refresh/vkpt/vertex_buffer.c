@@ -1093,6 +1093,11 @@ static uint32_t copy_bsp_lights(bsp_mesh_t* bsp_mesh, LightBuffer *lbo)
 	return bsp_mesh->cluster_light_offsets[bsp_mesh->num_clusters];
 }
 
+// THE MODEL LIGHTS' REACH CULL (below, with the kept lists)
+static float light_reach_cull_pad(void);
+static void light_reach_fill(int num_model_lights, const light_poly_t* lights, float pad);
+static inline bool light_in_reach(const bsp_mesh_t* bsp_mesh, int n, int cluster, float pad);
+
 static uint32_t
 inject_model_lights(bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, light_poly_t* transformed_model_lights, int model_light_offset, LightBuffer *lbo)
 {
@@ -1102,9 +1107,28 @@ inject_model_lights(bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, ligh
 	memset(local_light_counts, 0, bsp_mesh->num_clusters * sizeof(int));
 	memset(cluster_light_counts, 0, bsp_mesh->num_clusters * sizeof(int));
 
+	// the reach cull: each light on its own (THE MODEL LIGHTS' REACH CULL)
+	const float pad = light_reach_cull_pad();
+	if (pad >= 0.f)
+	{
+		light_reach_fill(num_model_lights, transformed_model_lights, pad);
+		for (int nlight = 0; nlight < num_model_lights; nlight++)
+		{
+			const byte* mask = BSP_GetPvs(bsp, transformed_model_lights[nlight].cluster);
+			for (int j = 0; j < bsp->visrowsize; j++) {
+				if (mask[j]) {
+					for (int k = 0; k < 8; ++k) {
+						if ((mask[j] & (1 << k)) && light_in_reach(bsp_mesh, nlight, j * 8 + k, pad))
+							cluster_light_counts[j * 8 + k]++;
+					}
+				}
+			}
+		}
+	}
+
 	// Count the number of model lights per cluster
 
-	for (int nlight = 0; nlight < num_model_lights; nlight++)
+	for (int nlight = 0; nlight < num_model_lights && pad < 0.f; nlight++)
 	{
 		local_light_counts[transformed_model_lights[nlight].cluster]++;
 	}
@@ -1179,7 +1203,7 @@ inject_model_lights(bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, ligh
 		for (int j = 0; j < bsp->visrowsize; j++) {
 			if (mask[j]) {
 				for (int k = 0; k < 8; ++k) {
-					if (mask[j] & (1 << k))
+					if ((mask[j] & (1 << k)) && light_in_reach(bsp_mesh, nlight, j * 8 + k, pad))
 					{
 						int other_cluster = j * 8 + k;
 						int list_index = light_list_tails[other_cluster]++;
@@ -1299,8 +1323,160 @@ static struct {
 	uint32_t  pin_base;
 	int       pinned_clusters;  // clusters with at least one
 
+	// REACH CULL: the pad the build culled with (< 0: none), and each model light's
+	// cull key then (light_cull_key)
+	float     cull_pad;
+	struct light_cull_key_s* key_reach;
+	int       key_reach_allocated;
+
 	uint64_t  built_history, staged_history;    // a bit a frame, newest lowest (the profiler's counts)
 } lcache;
+
+/* THE MODEL LIGHTS' REACH CULL (pt_light_reach_cull, 2026-12-26; review_day/fixes/
+   light_sampling). Every model light went into the list of every cluster in its
+   PVS - on an Enemy Territory map its lamps (cl_et_map_lights), 130-900 of them -
+   where the samplers weigh one stratum of 8 or 16 candidates (light_lists.h
+   sample_lights): many of them lamps that give the cluster nothing, and the lamp
+   that does light the pixel a candidate in only a few draws. Now a lamp is left
+   out of a cluster where it gives nothing at any point of the cluster's REACH BOX
+   (bsp_mesh_t cluster_reach_aabbs: its leaves and all its world primitives),
+   padded by pt_light_reach_cull_margin units (a model whose origin is in the
+   cluster and whose parts stick out of it, the view weapon) plus LIGHT_REACH_SLACK:
+    - a sphere light WITH A REACH (dlight_t.reach > 0, positions[5]: ET's linear
+      lamps; shader light_sampling.h sphere_light_reach, 0 at and past it): the
+      box's nearest point at least the reach away;
+    - a spot light in q3map2's cone (DLIGHT_SPOT_EMISSION_PROFILE_Q3MAP: ET's
+      spots; light_sampling.h spotlight_falloff, 0 behind it and outside the
+      cone): the box's bounding ball wholly outside the cone.
+   Such a lamp has weight 0 and gives 0 at every point of the cluster, so the
+   picture is the same in expectation; the samplers' candidates are the lamps
+   that can light it. The kept lists (THE LIGHT LISTS ARE KEPT) are built again
+   when such a lamp moves more than LIGHT_REACH_SLACK or its reach, cone or
+   direction changes. Not culled: inverse-square lights (they never end), a light
+   the player carries, and a light that lights the fog (resolve_volumetric_scale
+   > 0: the fog shades a whole view ray with the list of the cluster the ray ends
+   in). pt_light_reach_cull 0 = off, the lists as before; 2 prints each build's
+   list sizes. */
+#define LIGHT_REACH_SLACK 16.f
+
+typedef struct light_cull_key_s {
+	vec3_t    origin;
+	float     reach;    // > 0: a sphere light culled by its reach
+	vec3_t    dir;      // a spot light culled by its cone: its axis (unit) ...
+	float     cone;     // ... and how wide the cone is a unit along it (> 0)
+} light_cull_key_t;
+
+static cvar_t* cvar_pt_light_reach_cull;
+static cvar_t* cvar_pt_light_reach_cull_margin;
+
+// the pad this frame's lists cull with: margin + slack, or -1 = no cull
+static float
+light_reach_cull_pad(void)
+{
+	if (!cvar_pt_light_reach_cull || cvar_pt_light_reach_cull->integer <= 0)
+		return -1.f;
+	return max(cvar_pt_light_reach_cull_margin ? cvar_pt_light_reach_cull_margin->value : 0.f, 0.f) + LIGHT_REACH_SLACK;
+}
+
+// what a light is culled by (reach and cone 0: never culled)
+static void
+light_cull_key(const light_poly_t* l, light_cull_key_t* key)
+{
+	memset(key, 0, sizeof(*key));
+	VectorCopy(l->positions, key->origin);
+	if (l->type != DYNLIGHT_SPHERE && l->type != DYNLIGHT_SPOT)
+		return;
+	if (l->window[0] > 0.5f || resolve_volumetric_scale(l) > 0.f)
+		return;     // carried, or lights the fog
+	if (l->type == DYNLIGHT_SPHERE && l->positions[5] > 0.f)
+		key->reach = l->positions[5];
+	else if (l->type == DYNLIGHT_SPOT && l->spot_emission_profile == DLIGHT_SPOT_EMISSION_PROFILE_Q3MAP &&
+	         l->positions[4] > 0.f)
+	{
+		VectorCopy(l->positions + 6, key->dir);
+		if (VectorNormalize(key->dir) > 0.f)
+			key->cone = l->positions[4];
+	}
+}
+
+// each model light's cull key into lcache.key_reach
+static void
+light_reach_fill(int num_model_lights, const light_poly_t* lights, float pad)
+{
+	if (num_model_lights > lcache.key_reach_allocated)
+	{
+		lcache.key_reach_allocated = max(num_model_lights, lcache.key_reach_allocated * 2);
+		lcache.key_reach = Z_Realloc(lcache.key_reach, sizeof(light_cull_key_t) * lcache.key_reach_allocated);
+	}
+	for (int n = 0; n < num_model_lights; n++)
+	{
+		light_cull_key(lights + n, lcache.key_reach + n);
+		if (pad < 0.f)
+			lcache.key_reach[n].reach = lcache.key_reach[n].cone = 0.f;
+	}
+}
+
+// whether a light gives nothing anywhere in the box grown by pad
+static inline bool
+light_out_of_reach(const light_cull_key_t* key, const aabb_t* box, float pad)
+{
+	if (pad < 0.f || !(box->mins[0] <= box->maxs[0]))
+		return false;
+	if (key->reach > 0.f)
+	{
+		float d2 = 0.f;
+		for (int k = 0; k < 3; k++)
+		{
+			const float d = max(max(box->mins[k] - key->origin[k], key->origin[k] - box->maxs[k]), 0.f);
+			d2 += d * d;
+		}
+		const float r = key->reach + pad;
+		return d2 >= r * r;
+	}
+	if (key->cone > 0.f)
+	{
+		// the box's ball, in the cone's plane: a along the axis, perp off it; the
+		// distance to the cone (as a solid) is to its edge line, or to its tip
+		// for a point the tip is nearest to
+		vec3_t c, h, v;
+		for (int k = 0; k < 3; k++)
+		{
+			c[k] = 0.5f * (box->mins[k] + box->maxs[k]);
+			h[k] = 0.5f * (box->maxs[k] - box->mins[k]);
+		}
+		VectorSubtract(c, key->origin, v);
+		const float R = VectorLength(h) + pad;
+		const float a = DotProduct(v, key->dir);
+		const float vv = DotProduct(v, v);
+		const float perp = sqrtf(max(vv - a * a, 0.f));
+		const float ca = 1.f / sqrtf(1.f + key->cone * key->cone), sa = key->cone * ca;
+		const float dist = (a * ca + perp * sa <= 0.f) ? sqrtf(vv) : perp * ca - a * sa;
+		return dist >= R;
+	}
+	return false;
+}
+
+// how many of the model lights [first, first + count) reach the cluster (light_reach_fill first)
+static int
+lights_in_reach(const bsp_mesh_t* bsp_mesh, int first, int count, int cluster, float pad)
+{
+	if (pad < 0.f || !bsp_mesh->cluster_reach_aabbs || cluster < 0 || cluster >= bsp_mesh->num_clusters)
+		return count;
+	const aabb_t* box = bsp_mesh->cluster_reach_aabbs + cluster;
+	int n = 0;
+	for (int i = first; i < first + count; i++)
+		if (!light_out_of_reach(lcache.key_reach + i, box, pad))
+			n++;
+	return n;
+}
+
+// whether model light n reaches the cluster (light_reach_fill first)
+static inline bool
+light_in_reach(const bsp_mesh_t* bsp_mesh, int n, int cluster, float pad)
+{
+	return pad < 0.f || !bsp_mesh->cluster_reach_aabbs || cluster < 0 || cluster >= bsp_mesh->num_clusters ||
+		!light_out_of_reach(lcache.key_reach + n, bsp_mesh->cluster_reach_aabbs + cluster, pad);
+}
 
 static int lcache_dest_start[MAX_LIGHT_LISTS + 1];
 static int lcache_dest_fill[MAX_LIGHT_LISTS];
@@ -1385,7 +1561,8 @@ lcache_current(const bsp_mesh_t* bsp_mesh, int num_model_lights, const light_pol
 		lcache.static_lists != bsp_mesh->cluster_lights ||
 		lcache.static_total != (uint32_t)bsp_mesh->cluster_light_offsets[nc] ||
 		lcache.model_light_offset != model_light_offset ||
-		lcache.pin_want != light_pins_wanted())
+		lcache.pin_want != light_pins_wanted() ||
+		lcache.cull_pad != light_reach_cull_pad())
 		return false;
 	if (!inject)
 		return true;
@@ -1394,6 +1571,26 @@ lcache_current(const bsp_mesh_t* bsp_mesh, int num_model_lights, const light_pol
 	for (int n = 0; n < num_model_lights; n++)
 		if (lcache.key_clusters[n] != lights[n].cluster)
 			return false;
+	// THE MODEL LIGHTS' REACH CULL: still culled as built while no lamp it could
+	// cull moved past the slack or changed its reach
+	if (lcache.cull_pad >= 0.f)
+	{
+		for (int n = 0; n < num_model_lights; n++)
+		{
+			const light_cull_key_t* was = lcache.key_reach + n;
+			light_cull_key_t now;
+			light_cull_key(lights + n, &now);
+			if (now.reach != was->reach || now.cone != was->cone || !VectorCompare(now.dir, was->dir))
+				return false;
+			if (now.reach > 0.f || now.cone > 0.f)
+			{
+				vec3_t d;
+				VectorSubtract(now.origin, was->origin, d);
+				if (DotProduct(d, d) > LIGHT_REACH_SLACK * LIGHT_REACH_SLACK)
+					return false;
+			}
+		}
+	}
 	return true;
 }
 
@@ -1505,6 +1702,11 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 	}
 	lcache.key_count = inject ? num_model_lights : 0;
 	lcache.injected = inject;
+	// THE MODEL LIGHTS' REACH CULL
+	const float pad = light_reach_cull_pad();
+	lcache.cull_pad = pad;
+	if (inject && pad >= 0.f)
+		light_reach_fill(num_model_lights, lights, pad);
 	lcache.static_lists = bsp_mesh->cluster_lights;
 	lcache.static_total = static_total;
 	lcache.num_clusters = nc;
@@ -1515,6 +1717,7 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 	memset(lcache_dest_fill, 0, nc * sizeof(int));
 	int num_runs = 0;
 	size_t total_dest_runs = 0;
+	size_t pvs_entries = 0;     // model entries without the reach cull (pt_light_reach_cull 2 prints)
 	if (inject && num_model_lights > 0)
 	{
 		if (num_model_lights > lcache.runs_allocated)
@@ -1554,9 +1757,14 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 					const int c = j * 8 + k;
 					if ((mask[j] & (1 << k)) && c < nc)
 					{
-						cluster_light_counts[c] += lcache.run_count[r];
-						lcache_dest_fill[c]++;
-						total_dest_runs++;
+						const int in_reach = lights_in_reach(bsp_mesh, lcache.run_first[r], lcache.run_count[r], c, pad);
+						pvs_entries += lcache.run_count[r];
+						if (in_reach > 0)
+						{
+							cluster_light_counts[c] += in_reach;
+							lcache_dest_fill[c]++;
+							total_dest_runs++;
+						}
 					}
 				}
 			}
@@ -1566,6 +1774,12 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 	uint32_t required = static_total;
 	for (int c = 0; c < nc; c++)
 		required += (uint32_t)cluster_light_counts[c];
+	if (cvar_pt_light_reach_cull && cvar_pt_light_reach_cull->integer == 2 && nc > 0)
+		Com_Printf("light lists: %d model lights, %u static entries, %u model entries of %u in the PVS (%.1f%%), "
+		           "%.1f a cluster (%.1f without the reach cull)\n", num_model_lights, static_total,
+		           required - static_total, (unsigned)pvs_entries,
+		           pvs_entries ? 100.0 * (required - static_total) / pvs_entries : 100.0,
+		           (double)required / nc, (double)(static_total + pvs_entries) / nc);
 	light_list_fit(required);
 	if (required > MAX_LIGHT_LIST_NODES)
 	{
@@ -1595,7 +1809,8 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 				for (int k = 0; k < 8; k++)
 				{
 					const int c = j * 8 + k;
-					if ((mask[j] & (1 << k)) && c < nc)
+					if ((mask[j] & (1 << k)) && c < nc &&
+						lights_in_reach(bsp_mesh, lcache.run_first[r], lcache.run_count[r], c, pad) > 0)
 						lcache.dest_runs[lcache_dest_fill[c]++] = r;
 				}
 			}
@@ -1619,7 +1834,8 @@ lcache_build(const bsp_mesh_t* bsp_mesh, bsp_t* bsp, int num_model_lights, const
 			const int first = model_light_offset + lcache.run_first[r];
 			const int count = lcache.run_count[r];
 			for (int n = 0; n < count; n++)
-				lcache.lists[tail++] = first + n;
+				if (light_in_reach(bsp_mesh, lcache.run_first[r] + n, c, pad))
+					lcache.lists[tail++] = first + n;
 		}
 		lcache.counts[c] = original_size + cluster_light_counts[c];
 	}
@@ -4058,6 +4274,9 @@ vkpt_vertex_buffer_init_cvars(void)
 	cvar_pt_light_list_cache   = Cvar_Get("pt_light_list_cache",   "1", 0);
 	cvar_pt_light_pin          = Cvar_Get("pt_light_pin",          "4", 0);   // LIGHT PINS
 	cvar_pt_light_pin_carried  = Cvar_Get("pt_light_pin_carried",  "0", 0);   // ... AND THE PLAYER'S OWN FLASH FIRST
+	// THE MODEL LIGHTS' REACH CULL; 0 = every lamp in every cluster of its PVS, as before
+	cvar_pt_light_reach_cull        = Cvar_Get("pt_light_reach_cull",        "1", 0);
+	cvar_pt_light_reach_cull_margin = Cvar_Get("pt_light_reach_cull_margin", "64", 0);
 }
 
 VkResult

@@ -25,6 +25,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "light_sampling.h"
 
 #define MAX_BRUTEFORCE_SAMPLING 8
+// LIGHT CANDIDATES (global_ubo.h pt_light_candidates): 8 or 16 a light sample
+#define MAX_LIGHT_CANDIDATES 16
+uint light_candidates()
+{
+	return global_ubo.pt_light_candidates > 12 ? 16u : uint(MAX_BRUTEFORCE_SAMPLING);
+}
 
 /* AN ENEMY TERRITORY DLIGHT LAID AS GL1 LAYS IT AND TRACED TOO (2026-12-22,
    review_day/fixes/light17; client etl.c FLASH LIGHT, HYBRID; dlight_t.gl1_hybrid,
@@ -432,7 +438,8 @@ sample_lights(
 	uint stats_first, stats_count;
 	const bool stats = global_ubo.pt_light_stats != 0 && light_stats_cluster(list_idx, stats_first, stats_count);
 
-	float partitions = ceil(float(list_end - list_start) / float(MAX_BRUTEFORCE_SAMPLING));
+	const uint candidates = light_candidates();
+	float partitions = ceil(float(list_end - list_start) / float(candidates));
 	rng.x *= partitions;
 	float fpart = min(floor(rng.x), partitions - 1);
 	rng.x -= fpart;
@@ -442,22 +449,29 @@ sample_lights(
 	// PINNED LIGHTS (light_pins above): drawn every time, so the stratum passes over them
 	const uvec4 pins = light_pins(list_idx);
 
-	float mass = 0.;
-
-	float light_masses[MAX_BRUTEFORCE_SAMPLING];
+	/* THE PICK, IN ONE PASS (2026-12-26, LIGHT CANDIDATES; global_ubo.h
+	   pt_light_candidates): a weighted reservoir over the stratum's candidates and
+	   then the pins - each one taken with the chance its weight is of the weights
+	   so far, the one uniform number stretched back over [0, 1) after each step -
+	   so every candidate ends up picked with the chance weight / total, as the two
+	   passes over a table of masses had it, with no table (16 of them would have
+	   gone to local memory). A stratum light weighs m x partitions, a pin m (light_pins
+	   above); either one's estimate divides by m / total. */
+	float total = 0;
+	int current_pos = -1;   // a stratum pick's place in the list
+	uint picked = ~0u;      // a pin pick's light
+	float pdf = 0;          // the pick's mass m
+	float u = rng.x;
 
 #pragma unroll
-	for (uint i = 0, n_idx = list_start; i < MAX_BRUTEFORCE_SAMPLING; i++, n_idx += stride) {
-		if (n_idx >= list_end)
+	for (uint i = 0, n_idx = list_start; i < MAX_LIGHT_CANDIDATES; i++, n_idx += stride) {
+		if (i >= candidates || n_idx >= list_end)
 			break;
 
 		uint current_idx = light_buffer.light_list_lights[n_idx];
 
 		if (current_idx == ~0u || light_is_pinned(pins, current_idx))
-		{
-			light_masses[i] = 0;
 			continue;
-		}
 
 		LightPolygon light = get_light_polygon(current_idx);
 
@@ -491,73 +505,37 @@ sample_lights(
 			}
 		}
 
-		mass += m;
-		light_masses[i] = m;
+		if (!(m > 0))
+			continue;
+		const float w = m * partitions;
+		total += w;
+		const float take = w / total;
+		if (u < take) { current_pos = int(n_idx); pdf = m; u = u / take; }
+		else u = (u - take) / (1 - take);
+		u = clamp(u, 0, 0.99999994);
 	}
 
-	// the pinned lights' masses, each standing for itself (written out: a vector
-	// indexed in a loop goes to local memory on NVIDIA)
-	vec4 pin_masses = vec4(0);
-	if (pins.x != ~0u)
-		pin_masses.x = light_selection_mass(get_light_polygon(pins.x), p, n, V, phong_exp, phong_scale, phong_weight,
+	// the pinned lights, each standing for itself (unrolled, the pin picked by k:
+	// a vector indexed in a loop goes to local memory on NVIDIA)
+#pragma unroll
+	for (int k = 0; k < 4; k++)
+	{
+		const uint pin = k == 0 ? pins.x : (k == 1 ? pins.y : (k == 2 ? pins.z : pins.w));
+		if (pin == ~0u)
+			continue;
+		const float m = light_selection_mass(get_light_polygon(pin), p, n, V, phong_exp, phong_scale, phong_weight,
 			spherical_tri, is_gradient, max_dyn_irradiance);
-	if (pins.y != ~0u)
-		pin_masses.y = light_selection_mass(get_light_polygon(pins.y), p, n, V, phong_exp, phong_scale, phong_weight,
-			spherical_tri, is_gradient, max_dyn_irradiance);
-	if (pins.z != ~0u)
-		pin_masses.z = light_selection_mass(get_light_polygon(pins.z), p, n, V, phong_exp, phong_scale, phong_weight,
-			spherical_tri, is_gradient, max_dyn_irradiance);
-	if (pins.w != ~0u)
-		pin_masses.w = light_selection_mass(get_light_polygon(pins.w), p, n, V, phong_exp, phong_scale, phong_weight,
-			spherical_tri, is_gradient, max_dyn_irradiance);
+		if (!(m > 0))
+			continue;
+		total += m;
+		const float take = m / total;
+		if (u < take) { current_pos = -1; picked = pin; pdf = m; u = u / take; }
+		else u = (u - take) / (1 - take);
+		u = clamp(u, 0, 0.99999994);
+	}
 
-	// THE PICK (light_pins above): a stratum light weighs m x partitions, a pin m;
-	// either one's estimate divides by m / total
-	const float total = mass * partitions + (pin_masses.x + pin_masses.y + pin_masses.z + pin_masses.w);
 	if (!(total > 0))
 		return;
-
-	rng.x *= total;
-	int current_pos = -1;   // a stratum pick's place in the list
-	uint picked = ~0u;      // a pin pick's light
-	float pdf = 0;          // the pick's mass m
-
-#pragma unroll
-	for (uint i = 0, n_idx = list_start; i < MAX_BRUTEFORCE_SAMPLING; i++, n_idx += stride) {
-		if (n_idx >= list_end)
-			break;
-		float m = light_masses[i];
-		rng.x -= m * partitions;
-
-		if (rng.x <= 0 && m > 0)
-		{
-			pdf = m;
-			current_pos = int(n_idx);
-			break;
-		}
-	}
-
-	// past the stratum: the pins
-	if (current_pos < 0)
-	{
-		rng.x -= pin_masses.x;
-		if (rng.x <= 0 && pin_masses.x > 0) { pdf = pin_masses.x; picked = pins.x; }
-		else
-		{
-			rng.x -= pin_masses.y;
-			if (rng.x <= 0 && pin_masses.y > 0) { pdf = pin_masses.y; picked = pins.y; }
-			else
-			{
-				rng.x -= pin_masses.z;
-				if (rng.x <= 0 && pin_masses.z > 0) { pdf = pin_masses.z; picked = pins.z; }
-				else
-				{
-					rng.x -= pin_masses.w;
-					if (rng.x <= 0 && pin_masses.w > 0) { pdf = pin_masses.w; picked = pins.w; }
-				}
-			}
-		}
-	}
 
 	if (!(pdf > 0))
 		return;
