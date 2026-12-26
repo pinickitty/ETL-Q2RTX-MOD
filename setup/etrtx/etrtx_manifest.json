@@ -2,16 +2,16 @@
  "schema": "etrtx-manifest/1",
  "title": "ETL-RTX: every data file the game needs, where it comes from, and how to check it",
  "updated": "2026-12-26",
- "about": "None of these files is in git or in a GitHub release. The installers download them from the sources below and check each file's sha256 (path = relative to the install folder). A file with \"archive\" is one member of that archive: the installer downloads the archive, checks the archive's sha256, extracts the member and checks the member's sha256. \"et_install\": the file may also be copied from an ET or ET: Legacy install on the same PC. Not in any build: capuzzo, italyfp3, stiglitz, teuthonia (test maps).",
+ "about": "None of these files is in git or in a GitHub release. The installers download them from the sources below and check each file's sha256 (path = relative to the install folder). A file with \"archive\" is one member of that archive: the installer downloads the archive, checks the archive's sha256, extracts the member and checks the member's sha256. \"et_install\": the file may also be copied from an ET or ET: Legacy install on the same PC. Not in any build: the test maps capuzzo, italyfp3, stiglitz and teuthonia, and nothing made only for them (no map file, light list, per-map settings file, sharpened picture or surface map of theirs; a picture they share with the 19 maps here or with ET itself stays in the packs).",
  "mirror": "http://185.250.36.194/etrtx/",
  "totals": {
   "linux": {
-   "bytes": 3603114008,
+   "bytes": 3362254572,
    "files": 29,
    "trees": 1
   },
   "windows": {
-   "bytes": 3594918232,
+   "bytes": 3354058796,
    "files": 29,
    "trees": 1
   }
@@ -213,8 +213,8 @@
   },
   {
    "path": "etmain/q2rtx_et_media.pkz",
-   "size": 855590015,
-   "sha256": "d298bbe4765f2b4fa9ba9e93a1197506004aada8db334a668fdda10d0bdae12a",
+   "size": 739398799,
+   "sha256": "1eb8346b3e76e2eb9930ad9b59a85f842753f10a1e7d880fbdb0c6b1f1178cf3",
    "os": [
     "linux",
     "windows"
@@ -229,8 +229,8 @@
   },
   {
    "path": "etmain/q2rtx_et_2x.pkz",
-   "size": 917500672,
-   "sha256": "c27e1f99323640e05be592d80d85f4173e1ef9f3ab853678d7ef44c033e1c632",
+   "size": 792836917,
+   "sha256": "a5c4d80ea8e34d5027948c95dc6c8751198d5c55794effcc65583e3f304f0044",
    "os": [
     "linux",
     "windows"
@@ -245,8 +245,8 @@
   },
   {
    "path": "etmain/q2rtx_et_lights.pkz",
-   "size": 49088,
-   "sha256": "ebcfbcb2f64d48940efed962ccca083ffffede8fbf277914feeddf185bcefef5",
+   "size": 44623,
+   "sha256": "03958896f1b177c86f25995290ea84cbd0e6e26937736b4e4ff9ad87e39bef48",
    "os": [
     "linux",
     "windows"
@@ -272,7 +272,7 @@
     "http://185.250.36.194/etrtx/etl_adlernest_v4.pk3"
    ],
    "title": "Adlernest (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by DerSaidin",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by DerSaidin",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -292,7 +292,7 @@
     "http://185.250.36.194/etrtx/etl_base_v3.pk3"
    ],
    "title": "Base (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); from RTCW's Base and Brewdog by crumbs",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); from RTCW's Base and Brewdog by crumbs",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -312,7 +312,7 @@
     "http://185.250.36.194/etrtx/etl_beach_v2.pk3"
    ],
    "title": "Beach Invasion (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Nerve Software",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by Nerve Software",
    "pages": [
     "https://www.etlegacy.com"
    ],
@@ -331,7 +331,7 @@
     "http://185.250.36.194/etrtx/etl_bergen_v9.pk3"
    ],
    "title": "Bergen (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Detoeni and the Wolf Project",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by Detoeni and the Wolf Project",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -351,7 +351,7 @@
     "http://185.250.36.194/etrtx/etl_braundorf_v2.pk3"
    ],
    "title": "Braundorf (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Brevik",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by Brevik",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -371,7 +371,7 @@
     "http://185.250.36.194/etrtx/etl_frostbite_v18.pk3"
    ],
    "title": "Frostbite (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by Moonkey",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by Moonkey",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -391,7 +391,7 @@
     "http://185.250.36.194/etrtx/etl_ice_v12.pk3"
    ],
    "title": "Ice (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by id Software",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by id Software",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -428,7 +428,7 @@
     "http://185.250.36.194/etrtx/etl_supply_depot_v14.pk3"
    ],
    "title": "Supply Depot (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by ginc",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by ginc",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -448,7 +448,7 @@
     "http://185.250.36.194/etrtx/etl_warbell_v3.pk3"
    ],
    "title": "Warbell (ET: Legacy remake)",
-   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake; Kemon agreed to this free release); original by McNite",
+   "credit": "Cedric 'kemon' Easton and the ET: Legacy asset team (remake); original by McNite",
    "pages": [
     "https://www.etlegacy.com",
     "https://github.com/realkemon"
@@ -504,7 +504,7 @@
     "http://185.250.36.194/etrtx/erdenberg_ga_v6.pk3"
    ],
    "title": "Erdenberg Greater Access v6",
-   "credit": "Pimm",
+   "credit": "Pinn",
    "pages": [],
    "licence": "the maker's file, unchanged, with its own readme inside; free of charge, credited; taken out at once if a maker objects"
   },

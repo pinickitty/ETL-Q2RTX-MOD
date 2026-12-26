@@ -2,7 +2,8 @@ name: ET release (downloaders)
 
 # THE RELEASE OF THE ENEMY TERRITORY WORK (branch etl_001). Pushing a tag that
 # starts with etrtx-v builds both downloader installers and publishes them as
-# a GitHub Release:
+# a GitHub Release, marked as a pre-release (public; only if both installers'
+# self-tests pass):
 #
 #     git tag etrtx-v0.1.0 && git push origin etrtx-v0.1.0
 #
@@ -172,10 +173,9 @@ jobs:
           bash setup/etrtx/make_windows_setup.sh
 
     # The same setup code with a small made-up data set served on 127.0.0.1: downloads with Windows' curl.exe (a 404
-    # first, then the second URL), a .tar.gz and a .zip unpacked with Windows' tar.exe, sha256 checks. Informative:
-    # it does not stop the release.
+    # first, then the second URL), a .tar.gz and a .zip unpacked with Windows' tar.exe, sha256 checks. Blocking:
+    # a setup that fails it is not released.
     - name: Self-test of the setup's download and unpack steps
-      continue-on-error: true
       shell: bash
       run: |
         T="$(cygpath -m "$RUNNER_TEMP")/st"
@@ -257,8 +257,8 @@ jobs:
         DLSS="$GITHUB_WORKSPACE/DLSS_SDK" VERSION="${GITHUB_REF_NAME#etrtx-}" OUT="$GITHUB_WORKSPACE/out" \
           bash setup/etrtx/make_linux_pack.sh
 
+    # Blocking, as on Windows: a pack whose install.sh fails it is not released.
     - name: Self-test of install.sh (made-up data on 127.0.0.1)
-      continue-on-error: true
       run: |
         T="$RUNNER_TEMP/st"
         python3 setup/etrtx/tools/selftest.py make "$T" 8765
@@ -304,7 +304,7 @@ jobs:
           echo
           echo "Needs an NVIDIA RTX graphics card. Windows 10/11 x64: run the setup. Linux x86_64 (glibc 2.38+): unpack the .tar.gz and run ./install.sh."
           echo
-          echo "These downloads hold programs only. The installers fetch the game data (about 3.6 GB) from its own sources and check every file's sha256:"
+          echo "These downloads hold programs only. The installers fetch the game data (about 3.4 GB) from its own sources and check every file's sha256:"
           echo "ET's pak0-2 (your ET install, or mirror.etlegacy.com), NVIDIA's Quake II RTX 1.7.0 media (NVIDIA's GitHub release),"
           echo "ET: Legacy 2.86.2's mod and Omni-Bot (etlegacy.com), and the project's texture packs and 19 maps (the project's server)."
           echo
@@ -317,4 +317,4 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: |
         gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "ETL-RTX $GITHUB_REF_NAME" \
-          --notes-file notes.md --verify-tag
+          --notes-file notes.md --verify-tag --prerelease

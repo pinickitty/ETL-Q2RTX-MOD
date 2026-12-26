@@ -13,6 +13,10 @@ STRIP=${STRIP:-strip --strip-debug}
 E=$SRC/setup/etrtx
 MAN=${MANIFEST:-$E/etrtx_manifest.json}   # MANIFEST: another manifest, for the self-test only
 NAME=ETL-RTX-$VERSION-linux-x86_64
+# left out of the release (kept in git): the six blood sounds of unknown origin (baseq2/sound/blood/mk1-*; ET does not
+# need them, the client then plays no Quake II blood sound), and the test maps' per-map settings (those maps are in no build)
+NOT_RELEASED=(sound/blood/mk1-00332.mp3 sound/blood/mk1-00332.wav sound/blood/mk1-00333.mp3 sound/blood/mk1-00333.wav
+              sound/blood/mk1-00334.mp3 sound/blood/mk1-00334.wav maps/et/capuzzo.cfg maps/et/stiglitz_b1.cfg)
 W=$(mktemp -d); P=$W/$NAME
 trap 'rm -rf "$W"' EXIT
 REV=$(git -C "$SRC" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
@@ -25,6 +29,7 @@ cp -P "$DLSS"/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.* "$DLSS"/lib/Linux_x86
 ( cd "$SRC" && git ls-files -z baseq2 | xargs -0 cp --parents -t "$P" )
 cp "$SRC/baseq2/gamex86_64.so" "$SRC/baseq2/shaders.pkz" "$P/baseq2/"; $STRIP "$P/baseq2/gamex86_64.so"
 [ -d "$SRC/baseq2/shader_vkpt" ] && cp -r "$SRC/baseq2/shader_vkpt" "$P/baseq2/"
+for f in "${NOT_RELEASED[@]}"; do rm -f "$P/baseq2/$f"; done; rmdir "$P/baseq2/sound/blood" 2>/dev/null || true
 cp "$ENGINE" "$P/etlengine/etlengine.so"; $STRIP "$P/etlengine/etlengine.so"
 # Omni-Bot's own default settings (ET: Legacy's package has none; without it the first local game had no bots)
 cp "$E/text/omni-bot.cfg" "$P/etlengine/etlhome/omni-bot/et/user/omni-bot.cfg"
@@ -47,7 +52,8 @@ printf 'ETL-RTX %s (ETL-Q2RTX-MOD %s), ET: Legacy engine v2.86.2, Linux x86_64, 
 
 # nothing of the data may be in it: no pk3/pkz but the build's own shaders.pkz, no ET home files
 bad=$(cd "$P" && find . \( -iname '*.pk3' -o -iname '*.pkz' -o -name etkey -o -name etl.db -o -name 'etconfig*.cfg' \
-        -o -name '*.log' \) ! -path ./baseq2/shaders.pkz -print)
+        -o -name '*.log' -o -path './baseq2/sound/blood/mk1-*' -o -iname '*capuzzo*' -o -iname '*italyfp3*' \
+        -o -iname '*stiglitz*' -o -iname '*teuthonia*' \) ! -path ./baseq2/shaders.pkz -print)
 [ -z "$bad" ] || { echo "REFUSED, would ship: $bad"; exit 1; }
 ( cd "$P" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt )
 mkdir -p "$OUT"

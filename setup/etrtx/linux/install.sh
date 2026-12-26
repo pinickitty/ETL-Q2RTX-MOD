@@ -1,7 +1,7 @@
 #!/bin/bash
 # install.sh: fetches and checks every data file ETL-RTX needs, into this folder (Linux x86_64).
 #
-# The download you unpacked holds the programs only. The game data (about 3.6 GB) comes from its own sources, listed
+# The download you unpacked holds the programs only. The game data (about 3.4 GB) comes from its own sources, listed
 # in etrtx_manifest.json (with sizes, sha256, licences and credits) and in INSTALL.md:
 #   - Wolfenstein: Enemy Territory's pak0-2.pk3: copied from an ET / ET: Legacy install on this PC, else from
 #     ET: Legacy's mirror https://mirror.etlegacy.com/etmain/

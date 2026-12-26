@@ -18,8 +18,8 @@ and they check each file's sha256 before using it.
 - **Windows 10 (1803 or newer) or 11, 64-bit.** The setup uses Windows' own `curl.exe` and `tar.exe`.
 - Or **Linux x86_64 with glibc 2.38 or newer** (Ubuntu 24.04, Debian 13, Fedora 39 or newer), with `curl` or
   `wget`, `sha256sum` and `tar`.
-- About **5 GB of free disk**: 3.6 GB of data, plus NVIDIA's 1 GB archive while it is unpacked, plus the shader cache.
-- Internet for the first install. Downloads: about 3.6 GB in all, or 3.4 GB if ET's pak0-2 come from your own ET
+- About **5 GB of free disk**: 3.4 GB of data, plus NVIDIA's 1 GB archive while it is unpacked, plus the shader cache.
+- Internet for the first install. Downloads: about 3.4 GB in all, or 3.1 GB if ET's pak0-2 come from your own ET
   install. The project's server (185.250.36.194) sends at most about 1.6 MB/s per download, so allow half an hour
   or more.
 
@@ -77,7 +77,7 @@ the manifest.
 | `baseq2/q2rtx_media.pkz`, `baseq2/blue_noise.pkz` | 1.0 GB | members `q2rtx/baseq2/...` of NVIDIA's [`q2rtx-1.7.0-linux.tar.gz`](https://github.com/NVIDIA/Q2RTX/releases/tag/v1.7.0) (1.04 GB, used on Windows too); they are byte-identical to the files this project was made with | NVIDIA, unchanged; NVIDIA's free Quake II RTX release terms (`notice.txt`) |
 | `legacy/legacy_v2.86.2.pk3`, `legacy/qagame.mp.x86_64.so` (Linux) / `legacy/qagame_mp_x64.dll` (Windows) | 45 MB / 37 MB | ET: Legacy 2.86.2's official package from [etlegacy.com/download](https://www.etlegacy.com/download): `etlegacy-v2.86.2-x86_64.tar.gz` (Linux) or `etlegacy-v2.86.2-x64.zip` (Windows), checked against the MD5 and SHA-256 published there | ET: Legacy team, GPL v3 |
 | `etlengine/etlhome/omni-bot/` | 78 MB, 3192 files | the `legacy/omni-bot` folder of the same ET: Legacy package | Omni-Bot team (Omni-Bot 0.93), its own terms (`README.txt` in the folder) |
-| `etmain/q2rtx_et_media.pkz`, `q2rtx_et_2x.pkz`, `q2rtx_et_lights.pkz` | 1.8 GB | the project's server `http://185.250.36.194/etrtx/<file>` | this project: sharpened copies of ET's and the maps' pictures, surface maps and light lists. ET's pictures are used under the ET licence, section 2 "Permitted New Creations" (free, for use only with ET) |
+| `etmain/q2rtx_et_media.pkz`, `q2rtx_et_2x.pkz`, `q2rtx_et_lights.pkz` | 1.5 GB | the project's server `http://185.250.36.194/etrtx/<file>` | this project: sharpened copies of ET's and the maps' pictures, surface maps and light lists. ET's pictures are used under the ET licence, section 2 "Permitted New Creations" (free, for use only with ET) |
 | `etmain/<map>.pk3`, 19 map packs | 0.5 GB | the project's server `http://185.250.36.194/etrtx/<file>` | each is its maker's file, unchanged, with its readme inside; see "Credits" |
 
 The programs come from this repository: `q2rtx` (GPL v2), its game module and shaders, and `etlengine`, which is
@@ -85,7 +85,9 @@ ET: Legacy 2.86.2's engine built from ET: Legacy's tag v2.86.2 with `src/etl/etl
 DLSS runtime is redistributed under the NVIDIA RTX SDKs licence. Which licence covers which file:
 `licences/README.txt` in the download.
 
-Not in any build: the test maps capuzzo, italyfp3, stiglitz and teuthonia.
+Not in any build: the test maps capuzzo, italyfp3, stiglitz and teuthonia, and nothing made only for them: no
+map file, light list or per-map settings file of theirs, and none of the sharpened pictures or surface maps made
+from their own pictures. A picture they share with the 19 maps here or with ET itself stays in the packs.
 
 ## Manual install (without the installer)
 
@@ -171,7 +173,7 @@ Not in any build: the test maps capuzzo, italyfp3, stiglitz and teuthonia.
   - Community maps:
     - Bremen by DerSaidin (Andrew Browne), reworked by Sid & Etch (<http://www.adversus.com.au/>)
     - Caen 2 (the maker is not named in the pack)
-    - Erdenberg Greater Access by Pimm
+    - Erdenberg Greater Access by Pinn
     - Marrakech Streets (et_mor, with et_mor_palms) by Fix
     - Village (the maker is not named in the pack)
     - Pirates by FireFly (<http://www.wolfplayer.nl>)

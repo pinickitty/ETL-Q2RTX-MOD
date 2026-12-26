@@ -3,7 +3,7 @@
 Enemy Territory as ET: Legacy 2.86.2 plays it (its own engine, rules, bots and network code), drawn by the Quake II RTX
 path tracer, with NVIDIA DLSS. Free of charge, not for sale.
 
-This download holds the programs only. **Run `./install.sh` once**: it fetches the game data (about 3.6 GB; NVIDIA's 1 GB
+This download holds the programs only. **Run `./install.sh` once**: it fetches the game data (about 3.4 GB; NVIDIA's 1 GB
 release archive is unpacked and then deleted) from the official sources, checks every file's sha256, and asks
 before downloading. Every source, licence and the manual way: `INSTALL.md`.
 
