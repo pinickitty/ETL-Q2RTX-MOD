@@ -63,12 +63,25 @@ typedef struct {
 // and only one game's scripts are on the path at a time (files.c FS_SEARCH_ET),
 // so each is read under its own mode and kept: going from one game's map to
 // the other's frees nothing, and a pointer handed out stays good.
+#define Q3RTX_HASH_SIZE 256
+
+// one name's lines in a .rtxshader side file
+typedef struct q3rtxentry_s {
+    struct q3rtxentry_s *hash_next;
+    char                name[MAX_QPATH];
+    q3rtx_t             rtx;
+} q3rtxentry_t;
+
 typedef struct {
     q3file_t    *files;
     int         num_files, max_files;
     q3entry_t   *hash[Q3S_HASH_SIZE];
     int         num_shaders;
     bool        loaded;
+    // scripts/*.rtxshader (RTX KEYWORDS), and which have been read
+    q3rtxentry_t *rtx_hash[Q3RTX_HASH_SIZE];
+    char        (*rtx_files)[MAX_QPATH];
+    int         num_rtx_files;
 } q3universe_t;
 
 static q3universe_t q3_universe[2];     // [1]: Enemy Territory's (FS_ETMode)
@@ -96,6 +109,7 @@ variable number of arguments knows it has run out of them.
 
 static char q3_token[MAX_TOKEN_CHARS];
 static int  q3_line;
+static const char *rtx_parse_file = "";     // the script parse_shader reads, for the RTX keywords' messages
 
 static const char *skip_whitespace(const char *data, bool *newlines)
 {
@@ -258,6 +272,9 @@ static void strip_extension_lower(const char *in, char *out, size_t size)
         if (*p == '\\')
             *p = '/';
 }
+
+static void rtx_scan_scripts(bool added_later);
+static void rtx_free_scripts(bool free_them);
 
 static q3entry_t *find_entry(const char *name)
 {
@@ -424,6 +441,8 @@ void Q3Shader_Load(void)
         Com_DPrintf("Quake III shaders: %d Team Arena copies of shared scripts read first\n", ta_kept);
 
     Com_DPrintf("Indexed %d Quake III shaders from %d scripts\n", q3_num_shaders, q3_num_files);
+
+    rtx_scan_scripts(false);
 }
 
 /*
@@ -478,6 +497,7 @@ void Q3Shader_AddNewScripts(void)
         index_file(i);
     if (q3_num_files > first)
         Com_Printf("Quake III shaders: %d new script(s), %d shaders in all\n", q3_num_files - first, q3_num_shaders);
+    rtx_scan_scripts(true);
 }
 
 /*
@@ -541,6 +561,7 @@ void Q3Shader_AddModScripts(void)
     if (q3_num_files > first)
         Com_Printf("Enemy Territory shaders: %d script(s) new or replaced by the mod, %d shaders in all\n",
                    q3_num_files - first, q3_num_shaders);
+    rtx_scan_scripts(true);
 }
 
 static void free_shader(q3shader_t *s)
@@ -550,6 +571,8 @@ static void free_shader(q3shader_t *s)
     for (int i = 0; i < s->num_stages; i++)
         if (s->stages[i].frames)
             Z_Free(s->stages[i].frames);
+    if (s->rtx)
+        Z_Free(s->rtx);
     Z_Free(s);
 }
 
@@ -569,6 +592,7 @@ void Q3Shader_Forget(void)
     q3_num_files = 0;
     q3_num_shaders = 0;
     q3_loaded = false;
+    rtx_free_scripts(false);
 }
 
 void Q3Shader_Shutdown(void)
@@ -594,11 +618,494 @@ void Q3Shader_Shutdown(void)
     q3_num_files = 0;
     q3_num_shaders = 0;
     q3_loaded = false;
+    rtx_free_scripts(true);
 }
 
 bool Q3Shader_Available(void)
 {
     return q3_num_shaders > 0;
+}
+
+/*
+===============================================================================
+
+RTX KEYWORDS (q3shader.h, MAPPING-RTX.md)
+
+A mapper's q3map_rtx_* lines: in the shader itself, in scripts/<any>.rtxshader (a
+texture set, on every map) and in maps/<map>.rtxshader (that map only). The
+game and the map compiler skip any line that starts with q3map_ (the game's
+tr_shader.c SkipRestOfLine, q3map2 looks for a surfaceparm of that name and
+finds none), so the prefix is what keeps a stock player's view unchanged.
+Read here; vkpt material.c applies them within the fair-play limits.
+
+===============================================================================
+*/
+
+static const char *const rtx_field_names[Q3RTX_NUM_FIELDS] = {
+    "q3map_rtx_material", "q3map_rtx_roughness", "q3map_rtx_metalness", "q3map_rtx_specular",
+    "q3map_rtx_pbr", "q3map_rtx_basemap", "q3map_rtx_normalmap", "q3map_rtx_roughnessmap",
+    "q3map_rtx_metalmap", "q3map_rtx_glowmap", "q3map_rtx_glow", "q3map_rtx_light",
+    "q3map_rtx_nolight", "q3map_rtx_nopack", "q3map_rtx_ior", "q3map_rtx_thickness",
+};
+
+const char *Q3Shader_RtxFieldName(int field)
+{
+    return field >= 0 && field < Q3RTX_NUM_FIELDS ? rtx_field_names[field] : "?";
+}
+
+// the classes q3map_rtx_material knows (material.c rtx_classes has their numbers)
+static const char *const rtx_class_names[] = {
+    "metal", "plastic", "wood", "stone", "brick", "concrete", "plaster", "tile",
+    "gravel", "dirt", "sand", "snow", "grass", "roof", "carpet", "cloth", "paper", "skin",
+    "glass", "water", "mirror",
+};
+
+static const char *const rtx_stage_settings[] = {
+    "normalmap", "roughnessmap", "metalmap", "roughness", "metalness", "specular", "bumpscale", "glow",
+};
+
+// a number, or false (the token is not one, or there is none)
+static bool rtx_number(const char *tok, float *out)
+{
+    char *end;
+    if (!tok[0])
+        return false;
+    *out = strtof(tok, &end);
+    return end != tok && !*end && isfinite(*out);
+}
+
+static q3rtx_t *rtx_alloc(void)
+{
+    q3rtx_t *r = Z_TagMallocz(sizeof(*r), TAG_GENERAL);
+    r->bump_scale = 1.f;
+    return r;
+}
+
+/* One q3map_rtx_* line, its keyword read already (`keyword`), the rest of the
+   line in *text: into *rtx (made when NULL). Warnings name the file and line,
+   for the mapper; nothing is set by a line that does not read. */
+static void rtx_parse_line(q3rtx_t **rtx, q3rtx_t *fixed, const char *keyword, const char **text,
+                           const char *file, int line, const char *shader)
+{
+    const char *k = keyword + 10;
+    char where[MAX_QPATH];
+    int field = -1;
+    float v;
+
+    Q_snprintf(where, sizeof(where), "%s:%d", file, line);
+
+    for (int i = 0; i < Q3RTX_NUM_FIELDS; i++)
+        if (!Q_stricmp(keyword, rtx_field_names[i]))
+            field = i;
+    if (field < 0 && Q_stricmp(k, "stage")) {
+        Com_WPrintf("%s: unknown keyword %s on %s, skipped (MAPPING-RTX.md lists them)\n", where, keyword, shader);
+        return;
+    }
+
+    q3rtx_t *r = fixed ? fixed : *rtx ? *rtx : (*rtx = rtx_alloc());
+
+    if (field < 0) {
+        // q3map_rtx_stage <n> <setting> <value>
+        char stage_tok[16], setting[16];
+        Q_strlcpy(stage_tok, q3_parse(text, false), sizeof(stage_tok));
+        Q_strlcpy(setting, q3_parse(text, false), sizeof(setting));
+        const char *value = q3_parse(text, false);
+        bool known = false;
+        for (int i = 0; i < (int)q_countof(rtx_stage_settings); i++)
+            known |= !Q_stricmp(setting, rtx_stage_settings[i]);
+        if (!rtx_number(stage_tok, &v) || v < 0 || v >= Q3S_MAX_STAGES || v != (int)v || !known || !value[0]) {
+            Com_WPrintf("%s: %s on %s: expected <stage 0-%d> <normalmap|roughnessmap|metalmap|roughness|"
+                        "metalness|specular|bumpscale|glow> <value>, skipped\n", where, keyword, shader, Q3S_MAX_STAGES - 1);
+            return;
+        }
+        q3rtx_stage_t *sl = NULL;
+        for (int i = 0; i < r->num_stage_lines; i++)
+            if (r->stage_lines[i].stage == (int)v && !Q_stricmp(r->stage_lines[i].setting, setting))
+                sl = &r->stage_lines[i];
+        if (!sl) {
+            if (r->num_stage_lines == Q3RTX_MAX_STAGE_LINES) {
+                Com_WPrintf("%s: more than %d q3map_rtx_stage lines on %s, skipped\n", where, Q3RTX_MAX_STAGE_LINES, shader);
+                return;
+            }
+            sl = &r->stage_lines[r->num_stage_lines++];
+        }
+        sl->stage = (int)v;
+        Q_strlcpy(sl->setting, setting, sizeof(sl->setting));
+        Q_strlcpy(sl->value, value, sizeof(sl->value));
+        Q_strlcpy(sl->where, where, sizeof(sl->where));
+        Q_strlwr(sl->setting);
+        return;
+    }
+
+    switch (field) {
+    case Q3RTX_MATERIAL: {
+        const char *tok = q3_parse(text, false);
+        bool known = false;
+        for (int i = 0; i < (int)q_countof(rtx_class_names); i++)
+            known |= !Q_stricmp(tok, rtx_class_names[i]);
+        if (!known) {
+            Com_WPrintf("%s: q3map_rtx_material '%s' on %s is not a class (metal, plastic, wood, stone, brick, "
+                        "concrete, plaster, tile, gravel, dirt, sand, snow, grass, roof, carpet, cloth, paper, skin, "
+                        "glass, water, mirror), skipped\n", where, tok, shader);
+            return;
+        }
+        Q_strlcpy(r->material, tok, sizeof(r->material));
+        Q_strlwr(r->material);
+    } break;
+    case Q3RTX_ROUGHNESS: case Q3RTX_METALNESS: case Q3RTX_SPECULAR: case Q3RTX_GLOW:
+    case Q3RTX_IOR: case Q3RTX_THICKNESS: {
+        const char *tok = q3_parse(text, false);
+        if (!rtx_number(tok, &v) || v < 0) {
+            Com_WPrintf("%s: %s on %s needs a number from 0 up, got '%s', skipped\n", where, keyword, shader, tok);
+            return;
+        }
+        if (field == Q3RTX_ROUGHNESS) r->roughness = v;
+        else if (field == Q3RTX_METALNESS) r->metalness = v;
+        else if (field == Q3RTX_SPECULAR) r->specular = v;
+        else if (field == Q3RTX_GLOW) r->glow = v;
+        else if (field == Q3RTX_IOR) r->ior = v;
+        else r->thickness = v;
+        if (field == Q3RTX_IOR || field == Q3RTX_THICKNESS)
+            Com_Printf("%s: %s on %s: read, not used yet (a later version)\n", where, keyword, shader);
+    } break;
+    case Q3RTX_BASEMAP: case Q3RTX_NORMALMAP: case Q3RTX_ROUGHNESSMAP: case Q3RTX_METALMAP: case Q3RTX_GLOWMAP: {
+        char path[MAX_QPATH];
+        Q_strlcpy(path, q3_parse(text, false), sizeof(path));
+        if (!path[0]) {
+            Com_WPrintf("%s: %s on %s needs a picture's path, skipped\n", where, keyword, shader);
+            return;
+        }
+        if (field == Q3RTX_NORMALMAP) {
+            const char *tok = q3_parse(text, false);
+            if (tok[0]) {
+                if (!rtx_number(tok, &v) || v < 0) {
+                    Com_WPrintf("%s: q3map_rtx_normalmap on %s: the strength '%s' is not a number, 1 used\n", where, shader, tok);
+                    v = 1.f;
+                }
+                r->bump_scale = v;
+            } else {
+                r->bump_scale = 1.f;
+            }
+        }
+        char *dest = field == Q3RTX_BASEMAP ? r->basemap : field == Q3RTX_NORMALMAP ? r->normalmap :
+                     field == Q3RTX_ROUGHNESSMAP ? r->roughnessmap : field == Q3RTX_METALMAP ? r->metalmap : r->glowmap;
+        Q_strlcpy(dest, path, MAX_QPATH);
+    } break;
+    case Q3RTX_LIGHT: {
+        const char *tok = q3_parse(text, false);
+        if (!rtx_number(tok, &v) || v < 0) {
+            Com_WPrintf("%s: q3map_rtx_light on %s needs a strength (q3map_surfacelight's units), got '%s', skipped\n",
+                        where, shader, tok);
+            return;
+        }
+        vec3_t c;
+        int n = 0;
+        while (n < 3) {
+            tok = q3_parse(text, false);
+            if (!tok[0] || !rtx_number(tok, &c[n]) || c[n] < 0)
+                break;
+            n++;
+        }
+        r->light = v;
+        r->has_light_rgb = false;
+        if (n == 3) {
+            const float peak = max(c[0], max(c[1], c[2]));
+            if (peak > 0.f) {
+                VectorScale(c, 1.f / peak, r->light_rgb);
+                r->has_light_rgb = true;
+            }
+        } else if (n) {
+            Com_WPrintf("%s: q3map_rtx_light on %s: a colour is three numbers (r g b); the shader's own colour used\n",
+                        where, shader);
+        }
+    } break;
+    default:    // pbr, nolight, nopack: the word alone
+        break;
+    }
+
+    r->set |= 1u << field;
+    Q_strlcpy(r->where[field], where, sizeof(r->where[field]));
+}
+
+// (src) over (dst), field by field; stage lines by stage and setting
+static void rtx_merge(q3rtx_t *dst, const q3rtx_t *src)
+{
+    for (int f = 0; f < Q3RTX_NUM_FIELDS; f++) {
+        if (!(src->set & (1u << f)))
+            continue;
+        switch (f) {
+        case Q3RTX_MATERIAL: Q_strlcpy(dst->material, src->material, sizeof(dst->material)); break;
+        case Q3RTX_ROUGHNESS: dst->roughness = src->roughness; break;
+        case Q3RTX_METALNESS: dst->metalness = src->metalness; break;
+        case Q3RTX_SPECULAR: dst->specular = src->specular; break;
+        case Q3RTX_GLOW: dst->glow = src->glow; break;
+        case Q3RTX_IOR: dst->ior = src->ior; break;
+        case Q3RTX_THICKNESS: dst->thickness = src->thickness; break;
+        case Q3RTX_BASEMAP: Q_strlcpy(dst->basemap, src->basemap, sizeof(dst->basemap)); break;
+        case Q3RTX_NORMALMAP:
+            Q_strlcpy(dst->normalmap, src->normalmap, sizeof(dst->normalmap));
+            dst->bump_scale = src->bump_scale;
+            break;
+        case Q3RTX_ROUGHNESSMAP: Q_strlcpy(dst->roughnessmap, src->roughnessmap, sizeof(dst->roughnessmap)); break;
+        case Q3RTX_METALMAP: Q_strlcpy(dst->metalmap, src->metalmap, sizeof(dst->metalmap)); break;
+        case Q3RTX_GLOWMAP: Q_strlcpy(dst->glowmap, src->glowmap, sizeof(dst->glowmap)); break;
+        case Q3RTX_LIGHT:
+            dst->light = src->light;
+            dst->has_light_rgb = src->has_light_rgb;
+            VectorCopy(src->light_rgb, dst->light_rgb);
+            break;
+        default: break;
+        }
+        dst->set |= 1u << f;
+        Q_strlcpy(dst->where[f], src->where[f], sizeof(dst->where[f]));
+    }
+    for (int i = 0; i < src->num_stage_lines; i++) {
+        const q3rtx_stage_t *sl = &src->stage_lines[i];
+        int j;
+        for (j = 0; j < dst->num_stage_lines; j++)
+            if (dst->stage_lines[j].stage == sl->stage && !strcmp(dst->stage_lines[j].setting, sl->setting))
+                break;
+        if (j == dst->num_stage_lines) {
+            if (j == Q3RTX_MAX_STAGE_LINES)
+                continue;
+            dst->num_stage_lines++;
+        }
+        dst->stage_lines[j] = *sl;
+    }
+}
+
+static q3rtxentry_t *rtx_find(q3rtxentry_t **hash, const char *name)
+{
+    unsigned h = Com_HashString(name, Q3RTX_HASH_SIZE);
+    for (q3rtxentry_t *e = hash[h]; e; e = e->hash_next)
+        if (!strcmp(e->name, name))
+            return e;
+    return NULL;
+}
+
+static void rtx_free_hash(q3rtxentry_t **hash)
+{
+    for (int i = 0; i < Q3RTX_HASH_SIZE; i++) {
+        q3rtxentry_t *e = hash[i];
+        while (e) {
+            q3rtxentry_t *next = e->hash_next;
+            Z_Free(e);
+            e = next;
+        }
+        hash[i] = NULL;
+    }
+}
+
+/* A .rtxshader side file: "<name> { q3map_rtx_... lines }", read whole now.
+   (adds_only): a downloaded pak's - it may speak only for the shaders a
+   downloaded pak defines, never for a stock texture (as its scripts add and
+   never replace: index_file). */
+static int rtx_read_side_file(const char *path, const char *text, q3rtxentry_t **hash, bool adds_only)
+{
+    const char *p = text;
+    char name[MAX_QPATH];
+    int count = 0;
+
+    q3_line = 1;
+    while (p) {
+        const char *tok = q3_parse(&p, true);
+        if (!tok[0])
+            break;
+        if (!strcmp(tok, "{")) {
+            skip_braced_section(&p, 1);
+            continue;
+        }
+        if (!strcmp(tok, "}"))
+            continue;
+        strip_extension_lower(tok, name, sizeof(name));
+        tok = q3_parse(&p, true);
+        if (strcmp(tok, "{")) {
+            Com_WPrintf("%s:%d: expected '{' after '%s', found '%s'\n", path, q3_line, name, tok);
+            continue;
+        }
+
+        q3rtx_t lines;
+        memset(&lines, 0, sizeof(lines));
+        lines.bump_scale = 1.f;
+        while (p) {
+            tok = q3_parse(&p, true);
+            if (!tok[0] || !strcmp(tok, "}"))
+                break;
+            if (!strcmp(tok, "{")) {
+                Com_WPrintf("%s:%d: a { } stage in %s's entry: a side file holds q3map_rtx_ lines only, skipped\n",
+                            path, q3_line, name);
+                skip_braced_section(&p, 1);
+                continue;
+            }
+            const int line = q3_line;
+            if (!Q_stricmpn(tok, "q3map_rtx_", 10)) {
+                char keyword[64];
+                Q_strlcpy(keyword, tok, sizeof(keyword));
+                rtx_parse_line(NULL, &lines, keyword, &p, path, line, name);
+            } else {
+                Com_WPrintf("%s:%d: '%s' in %s's entry: a side file holds q3map_rtx_ lines only, skipped\n",
+                            path, line, tok, name);
+            }
+            skip_rest_of_line(&p);
+        }
+
+        if (adds_only) {
+            q3entry_t *e = find_entry(name);
+            if (!e || !q3_files[e->file].downloaded) {
+                Com_DPrintf("%s: %s is not one of the downloaded paks' own shaders: its lines skipped\n", path, name);
+                continue;
+            }
+        }
+        q3rtxentry_t *e = rtx_find(hash, name);
+        if (!e) {
+            unsigned h = Com_HashString(name, Q3RTX_HASH_SIZE);
+            e = Z_TagMallocz(sizeof(*e), TAG_GENERAL);
+            Q_strlcpy(e->name, name, sizeof(e->name));
+            e->rtx.bump_scale = 1.f;
+            e->hash_next = hash[h];
+            hash[h] = e;
+        }
+        rtx_merge(&e->rtx, &lines);
+        count++;
+    }
+    return count;
+}
+
+// scripts/*.rtxshader not read yet (added_later: a pak put on after the start, adds only)
+static void rtx_scan_scripts(bool added_later)
+{
+    int num_files = 0;
+    void **list = FS_ListFiles("scripts", ".rtxshader", 0, &num_files);
+    if (!list)
+        return;
+    for (int i = 0; i < num_files; i++) {
+        char path[MAX_QPATH], *buf = NULL;
+        bool known = false;
+        Q_concat(path, sizeof(path), "scripts/", (const char *)list[i]);
+        for (int j = 0; j < Q3U->num_rtx_files && !known; j++)
+            known = !Q_stricmp(Q3U->rtx_files[j], path);
+        if (known)
+            continue;
+        Q3U->rtx_files = Z_Realloc(Q3U->rtx_files, sizeof(*Q3U->rtx_files) * (Q3U->num_rtx_files + 1));
+        Q_strlcpy(Q3U->rtx_files[Q3U->num_rtx_files++], path, MAX_QPATH);
+        const int len = FS_LoadFile(path, (void **)&buf);
+        if (buf && len > 0) {
+            const int n = rtx_read_side_file(path, buf, Q3U->rtx_hash, added_later || FS_FromDownloadedPak(path));
+            Com_Printf("RTX keywords: %d entr%s from %s\n", n, n == 1 ? "y" : "ies", path);
+        }
+        if (buf)
+            FS_FreeFile(buf);
+    }
+    FS_FreeList(list);
+}
+
+static void rtx_free_scripts(bool free_them)
+{
+    if (free_them)
+        rtx_free_hash(Q3U->rtx_hash);
+    else
+        memset(Q3U->rtx_hash, 0, sizeof(Q3U->rtx_hash));
+    if (free_them && Q3U->rtx_files)
+        Z_Free(Q3U->rtx_files);
+    Q3U->rtx_files = NULL;
+    Q3U->num_rtx_files = 0;
+}
+
+// the current map's maps/<map>.rtxshader
+static q3rtxentry_t *rtx_map_hash[Q3RTX_HASH_SIZE];
+static char rtx_map_file[MAX_QPATH];
+
+void Q3Shader_RtxMapChanged(const char *map)
+{
+    rtx_free_hash(rtx_map_hash);
+    rtx_map_file[0] = 0;
+    if (!map || !map[0])
+        return;
+
+    // in the map's pak as maps/<map>.rtxshader; a mapper's loose file in
+    // etmain/maps/ (offline only: files.c, the install's files online)
+    const char *base = COM_SkipPath(map);
+    char name[MAX_QPATH];
+    strip_extension_lower(base, name, sizeof(name));
+    const char *tries[2] = { va("maps/%s.rtxshader", name), NULL };
+    char second[MAX_QPATH];
+    Q_snprintf(second, sizeof(second), "maps/et/%s.rtxshader", name);
+    tries[1] = second;
+    char first[MAX_QPATH];
+    Q_strlcpy(first, tries[0], sizeof(first));
+    tries[0] = first;
+
+    for (int i = 0; i < 2; i++) {
+        char *buf = NULL;
+        const int len = FS_LoadFile(tries[i], (void **)&buf);
+        if (buf && len > 0) {
+            const int n = rtx_read_side_file(tries[i], buf, rtx_map_hash, false);
+            Q_strlcpy(rtx_map_file, tries[i], sizeof(rtx_map_file));
+            Com_Printf("RTX keywords: %d entr%s from %s\n", n, n == 1 ? "y" : "ies", tries[i]);
+        }
+        if (buf)
+            FS_FreeFile(buf);
+        if (rtx_map_file[0])
+            break;
+    }
+}
+
+bool Q3Shader_RtxFor(const char *name, q3rtx_t *out)
+{
+    char key[MAX_QPATH];
+
+    memset(out, 0, sizeof(*out));
+    out->bump_scale = 1.f;
+    if (!name || !name[0])
+        return false;
+    strip_extension_lower(name, key, sizeof(key));
+
+    // the shader's own lines, under the side files'
+    const q3shader_t *s = Q3Shader_Find(key);
+    if (s && s->rtx)
+        rtx_merge(out, s->rtx);
+    const q3rtxentry_t *e = rtx_find(Q3U->rtx_hash, key);
+    if (e)
+        rtx_merge(out, &e->rtx);
+    e = rtx_find(rtx_map_hash, key);
+    if (e)
+        rtx_merge(out, &e->rtx);
+    return out->set || out->num_stage_lines;
+}
+
+// the lines (rtx) holds, as a shader would state them
+static void rtx_print(const q3rtx_t *r)
+{
+    for (int f = 0; f < Q3RTX_NUM_FIELDS; f++) {
+        if (!(r->set & (1u << f)))
+            continue;
+        char value[256] = "";
+        switch (f) {
+        case Q3RTX_MATERIAL: Q_strlcpy(value, r->material, sizeof(value)); break;
+        case Q3RTX_ROUGHNESS: Q_snprintf(value, sizeof(value), "%g", r->roughness); break;
+        case Q3RTX_METALNESS: Q_snprintf(value, sizeof(value), "%g", r->metalness); break;
+        case Q3RTX_SPECULAR: Q_snprintf(value, sizeof(value), "%g", r->specular); break;
+        case Q3RTX_GLOW: Q_snprintf(value, sizeof(value), "%g", r->glow); break;
+        case Q3RTX_IOR: Q_snprintf(value, sizeof(value), "%g", r->ior); break;
+        case Q3RTX_THICKNESS: Q_snprintf(value, sizeof(value), "%g", r->thickness); break;
+        case Q3RTX_BASEMAP: Q_strlcpy(value, r->basemap, sizeof(value)); break;
+        case Q3RTX_NORMALMAP: Q_snprintf(value, sizeof(value), "%s %g", r->normalmap, r->bump_scale); break;
+        case Q3RTX_ROUGHNESSMAP: Q_strlcpy(value, r->roughnessmap, sizeof(value)); break;
+        case Q3RTX_METALMAP: Q_strlcpy(value, r->metalmap, sizeof(value)); break;
+        case Q3RTX_GLOWMAP: Q_strlcpy(value, r->glowmap, sizeof(value)); break;
+        case Q3RTX_LIGHT:
+            if (r->has_light_rgb)
+                Q_snprintf(value, sizeof(value), "%g %g %g %g", r->light, r->light_rgb[0], r->light_rgb[1], r->light_rgb[2]);
+            else
+                Q_snprintf(value, sizeof(value), "%g", r->light);
+            break;
+        default: break;
+        }
+        Com_Printf("  %s%s%s    // %s\n", rtx_field_names[f], value[0] ? " " : "", value, r->where[f]);
+    }
+    for (int i = 0; i < r->num_stage_lines; i++)
+        Com_Printf("  q3map_rtx_stage %d %s %s    // %s\n", r->stage_lines[i].stage, r->stage_lines[i].setting,
+                   r->stage_lines[i].value, r->stage_lines[i].where);
 }
 
 /*
@@ -944,6 +1451,12 @@ static void parse_stage(q3shader_t *s, q3stage_t *stage, const char **text)
         } else if (!Q_stricmp(tok, "depthfunc")) {
             tok = q3_parse(text, false);
             stage->depth_equal = !Q_stricmp(tok, "equal");
+        } else if (!Q_stricmpn(tok, "q3map_rtx_", 10)) {
+            // the game fails the whole shader over an unknown stage keyword:
+            // grey for every player without RTX (MAPPING-RTX.md, the one rule)
+            Com_WPrintf("%s:%d: %s inside a stage of %s: ignored, and the game without RTX rejects this shader "
+                        "and shows its missing-shader picture - put q3map_rtx_ lines outside the { } stages\n",
+                        rtx_parse_file, q3_line, tok, s->name);
         }
 
         // whatever is left of the line - wave parameters and so on
@@ -1323,6 +1836,7 @@ static q3shader_t *parse_shader(const q3entry_t *e)
     s->cull = Q3CULL_FRONT;
 
     q3_line = e->line;
+    rtx_parse_file = q3_files[e->file].path;
 
     tok = q3_parse(&text, true);
     if (strcmp(tok, "{"))
@@ -1348,7 +1862,17 @@ static q3shader_t *parse_shader(const q3entry_t *e)
             continue;
         }
 
-        if (!Q_stricmp(tok, "surfaceparm")) {
+        if (!Q_stricmpn(tok, "q3map_rtx_", 10)) {
+            // RTX KEYWORDS: before the rest, so no other q3map_ line takes one
+            char keyword[64];
+            Q_strlcpy(keyword, tok, sizeof(keyword));
+            rtx_parse_line(&s->rtx, NULL, keyword, &text, q3_files[e->file].path, q3_line, s->name);
+        } else if (!Q_stricmpn(tok, "rtx_", 4)) {
+            // the prefix left off: the game rejects the whole shader
+            Com_WPrintf("%s:%d: %s on %s: write q3map_%s - without the q3map_ prefix the game without RTX "
+                        "rejects this shader and shows its missing-shader picture\n",
+                        q3_files[e->file].path, q3_line, tok, s->name, tok);
+        } else if (!Q_stricmp(tok, "surfaceparm")) {
             tok = q3_parse(&text, false);
             s->surface_flags |= surfaceparm_flags(tok, &s->content_flags, &s->trans);
         } else if (!Q_stricmp(tok, "q3map_surfacelight")) {
@@ -1663,7 +2187,13 @@ static void Q3Shader_Print_f(void)
 
     const q3shader_t *s = Q3Shader_Find(Cmd_Argv(1));
     if (!s) {
+        q3rtx_t rtx;
         Com_Printf("No script defines '%s' - it would draw as a plain opaque image.\n", Cmd_Argv(1));
+        if (Q3Shader_RtxFor(Cmd_Argv(1), &rtx)) {
+            Com_Printf("  RTX keywords (scripts/*.rtxshader, then %s):\n",
+                       rtx_map_file[0] ? rtx_map_file : "the map's .rtxshader");
+            rtx_print(&rtx);
+        }
         return;
     }
 
@@ -1712,6 +2242,13 @@ static void Q3Shader_Print_f(void)
                s->animated ? ", animated" : "",
                s->chrome ? ", chrome" : "", s->fake_effect ? ", fake flare/beam" : "",
                s->no_draw ? ", NOT DRAWN" : "");
+
+    q3rtx_t rtx;
+    if (Q3Shader_RtxFor(s->name, &rtx)) {
+        Com_Printf("  RTX keywords (the shader's, then scripts/*.rtxshader, then %s):\n",
+                   rtx_map_file[0] ? rtx_map_file : "the map's .rtxshader");
+        rtx_print(&rtx);
+    }
 }
 
 static void Q3Shader_Reload_f(void)

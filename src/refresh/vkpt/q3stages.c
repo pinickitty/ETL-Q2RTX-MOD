@@ -271,8 +271,10 @@ bool vkpt_q3_stage_settings(const char *material, int stage, q3stagesettings_t *
 
     // most specific first: the material's own name, then the one it is an
     // instance of; within each, the console's, the map's, the global .mat's
-    static const int scope_rank[3] = { 2, 1, 0 };   // by Q3SS_SCOPE_*
-    const q3override_t *by_rank[6] = { NULL };
+    // each Q3SS_SCOPE_*'s rank: the console first, then the map's .mat, the mapper's
+    // keywords, our pack (et.mat), the global .mat files
+    static const int scope_rank[Q3SS_NUM_SCOPES] = { 4, 1, 0, 3, 2 };
+    const q3override_t *by_rank[2 * Q3SS_NUM_SCOPES] = { NULL };
     for (int i = 0; i < num_overrides; i++) {
         const q3override_t *o = &overrides[i];
         if (o->stage != stage)
@@ -280,11 +282,11 @@ bool vkpt_q3_stage_settings(const char *material, int stage, q3stagesettings_t *
         if (!Q_stricmp(o->material, material))
             by_rank[scope_rank[o->scope]] = o;
         else if (instance && !Q_stricmp(o->material, base))
-            by_rank[3 + scope_rank[o->scope]] = o;
+            by_rank[Q3SS_NUM_SCOPES + scope_rank[o->scope]] = o;
     }
 
     uint32_t decided = 0;
-    for (int r = 0; r < 6; r++) {
+    for (int r = 0; r < 2 * Q3SS_NUM_SCOPES; r++) {
         const q3override_t *o = by_rank[r];
         if (!o)
             continue;

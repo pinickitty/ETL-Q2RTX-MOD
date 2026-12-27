@@ -66,6 +66,8 @@ static list_t r_materialsHash[RMATERIALS_HASH];
 #define RELOAD_EMISSIVE	2
 
 static uint32_t load_material_file(const char* file_name, pbr_material_t* dest, uint32_t max_items);
+static void rtx_kw_cvars(void);
+static bool loading_pack;   // et.mat: its stage<N>_ lines in the pack's scope (Q3SS_SCOPE_PACK)
 static void load_global_materials(void);
 static void d3_roughness_changed(cvar_t* self);
 static void d3_emissive_changed(cvar_t* self);
@@ -193,6 +195,8 @@ void MAT_Init()
 	// ... and for a model's glow as bright as the map's own copy of it
 	// (vertex_buffer.c, pt_q3_model_glow_whole), read when a model is uploaded
 	Cvar_Get("pt_q3_model_glow_whole", "0", 0);
+	// ... and the mappers' RTX keywords' switch and limits (RTX KEYWORDS)
+	rtx_kw_cvars();
 
 	load_global_materials();
 
@@ -1449,7 +1453,7 @@ static uint32_t load_material_file(const char* file_name, pbr_material_t* dest, 
 			char err[256];
 			for (uint32_t i = 0; i < num_materials_in_group; i++)
 			{
-				if (!vkpt_q3_stage_setting_add(map_scope ? Q3SS_SCOPE_MAP : Q3SS_SCOPE_GLOBAL, (dest - i)->name,
+				if (!vkpt_q3_stage_setting_add(loading_pack ? Q3SS_SCOPE_PACK : map_scope ? Q3SS_SCOPE_MAP : Q3SS_SCOPE_GLOBAL, (dest - i)->name,
 					q3_stage, q3_field, value, err, sizeof(err)))
 				{
 					Com_EPrintf("%s:%d: %s %s: %s\n", file_name, lineno, key, value, err);
@@ -2534,12 +2538,15 @@ static int save_to_source_files(void)
    name. Returns how many definitions there are. */
 #define ET_MATERIAL_FILE "et.mat"     // sorts before maps/: the map's own entry wins
 
+
 static uint32_t load_map_materials(const char* file_name)
 {
 	uint32_t count = 0;
 	if (FS_ETMode())
 	{
+		loading_pack = true;
 		count = load_material_file(ET_MATERIAL_FILE, r_map_materials, MAX_PBR_MATERIALS);
+		loading_pack = false;
 		if (count > 0)
 			Com_Printf("Loaded %d materials from %s\n", count, ET_MATERIAL_FILE);
 	}
@@ -2551,6 +2558,473 @@ static uint32_t load_map_materials(const char* file_name)
 		count += own;
 	}
 	return count;
+}
+
+
+/*
+===============================================================================
+
+RTX KEYWORDS FOR MAPPERS (MAPPING-RTX.md; common/q3shader.c reads them)
+
+A mapper's q3map_rtx_* lines say what a surface is made of - a class (metal,
+stone, glass...), how rough, its own normal, roughness, metal or glow map, how
+bright its light - and they beat our generated pack (et.mat) and our own tuning,
+field by field. Only a map's own maps/<map>.mat and the console beat them
+(those are for tuning by hand: there the keywords fill only what is unsaid).
+
+They are applied to a COPY of the definition the material is made from
+(rtx_definition), so MAT_Find and 'mat reload' make the same material, and
+everything after - the images loaded, the Quake III shader's guesses for what
+is still unsaid (apply_q3_shader) - works as for any .mat entry. The light, the
+glow and nolight are the shader's business and are read in apply_q3_shader.
+
+FAIR PLAY, online and off: a keyword never shows an RTX player what a stock
+player cannot see. No see-through on a surface the game draws solid; a true
+mirror only where the game draws one (portal); roughness at least
+pt_rtx_kw_min_roughness elsewhere; a light at most pt_rtx_kw_light_ratio times
+the compiler's own, pt_rtx_kw_light_new where the compiler cast none; a glow at
+most 4 times. The fair lock holds every pt_* cvar at its default online.
+pt_rtx_keywords 0: the keywords left out (offline, to compare; a map reload).
+===============================================================================
+*/
+
+static const q3shader_t* q3_shader_for(const char* name_no_ext, imagetype_t type);
+
+static cvar_t* cvar_pt_rtx_keywords;
+static cvar_t* cvar_pt_rtx_kw_min_roughness;
+static cvar_t* cvar_pt_rtx_kw_light_ratio;
+static cvar_t* cvar_pt_rtx_kw_light_new;
+
+#define RTX_KW_MAX_GLOW         4.f
+#define RTX_KW_MAX_BUMP         4.f
+#define RTX_KW_LIGHTS_WARN      64
+
+static void rtx_kw_cvars(void)
+{
+	if (cvar_pt_rtx_keywords)
+		return;
+	cvar_pt_rtx_keywords = Cvar_Get("pt_rtx_keywords", "1", 0);
+	cvar_pt_rtx_kw_min_roughness = Cvar_Get("pt_rtx_kw_min_roughness", "0.1", 0);
+	cvar_pt_rtx_kw_light_ratio = Cvar_Get("pt_rtx_kw_light_ratio", "2", 0);
+	cvar_pt_rtx_kw_light_new = Cvar_Get("pt_rtx_kw_light_new", "2500", 0);
+}
+
+/* Each message once a map (a material is made again at every reload and 'mat'
+   edit): the hashes of those printed since the map changed. */
+static uint32_t rtx_kw_said[512];
+static int rtx_kw_num_said;
+static int rtx_kw_new_lights;
+
+static void rtx_kw_map_changed(void)
+{
+	rtx_kw_num_said = 0;
+	rtx_kw_new_lights = 0;
+}
+
+static q_printf(2, 3) void rtx_kw_note(bool warn, const char* fmt, ...)
+{
+	char msg[512];
+	va_list ap;
+	va_start(ap, fmt);
+	Q_vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	const uint32_t h = Com_HashString(msg, 0x7fffffff) + 1;
+	for (int i = 0; i < rtx_kw_num_said; i++)
+		if (rtx_kw_said[i] == h)
+			return;
+	if (rtx_kw_num_said < (int)q_countof(rtx_kw_said))
+		rtx_kw_said[rtx_kw_num_said++] = h;
+	if (warn)
+		Com_WPrintf("%s\n", msg);
+	else
+		Com_Printf("%s\n", msg);
+}
+
+// the keywords for (texture_no_ext), with pt_rtx_keywords on
+static bool rtx_keywords_for(const char* texture_no_ext, q3rtx_t* out)
+{
+	rtx_kw_cvars();
+	if (!cvar_pt_rtx_keywords->integer || !texture_no_ext || !texture_no_ext[0])
+		return false;
+	Q3Shader_Load();
+	return Q3Shader_RtxFor(texture_no_ext, out);
+}
+
+/* The classes, as (roughness, specular, metalness): the pack's own table
+   (tools/et/et_media_pack.py LOOK), so a mapper's class and our guess agree.
+   Metal is metallic only with q3map_rtx_pbr (a picture with no light painted in). */
+static const struct {
+	const char* name;
+	float roughness, specular, metalness;
+} rtx_classes[] = {
+	{ "metal",    0.60f, 0.12f, 0.f }, { "plastic", 0.45f, 0.12f, 0.f },
+	{ "wood",     0.75f, 0.10f, 0.f }, { "stone",   0.90f, 0.08f, 0.f },
+	{ "brick",    0.88f, 0.08f, 0.f }, { "concrete", 0.84f, 0.08f, 0.f },
+	{ "plaster",  0.88f, 0.06f, 0.f }, { "tile",    0.50f, 0.16f, 0.f },
+	{ "gravel",   0.92f, 0.05f, 0.f }, { "dirt",    0.95f, 0.05f, 0.f },
+	{ "sand",     0.95f, 0.05f, 0.f }, { "snow",    0.80f, 0.08f, 0.f },
+	{ "grass",    0.95f, 0.05f, 0.f }, { "roof",    0.80f, 0.10f, 0.f },
+	{ "carpet",   1.00f, 0.02f, 0.f }, { "cloth",   0.95f, 0.04f, 0.f },
+	{ "paper",    0.75f, 0.08f, 0.f }, { "skin",    0.60f, 0.10f, 0.f },
+};
+#define RTX_METAL_PBR_ROUGHNESS  0.35f
+#define RTX_METAL_PBR_SPECULAR   0.5f
+
+// "scripts/x.shader:12" -> "scripts/x.shader", 12 (for set_material_attribute's messages)
+static int rtx_split_where(const char* where, char* file, size_t size)
+{
+	Q_strlcpy(file, where[0] ? where : "q3map_rtx", size);
+	char* colon = strrchr(file, ':');
+	if (!colon || !Q_isdigit(colon[1]))
+		return 0;
+	*colon = 0;
+	return atoi(colon + 1);
+}
+
+// one attribute of the definition, from keyword (field); not over the map's
+// own .mat (fill_only) where it states the attribute itself
+static void rtx_set(pbr_material_t* def, enum AttributeIndex attr, const char* name, const char* value,
+	const q3rtx_t* rtx, int field, bool fill_only)
+{
+	if (fill_only && MAT_SPECIFIED(def, attr))
+		return;
+	char file[MAX_QPATH];
+	const int line = rtx_split_where(rtx->where[field], file, sizeof(file));
+	set_material_attribute(def, name, value, file, line, NULL);
+}
+
+static void rtx_set_float(pbr_material_t* def, enum AttributeIndex attr, const char* name, float value,
+	const q3rtx_t* rtx, int field, bool fill_only)
+{
+	rtx_set(def, attr, name, va("%g", value), rtx, field, fill_only);
+}
+
+// the game draws (q3) see-through: blended in its first stage (q3_analyze)
+static bool rtx_stock_see_through(const q3shader_t* q3)
+{
+	return q3 && q3->translucent && !q3->no_draw;
+}
+
+static float rtx_clamp(float v, float lo, float hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* THE DEFINITION WITH THE KEYWORDS. (matdef) is what MAT_Find or 'mat reload'
+   found for (mat_name) - the map's .mat or et.mat (r_map_materials), a global
+   materials/<any>.mat, or nothing - and (texture_no_ext) the texture or shader it
+   is drawn with. Returns (matdef) itself when no keyword speaks for it, else a
+   copy with them applied (valid until the next call). */
+static pbr_material_t* rtx_definition(pbr_material_t* matdef, const char* mat_name, const char* texture_no_ext,
+	imagetype_t type)
+{
+	static pbr_material_t def;
+	q3rtx_t rtx;
+
+	if (type != IT_WALL && type != IT_SKIN)
+		return matdef;
+	if (!rtx_keywords_for(texture_no_ext, &rtx))
+		return matdef;
+
+	const q3shader_t* q3 = q3_shader_for(texture_no_ext, type);
+	const bool in_map_table = matdef && matdef >= r_map_materials && matdef < r_map_materials + MAX_PBR_MATERIALS;
+	const bool from_pack = in_map_table && !strcmp(matdef->source_matfile, ET_MATERIAL_FILE);
+	// the map's own .mat: tuning by hand, which the keywords do not override
+	const bool fill_only = in_map_table && !from_pack;
+	const char* name = texture_no_ext;
+
+	// q3map_rtx_nopack: our generated pack's entry left out - the global one, or none
+	if ((rtx.set & (1u << Q3RTX_NOPACK)) && from_pack)
+		matdef = find_global_definition(mat_name);
+
+	if (matdef)
+		memcpy(&def, matdef, sizeof(def));
+	else
+	{
+		MAT_Reset(&def);
+		Q_strlcpy(def.name, mat_name, sizeof(def.name));
+	}
+
+	const bool pbr = (rtx.set & ((1u << Q3RTX_PBR) | (1u << Q3RTX_BASEMAP))) != 0;
+	const float min_rough = rtx_clamp(cvar_pt_rtx_kw_min_roughness->value, 0.f, 1.f);
+	bool roughness_given = false;
+	uint32_t stage_fields = 0;      // Q3SS_* the material-wide keywords decide (below)
+
+	if (rtx.set & (1u << Q3RTX_BASEMAP))
+		rtx_set(&def, MAT_TEXTURE_BASE, "texture_base", rtx.basemap, &rtx, Q3RTX_BASEMAP, fill_only);
+
+	if (rtx.set & (1u << Q3RTX_MATERIAL))
+	{
+		const char* c = rtx.material;
+		if (!strcmp(c, "glass") || !strcmp(c, "water"))
+		{
+			if (rtx_stock_see_through(q3))
+				rtx_set(&def, MAT_KIND, "kind", !strcmp(c, "glass") ? "GLASS" : "WATER", &rtx, Q3RTX_MATERIAL, fill_only);
+			else
+				rtx_kw_note(true, "%s: q3map_rtx_material %s ignored on %s: the game draws it solid (players without "
+					"RTX could not see through it)", rtx.where[Q3RTX_MATERIAL], c, name);
+		}
+		else if (!strcmp(c, "mirror"))
+		{
+			if (q3 && q3->portal)
+			{
+				rtx_set(&def, MAT_KIND, "kind", "CHROME", &rtx, Q3RTX_MATERIAL, fill_only);
+				rtx_set_float(&def, MAT_ROUGHNESS_OVERRIDE, "roughness_override", 0.f, &rtx, Q3RTX_MATERIAL, fill_only);
+				roughness_given = true;
+			}
+			else
+				rtx_kw_note(true, "%s: q3map_rtx_material mirror ignored on %s: only a shader with 'portal' is a mirror "
+					"in the game (players without RTX would not see the reflection)", rtx.where[Q3RTX_MATERIAL], name);
+		}
+		else
+		{
+			for (int i = 0; i < (int)q_countof(rtx_classes); i++)
+			{
+				if (strcmp(c, rtx_classes[i].name))
+					continue;
+				const bool metal = !strcmp(c, "metal");
+				float r = rtx_classes[i].roughness, sp = rtx_classes[i].specular, m = rtx_classes[i].metalness;
+				if (metal && pbr)
+				{
+					r = RTX_METAL_PBR_ROUGHNESS;
+					sp = RTX_METAL_PBR_SPECULAR;
+					m = 1.f;
+				}
+				rtx_set_float(&def, MAT_ROUGHNESS_OVERRIDE, "roughness_override", max(r, min_rough), &rtx, Q3RTX_MATERIAL, fill_only);
+				rtx_set_float(&def, MAT_SPECULAR_FACTOR, "specular_factor", sp, &rtx, Q3RTX_MATERIAL, fill_only);
+				rtx_set_float(&def, MAT_METALNESS_FACTOR, "metalness_factor", m, &rtx, Q3RTX_MATERIAL, fill_only);
+				roughness_given = true;
+			}
+		}
+	}
+
+	if (rtx.set & (1u << Q3RTX_ROUGHNESS))
+	{
+		const bool mirror = !strcmp(rtx.material, "mirror") && q3 && q3->portal;
+		float r = rtx_clamp(rtx.roughness, 0.f, 1.f);
+		if (!mirror && r < min_rough)
+		{
+			rtx_kw_note(false, "%s: q3map_rtx_roughness %g on %s: %g used (sharp mirror reflections only on a 'portal' "
+				"shader with q3map_rtx_material mirror)", rtx.where[Q3RTX_ROUGHNESS], rtx.roughness, name, min_rough);
+			r = min_rough;
+		}
+		rtx_set_float(&def, MAT_ROUGHNESS_OVERRIDE, "roughness_override", r, &rtx, Q3RTX_ROUGHNESS, fill_only);
+		roughness_given = true;
+	}
+
+	// the roughness stated is the whole value: the pack's roughness map gone,
+	// unless the mapper gives one
+	if (roughness_given || (rtx.set & (1u << Q3RTX_ROUGHNESSMAP)))
+		stage_fields |= (1u << Q3SS_TEXTURE_ROUGHNESS) | (1u << Q3SS_ROUGHNESS_OVERRIDE);
+	if (rtx.set & ((1u << Q3RTX_MATERIAL) | (1u << Q3RTX_SPECULAR)))
+		stage_fields |= 1u << Q3SS_SPECULAR_FACTOR;
+	if (rtx.set & (1u << Q3RTX_NORMALMAP))
+		stage_fields |= (1u << Q3SS_TEXTURE_NORMALS) | (1u << Q3SS_BUMP_SCALE);
+	if (pbr && (rtx.set & ((1u << Q3RTX_METALNESS) | (1u << Q3RTX_METALMAP) | (1u << Q3RTX_MATERIAL))))
+		stage_fields |= (1u << Q3SS_METALNESS_FACTOR) | (1u << Q3SS_TEXTURE_METALLIC);
+
+	if (rtx.set & (1u << Q3RTX_ROUGHNESSMAP))
+		rtx_set(&def, MAT_TEXTURE_ROUGHNESS, "texture_roughness", rtx.roughnessmap, &rtx, Q3RTX_ROUGHNESSMAP, fill_only);
+	else if (roughness_given)
+		rtx_set(&def, MAT_TEXTURE_ROUGHNESS, "texture_roughness", "0", &rtx,
+			(rtx.set & (1u << Q3RTX_ROUGHNESS)) ? Q3RTX_ROUGHNESS : Q3RTX_MATERIAL, fill_only);
+
+	if (rtx.set & (1u << Q3RTX_SPECULAR))
+		rtx_set_float(&def, MAT_SPECULAR_FACTOR, "specular_factor", rtx_clamp(rtx.specular, 0.f, 1.f), &rtx, Q3RTX_SPECULAR, fill_only);
+
+	// metal only on a picture with no light painted in: an ET texture drawn
+	// metallic goes dark (et_media_pack.py)
+	if (rtx.set & ((1u << Q3RTX_METALNESS) | (1u << Q3RTX_METALMAP)))
+	{
+		const int field = (rtx.set & (1u << Q3RTX_METALNESS)) ? Q3RTX_METALNESS : Q3RTX_METALMAP;
+		if (!pbr)
+			rtx_kw_note(false, "%s: %s on %s ignored: metal needs a picture with no light painted in - add "
+				"q3map_rtx_pbr (or q3map_rtx_basemap)", rtx.where[field], Q3Shader_RtxFieldName(field), name);
+		else
+		{
+			if (rtx.set & (1u << Q3RTX_METALMAP))
+				rtx_set(&def, MAT_TEXTURE_METALLIC, "texture_metallic", rtx.metalmap, &rtx, Q3RTX_METALMAP, fill_only);
+			const float m = (rtx.set & (1u << Q3RTX_METALNESS)) ? rtx_clamp(rtx.metalness, 0.f, 1.f) : 1.f;
+			rtx_set_float(&def, MAT_METALNESS_FACTOR, "metalness_factor", m, &rtx, field, fill_only);
+		}
+	}
+
+	if (rtx.set & (1u << Q3RTX_NORMALMAP))
+	{
+		rtx_set(&def, MAT_TEXTURE_NORMALS, "texture_normals", rtx.normalmap, &rtx, Q3RTX_NORMALMAP, fill_only);
+		rtx_set_float(&def, MAT_BUMP_SCALE, "bump_scale", rtx_clamp(rtx.bump_scale, 0.f, RTX_KW_MAX_BUMP), &rtx, Q3RTX_NORMALMAP, fill_only);
+		/* A normal map's alpha is the metal where there is no metal map
+		   (path_tracer_rgen.h: image2.a x metalness_factor), and a mapper's
+		   is mostly opaque: not metal unless the picture may be (above). */
+		if (!pbr && !(rtx.set & (1u << Q3RTX_MATERIAL)))
+			rtx_set_float(&def, MAT_METALNESS_FACTOR, "metalness_factor", 0.f, &rtx, Q3RTX_NORMALMAP, fill_only);
+	}
+
+	if (rtx.set & (1u << Q3RTX_GLOWMAP))
+		rtx_set(&def, MAT_TEXTURE_EMISSIVE, "texture_emissive", rtx.glowmap, &rtx, Q3RTX_GLOWMAP, fill_only);
+
+	/* The light: the shader's (apply_q3_shader, rtx_light_for) - what the pack
+	   or a global entry said of it is let go. A texture with no shader has no
+	   compiler light: a light the keyword makes, at most pt_rtx_kw_light_new,
+	   seen at its picture's own brightness as a shader's lamp is. */
+	if (rtx.set & ((1u << Q3RTX_LIGHT) | (1u << Q3RTX_NOLIGHT)))
+	{
+		if (!fill_only)
+			def.specified_fields &= ~((1ull << MAT_IS_LIGHT) | (1ull << MAT_DEFAULT_RADIANCE) | (1ull << MAT_BSP_RADIANCE)
+				| (1ull << MAT_EMISSIVE_FACTOR) | (1ull << MAT_LIGHT_FACTOR) | (1ull << MAT_SYNTH_EMISSIVE));
+		if (!q3)
+		{
+			if (rtx.set & (1u << Q3RTX_NOLIGHT))
+				rtx_set(&def, MAT_IS_LIGHT, "is_light", "0", &rtx, Q3RTX_NOLIGHT, fill_only);
+			else if (type == IT_WALL)
+			{
+				const float cap = max(0.f, cvar_pt_rtx_kw_light_new->value);
+				float v = rtx.light;
+				if (v > cap)
+				{
+					rtx_kw_note(false, "%s: q3map_rtx_light %g on %s: %g used (a surface the compiler did not light: at "
+						"most pt_rtx_kw_light_new)", rtx.where[Q3RTX_LIGHT], v, name, cap);
+					v = cap;
+				}
+				if (v > 0.f)
+				{
+					const float radiance = v * cvar_pt_bsp_radiance_scale->value;
+					rtx_set(&def, MAT_IS_LIGHT, "is_light", "1", &rtx, Q3RTX_LIGHT, fill_only);
+					rtx_set(&def, MAT_SYNTH_EMISSIVE, "synth_emissive", "1", &rtx, Q3RTX_LIGHT, fill_only);
+					rtx_set_float(&def, MAT_DEFAULT_RADIANCE, "default_radiance", radiance, &rtx, Q3RTX_LIGHT, fill_only);
+					rtx_set_float(&def, MAT_EMISSIVE_FACTOR, "emissive_factor", 1.f / radiance, &rtx, Q3RTX_LIGHT, fill_only);
+					rtx_set_float(&def, MAT_LIGHT_FACTOR, "light_factor", radiance, &rtx, Q3RTX_LIGHT, fill_only);
+				}
+			}
+		}
+	}
+	if ((rtx.set & (1u << Q3RTX_GLOW)) && !q3)
+		rtx_set_float(&def, MAT_EMISSIVE_FACTOR, "emissive_factor", rtx_clamp(rtx.glow, 0.f, RTX_KW_MAX_GLOW), &rtx, Q3RTX_GLOW, fill_only);
+
+	/* WHAT THE MAPPER SAYS OF THE WHOLE SURFACE BEATS OUR PACK'S STAGES TOO. Our
+	   pack gives a stage program's stages their own maps and numbers (et.mat
+	   "stage0_texture_normals ...": etl_adlernest's _road), which beat the
+	   material's wherever the stage covers the surface - so a mapper's
+	   q3map_rtx_roughness on such a shader did nothing. Each of those settings
+	   the keywords decide is stated as none in the mapper's scope, over the
+	   pack's (a map's own .mat and the console still win; the mapper's own
+	   q3map_rtx_stage lines below are set after). */
+	if (q3 && !fill_only && stage_fields)
+	{
+		char err[256];
+		for (int stage = 0; stage < Q3S_MAX_STAGES && stage < q3->num_stages; stage++)
+			for (int f = 0; f < Q3SS_COUNT; f++)
+				if (stage_fields & (1u << f))
+					vkpt_q3_stage_setting_add(Q3SS_SCOPE_MAPPER, mat_name, stage, f, "none", err, sizeof(err));
+	}
+
+	// one stage's own settings (q3stages.h STAGE SETTINGS), in the mapper's scope:
+	// over our pack's, under the map's .mat and the console
+	for (int i = 0; i < rtx.num_stage_lines; i++)
+	{
+		const q3rtx_stage_t* sl = &rtx.stage_lines[i];
+		static const struct { const char* word; int field; } settings[] = {
+			{ "normalmap", Q3SS_TEXTURE_NORMALS }, { "roughnessmap", Q3SS_TEXTURE_ROUGHNESS },
+			{ "metalmap", Q3SS_TEXTURE_METALLIC }, { "roughness", Q3SS_ROUGHNESS_OVERRIDE },
+			{ "metalness", Q3SS_METALNESS_FACTOR }, { "specular", Q3SS_SPECULAR_FACTOR },
+			{ "bumpscale", Q3SS_BUMP_SCALE }, { "glow", Q3SS_EMISSIVE_FACTOR },
+		};
+		int field = -1;
+		for (int k = 0; k < (int)q_countof(settings); k++)
+			if (!strcmp(sl->setting, settings[k].word))
+				field = settings[k].field;
+		if (field < 0)
+			continue;
+		char value[MAX_QPATH];
+		Q_strlcpy(value, sl->value, sizeof(value));
+		if ((field == Q3SS_METALNESS_FACTOR || field == Q3SS_TEXTURE_METALLIC) && !pbr)
+		{
+			rtx_kw_note(false, "%s: q3map_rtx_stage %d %s on %s ignored: metal needs q3map_rtx_pbr (or q3map_rtx_basemap)",
+				sl->where, sl->stage, sl->setting, name);
+			continue;
+		}
+		if (field >= Q3SS_NUM_PATHS)
+		{
+			float v = (float)atof(value);
+			if (field == Q3SS_ROUGHNESS_OVERRIDE)
+				v = rtx_clamp(v, min_rough, 1.f);
+			else if (field == Q3SS_EMISSIVE_FACTOR)
+				v = rtx_clamp(v, 0.f, RTX_KW_MAX_GLOW);
+			else if (field == Q3SS_BUMP_SCALE)
+				v = rtx_clamp(v, 0.f, RTX_KW_MAX_BUMP);
+			else
+				v = rtx_clamp(v, 0.f, 1.f);
+			Q_snprintf(value, sizeof(value), "%g", v);
+		}
+		char err[256];
+		if (!vkpt_q3_stage_setting_add(Q3SS_SCOPE_MAPPER, mat_name, sl->stage, field, value, err, sizeof(err)))
+			rtx_kw_note(true, "%s: q3map_rtx_stage %d %s %s on %s: %s", sl->where, sl->stage, sl->setting, sl->value, name, err);
+	}
+
+	def.rtx_keywords = true;
+	return &def;
+}
+
+/* THE KEYWORDS' LIGHT (apply_q3_shader): the q3map_surfacelight a shader's
+   light is made of, with q3map_rtx_light or q3map_rtx_nolight - within the
+   limits - and the glow's factor. */
+typedef struct {
+	float   value;          // the light it casts, q3map_surfacelight's units (0: none)
+	float   measured;       // ... what the map's lightmaps are measured against (the compiler's)
+	bool    nobake;         // a light the compiler never cast: not measured
+	bool    nolight;
+	bool    has_rgb;
+	vec3_t  rgb;
+	bool    has_glow;
+	float   glow;
+} rtx_light_t;
+
+static void rtx_light_for(const q3shader_t* q3, imagetype_t type, rtx_light_t* out)
+{
+	memset(out, 0, sizeof(*out));
+	out->value = out->measured = q3->surface_light;
+
+	q3rtx_t rtx;
+	if (!rtx_keywords_for(q3->name, &rtx))
+		return;
+	if (rtx.set & (1u << Q3RTX_GLOW))
+	{
+		out->has_glow = true;
+		out->glow = rtx_clamp(rtx.glow, 0.f, RTX_KW_MAX_GLOW);
+		if (out->glow != rtx.glow)
+			rtx_kw_note(false, "%s: q3map_rtx_glow %g on %s: %g used (0 to %g)", rtx.where[Q3RTX_GLOW], rtx.glow,
+				q3->name, out->glow, RTX_KW_MAX_GLOW);
+	}
+	if (q3->sky || q3->portal || type != IT_WALL)
+		return;
+	if (rtx.set & (1u << Q3RTX_NOLIGHT))
+	{
+		out->value = 0.f;
+		out->nolight = true;
+		return;
+	}
+	if (!(rtx.set & (1u << Q3RTX_LIGHT)))
+		return;
+
+	const float compiled = q3->surface_light;
+	const float cap = compiled > 0.f ? compiled * max(0.f, cvar_pt_rtx_kw_light_ratio->value)
+		: max(0.f, cvar_pt_rtx_kw_light_new->value);
+	float v = rtx.light;
+	if (v > cap)
+	{
+		rtx_kw_note(false, "%s: q3map_rtx_light %g on %s: %g used (%s)", rtx.where[Q3RTX_LIGHT], v, q3->name, cap,
+			compiled > 0.f ? va("at most %g times its q3map_surfacelight %g", cvar_pt_rtx_kw_light_ratio->value, compiled)
+			               : "the compiler did not light it: at most pt_rtx_kw_light_new");
+		v = cap;
+	}
+	out->value = v;
+	out->measured = compiled > 0.f ? compiled : v;
+	out->nobake = !(compiled > 0.f);
+	out->has_rgb = rtx.has_light_rgb;
+	VectorCopy(rtx.light_rgb, out->rgb);
+	if (out->nobake && v > 0.f && ++rtx_kw_new_lights == RTX_KW_LIGHTS_WARN + 1)
+		rtx_kw_note(true, "This map has over %d new lights from q3map_rtx_light: each one costs frame time",
+			RTX_KW_LIGHTS_WARN);
 }
 
 static void et_world_remaps_clear(void);
@@ -2584,7 +3058,12 @@ void MAT_ChangeMap(const char* map_name)
 
 	// load the new materials
 	vkpt_q3_stage_override_clear(Q3SS_SCOPE_MAP);
+	vkpt_q3_stage_override_clear(Q3SS_SCOPE_PACK);
+	vkpt_q3_stage_override_clear(Q3SS_SCOPE_MAPPER);
 	vkpt_q3_light_cache_clear();
+	// the mapper's RTX keywords for this map (maps/<map>.rtxshader)
+	rtx_kw_map_changed();
+	Q3Shader_RtxMapChanged(map_name);
 	char map_name_no_ext[MAX_QPATH];
 	truncate_extension(map_name, map_name_no_ext, sizeof(map_name_no_ext));
 	char file_name[MAX_QPATH];
@@ -3206,6 +3685,7 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 		&& !MAT_SPECIFIED(mat, MAT_DEFAULT_RADIANCE) && !MAT_SPECIFIED(mat, MAT_BSP_RADIANCE);
 	memcpy(mat->q3_cast_rgb, base->q3_cast_rgb, sizeof(mat->q3_cast_rgb));
 	mat->q3_cast_value = base->q3_cast_value;
+	mat->q3_cast_nobake = base->q3_cast_nobake;
 	if (!MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
 	{
 		mat->live_picture = base->live_picture;
@@ -3537,7 +4017,7 @@ static bool q3_image_mean(const char* name, imagetype_t type, imageflags_t flags
 	return true;
 }
 
-static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imageflags_t flags)
+static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imageflags_t flags, const rtx_light_t* kw)
 {
 	if (!cvar_pt_q3_surfacelight)
 		cvar_pt_q3_surfacelight = Cvar_Get("pt_q3_surfacelight", "1", 0);
@@ -3548,7 +4028,9 @@ static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imagefl
 	// its colour, in q3map2's order (the console's 'q3shader <name>' lists what
 	// the script gives for it)
 	vec3_t rgb = { 1.f, 1.f, 1.f };
-	if (q3->has_light_rgb)
+	if (kw->has_rgb)        // a mapper's q3map_rtx_light colour (RTX KEYWORDS)
+		VectorCopy(kw->rgb, rgb);
+	else if (q3->has_light_rgb)
 		VectorCopy(q3->light_rgb, rgb);
 	else
 	{
@@ -3580,15 +4062,24 @@ static void q3_compiler_light(pbr_material_t* mat, const q3shader_t* q3, imagefl
 	float sun_scale = Cvar_VariableValue("pt_q3_sun_scale");
 	if (sun_scale <= 0.f)
 		sun_scale = 0.05f;
-	const float radiance = q3->surface_light * Q3MAP2_AREA_LIGHT / (Q3_POLY_LIGHT_COS * (float)M_PI) * sun_scale * share;
+	// (kw->value: q3map_surfacelight, or a mapper's q3map_rtx_light within its limits)
+	const float radiance = kw->value * Q3MAP2_AREA_LIGHT / (Q3_POLY_LIGHT_COS * (float)M_PI) * sun_scale * share;
 
 	VectorScale(rgb, radiance, mat->q3_cast_rgb);
-	mat->q3_cast_value = q3->surface_light;
+	// what the map's lightmaps are measured against is the compiler's own light:
+	// a mapper's stronger one keeps its ratio to it after the measuring
+	mat->q3_cast_value = kw->measured;
+	mat->q3_cast_nobake = kw->nobake;
 	mat->q3_cast = true;
 }
 
 static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype_t type, imageflags_t flags)
 {
+	// the light, with a mapper's q3map_rtx_light / nolight / glow (RTX KEYWORDS)
+	rtx_light_t kw;
+	rtx_light_for(q3, type, &kw);
+	mat->q3_cast_nobake = false;
+
 	// whether the game lights it at all (material.h); an implicit shader it does
 	mat->q3_unlit = !q3->implicit && q3->num_stages > 0;
 	for (int i = 0; i < q3->num_stages; i++)
@@ -4048,7 +4539,7 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	}
 
 	// q3map_surfacelight is the map author saying "this lights the room"
-	if (!MAT_SPECIFIED(mat, MAT_IS_LIGHT) && q3->surface_light > 0 && !q3->sky && !q3->portal)
+	if (!MAT_SPECIFIED(mat, MAT_IS_LIGHT) && kw.value > 0 && !q3->sky && !q3->portal)
 		mat->flags |= MATERIAL_FLAG_LIGHT;
 	// (how that light is cast is settled below, again at every reload: THE
 	// LIGHT ITS COMPILER CAST)
@@ -4076,11 +4567,12 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   entry still makes it one. Not a liquid unless pt_enable_surface_lights_warp
 	   says so, as for Quake II. Not a see-through surface left REGULAR here,
 	   which bsp_mesh.c turns TRANSPARENT only while it is not a light. */
-	if (type == IT_WALL && q3->surface_light > 0 && !q3->sky && !q3->portal
+	bool glow_as_light = false;     // emissive_factor 1/R, light_factor R set here
+	if (type == IT_WALL && kw.value > 0 && !q3->sky && !q3->portal
 		&& !MAT_SPECIFIED(mat, MAT_BSP_RADIANCE) && !MAT_SPECIFIED(mat, MAT_DEFAULT_RADIANCE))
 	{
 		mat->bsp_radiance = false;
-		mat->default_radiance = q3->surface_light * cvar_pt_bsp_radiance_scale->value;
+		mat->default_radiance = kw.value * cvar_pt_bsp_radiance_scale->value;
 
 		/* SEEN AT ITS OWN COLOUR. q3map_surfacelight says how much light the
 		   surface SHEDS - flame2 5500, the proto_light_2k fixtures 2000 - and at
@@ -4101,12 +4593,13 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		{
 			mat->emissive_factor = 1.f / mat->default_radiance;
 			mat->light_factor = mat->default_radiance;
+			glow_as_light = true;
 
 			// ... and on an Enemy Territory map the light cast is the one its
 			// compiler cast (THE LIGHT ITS COMPILER CAST), unless the entry
 			// swaps the glow
 			if (BSP_Q3_IsEnemyTerritory() && !MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
-				q3_compiler_light(mat, q3, flags);
+				q3_compiler_light(mat, q3, flags, &kw);
 		}
 	}
 
@@ -4126,16 +4619,37 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	{
 		if (mat->image_emissive)
 		{
-			if (!MAT_SPECIFIED(mat, MAT_IS_LIGHT))
+			if (!MAT_SPECIFIED(mat, MAT_IS_LIGHT) && !kw.nolight)
 				mat->flags |= MATERIAL_FLAG_LIGHT;
 		}
-		else if (q3->surface_light > 0 && mat->image_base && (mat->flags & MATERIAL_FLAG_LIGHT)
+		else if (kw.value > 0 && mat->image_base && (mat->flags & MATERIAL_FLAG_LIGHT)
 			&& cvar_pt_enable_surface_lights->integer
 			&& !MAT_SPECIFIED(mat, MAT_SYNTH_EMISSIVE) && !MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE))
 		{
 			// MAT_Find / material_reapply_definition make it (MAT_SynthesizeEmissive)
 			mat->synth_emissive = true;
 		}
+	}
+
+	/* A MAPPER'S NOLIGHT AND GLOW (RTX KEYWORDS). q3map_rtx_nolight: no light
+	   of its own - it still shows its glow, as the game draws it. q3map_rtx_glow:
+	   the surface itself shown that much brighter (or dimmer), the light it
+	   casts as it was (copy_light: emissive_factor x light_factor). */
+	if (kw.nolight && !MAT_SPECIFIED(mat, MAT_IS_LIGHT))
+	{
+		mat->flags &= ~MATERIAL_FLAG_LIGHT;
+		mat->q3_cast = false;
+		if (!MAT_SPECIFIED(mat, MAT_SYNTH_EMISSIVE))
+			mat->synth_emissive = false;
+	}
+	if (kw.has_glow && !MAT_SPECIFIED(mat, MAT_EMISSIVE_FACTOR))
+	{
+		if (glow_as_light)
+			mat->emissive_factor *= kw.glow;
+		else
+			mat->emissive_factor = kw.glow;
+		if (kw.glow > 0.f && !MAT_SPECIFIED(mat, MAT_LIGHT_FACTOR))
+			mat->light_factor /= kw.glow;
 	}
 
 	// "cull none": seen, and hit, from both sides - foliage, banners, grates
@@ -5729,6 +6243,11 @@ pbr_material_t* MAT_Find(const char* name, imagetype_t type, imageflags_t flags)
 		 * from being picked up. */
 		flags = (flags & ~IF_SRC_MASK) | IF_SRC_GAME;
 	}
+	// a mapper's RTX keywords over the definition, or as one (RTX KEYWORDS);
+	// an instance takes them from its base
+	if (!instance_base)
+		matdef = rtx_definition(matdef, mat_name_no_ext, texture_name_no_ext, type);
+
 	if (matdef)
 	{
 		memcpy(mat, matdef, sizeof(pbr_material_t));
@@ -7070,6 +7589,7 @@ static void material_reapply_definition(pbr_material_t* mat, const pbr_material_
 	mat->metal_scale        = matdef->metal_scale;
 	mat->emissive_scale     = matdef->emissive_scale;
 	mat->split_faces        = matdef->split_faces;
+	mat->rtx_keywords       = matdef->rtx_keywords;
 	MAT_UploadScalesChanged();
 	// what the definition states ITSELF, which is what the auto-detection and
 	// the inheritance below are gated on
@@ -7352,7 +7872,12 @@ static void material_command_reload(void)
 
 		memset(r_map_materials, 0, sizeof(r_map_materials));
 		vkpt_q3_stage_override_clear(Q3SS_SCOPE_MAP);
+		vkpt_q3_stage_override_clear(Q3SS_SCOPE_PACK);
+		vkpt_q3_stage_override_clear(Q3SS_SCOPE_MAPPER);
 		num_map_materials = load_map_materials(file_name);
+		// and the mapper's map side file (scripts/*.rtxshader: q3shader_reload)
+		rtx_kw_map_changed();
+		Q3Shader_RtxMapChanged(current_map_name);
 		if (num_map_materials > 0) {
 			sort_and_deduplicate_materials(r_map_materials, &num_map_materials);
 			Com_Printf("Loaded %d materials from %s\n", num_map_materials, file_name);
@@ -7390,6 +7915,9 @@ static void material_command_reload(void)
 			matdef = find_material_sorted(mat->name, r_map_materials, num_map_materials);
 		if (!matdef)
 			matdef = find_global_definition(mat->name);
+		// a mapper's RTX keywords over it (an instance takes them from its base)
+		if (!instance_separator(mat->name))
+			matdef = rtx_definition((pbr_material_t*)matdef, mat->name, mat->name, mat->image_type);
 
 		if (!matdef) {
 			// nothing in any .mat names this one - it was generated from the
@@ -8910,6 +9438,7 @@ static void material_command_help(void)
 	Com_Printf("        The panel's 'upscale' sets rough_scale / metal_scale / emissive_scale: that map\n");
 	Com_Printf("        drawn 1-4x its size, nearest-neighbour, so its texels stay crisp up close\n");
 	Com_Printf("    which: tell where the current material is defined\n");
+	Com_Printf("    keywords [name]: the material as a mapper's q3map_rtx_* shader lines (MAPPING-RTX.md)\n");
 	Com_Printf("    view_weapon [N] <command>: any of these for the gun in your hands instead of\n");
 	Com_Printf("        the crosshair's material ('mat view_weapon print', 'mat view_weapon\n");
 	Com_Printf("        roughness_override 1'); alone, it lists the gun's materials and their N.\n");
@@ -8965,6 +9494,92 @@ static bool d3_glow_retint(pbr_material_t* mat, unsigned int* reload_flags)
 			*reload_flags |= RELOAD_MAP;
 	}
 	return true;
+}
+
+/* 'mat print': which of the material's values a mapper's keywords gave it */
+static void rtx_kw_print(const pbr_material_t* mat)
+{
+	char name[MAT_NAME_MAX];
+	Q_strlcpy(name, mat->name, sizeof(name));
+	const char* sep = instance_separator(name);
+	if (sep)
+		name[sep - name] = 0;
+	q3rtx_t rtx;
+	if (!rtx_keywords_for(name, &rtx))
+		return;
+	Com_Printf("Mapper's RTX keywords for %s (over our pack, under the map's .mat and the console):\n", name);
+	for (int f = 0; f < Q3RTX_NUM_FIELDS; f++)
+		if (rtx.set & (1u << f))
+			Com_Printf("  %s  (%s)\n", Q3Shader_RtxFieldName(f), rtx.where[f]);
+	for (int i = 0; i < rtx.num_stage_lines; i++)
+		Com_Printf("  q3map_rtx_stage %d %s %s  (%s)\n", rtx.stage_lines[i].stage, rtx.stage_lines[i].setting,
+			rtx.stage_lines[i].value, rtx.stage_lines[i].where);
+}
+
+// a texture path a mapper can name (not a solid stand-in, which is no file)
+static bool rtx_kw_path(const char* path)
+{
+	return path[0] && solid_tag_index(path) < 0;
+}
+
+/* 'mat keywords': the material as it is now, written as q3map_rtx_* lines to
+   copy into a shader or a .rtxshader file (MAPPING-RTX.md). */
+static void rtx_kw_export(const pbr_material_t* mat)
+{
+	char name[MAT_NAME_MAX];
+	Q_strlcpy(name, mat->name, sizeof(name));
+	const char* sep = instance_separator(name);
+	if (sep)
+		name[sep - name] = 0;
+	const q3shader_t* q3 = q3_shader_for(name, mat->image_type ? mat->image_type : IT_WALL);
+	q3rtx_t rtx;
+	const bool has = rtx_keywords_for(name, &rtx);
+
+	Com_Printf("%s\n{\n", name);
+	if (MAT_IsKind(mat->flags, MATERIAL_KIND_GLASS))
+		Com_Printf("\tq3map_rtx_material glass\n");
+	else if (MAT_IsKind(mat->flags, MATERIAL_KIND_WATER))
+		Com_Printf("\tq3map_rtx_material water\n");
+	else if (MAT_IsKind(mat->flags, MATERIAL_KIND_CHROME) && q3 && q3->portal)
+		Com_Printf("\tq3map_rtx_material mirror\n");
+	const bool pbr = (has && (rtx.set & (1u << Q3RTX_PBR))) || (rtx_kw_path(mat->filename_metallic) && mat->metalness_factor > 0.f);
+	if (pbr && !(has && (rtx.set & (1u << Q3RTX_BASEMAP))))
+		Com_Printf("\tq3map_rtx_pbr\n");
+	if (MAT_SPECIFIED(mat, MAT_TEXTURE_BASE) && rtx_kw_path(mat->filename_base))
+		Com_Printf("\tq3map_rtx_basemap %s\n", mat->filename_base);
+	if (mat->roughness_override >= 0.f)
+		Com_Printf("\tq3map_rtx_roughness %g\n", mat->roughness_override);
+	Com_Printf("\tq3map_rtx_specular %g\n", mat->specular_factor);
+	if (pbr)
+		Com_Printf("\tq3map_rtx_metalness %g\n", mat->metalness_factor);
+	if (rtx_kw_path(mat->filename_normals))
+		Com_Printf("\tq3map_rtx_normalmap %s %g\n", mat->filename_normals, mat->bump_scale);
+	if (rtx_kw_path(mat->filename_roughness))
+		Com_Printf("\tq3map_rtx_roughnessmap %s\n", mat->filename_roughness);
+	if (pbr && rtx_kw_path(mat->filename_metallic))
+		Com_Printf("\tq3map_rtx_metalmap %s\n", mat->filename_metallic);
+	if (MAT_SPECIFIED(mat, MAT_TEXTURE_EMISSIVE) && rtx_kw_path(mat->filename_emissive))
+		Com_Printf("\tq3map_rtx_glowmap %s\n", mat->filename_emissive);
+	if (has && (rtx.set & (1u << Q3RTX_GLOW)))
+		Com_Printf("\tq3map_rtx_glow %g\n", rtx.glow);
+	if (q3 && mat->image_type == IT_WALL)
+	{
+		rtx_light_t kw;
+		rtx_light_for(q3, IT_WALL, &kw);
+		if (kw.nolight || (q3->surface_light > 0.f && !(mat->flags & MATERIAL_FLAG_LIGHT)))
+			Com_Printf("\tq3map_rtx_nolight\n");
+		else if (kw.value > 0.f && kw.has_rgb)
+			Com_Printf("\tq3map_rtx_light %g %g %g %g\n", kw.value, kw.rgb[0], kw.rgb[1], kw.rgb[2]);
+		else if (kw.value > 0.f)
+			Com_Printf("\tq3map_rtx_light %g\n", kw.value);
+	}
+	if (has)
+		for (int i = 0; i < rtx.num_stage_lines; i++)
+			Com_Printf("\tq3map_rtx_stage %d %s %s\n", rtx.stage_lines[i].stage, rtx.stage_lines[i].setting,
+				rtx.stage_lines[i].value);
+	if (has && (rtx.set & (1u << Q3RTX_NOPACK)))
+		Com_Printf("\tq3map_rtx_nopack\n");
+	Com_Printf("}\n");
 }
 
 static void material_command(void)
@@ -9110,8 +9725,24 @@ static void material_command(void)
 		if (named)
 		{
 			MAT_Print(named);
+			rtx_kw_print(named);
 			mat_preview_set(named, preview_map);
 		}
+		else
+			Com_Printf("No material named '%s' is loaded\n", name_no_ext);
+		return;
+	}
+
+	// 'mat keywords <name>': a loaded material by name, as 'mat print <name>'
+	if (strcmp(key, "keywords") == 0 && Cmd_Argc() >= 3)
+	{
+		char name_no_ext[MAT_NAME_MAX];
+		truncate_extension(Cmd_Argv(2), name_no_ext, sizeof(name_no_ext));
+		Q_strlwr(name_no_ext);
+		pbr_material_t* named = find_material(name_no_ext,
+			Com_HashString(name_no_ext, RMATERIALS_HASH), r_materials, MAX_PBR_MATERIALS);
+		if (named)
+			rtx_kw_export(named);
 		else
 			Com_Printf("No material named '%s' is loaded\n", name_no_ext);
 		return;
@@ -9143,6 +9774,7 @@ static void material_command(void)
 	if (strcmp(key, "print") == 0)
 	{
 		MAT_Print(mat);
+		rtx_kw_print(mat);
 		if (preview_stage >= 0)
 			mat_preview_set_stage(mat, preview_stage, preview_map);
 		else
@@ -9219,6 +9851,13 @@ static void material_command(void)
 			Com_Printf("split_face_emissive splits the face at the crosshair: aim at it and type it alone\n");
 		else
 			material_split_face_emissive(Cmd_Argc() > 2 ? Cmd_Argv(2) : NULL);
+		return;
+	}
+
+	// the material as q3map_rtx_* lines, for a mapper to copy (RTX KEYWORDS)
+	if (strcmp(key, "keywords") == 0)
+	{
+		rtx_kw_export(mat);
 		return;
 	}
 
@@ -9451,6 +10090,7 @@ static void material_complete_from(genctx_t* ctx, int argnum, int first)
 		Prompt_AddMatch(ctx, "view");
 		Prompt_AddMatch(ctx, "save");
 		Prompt_AddMatch(ctx, "which");
+		Prompt_AddMatch(ctx, "keywords");
 		Prompt_AddMatch(ctx, "author");
 		if (!nested) {
 			Prompt_AddMatch(ctx, "reload");

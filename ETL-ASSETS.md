@@ -61,6 +61,9 @@ Normal and roughness maps for ET's surfaces, made on your own PC from your own c
 It goes into `etmain/` above the pk3s, which stay as they are; ET itself does not read it, so a pure server does
 not mind. Delete the file to be without it. It is made from ET's art: not to be passed on. Not yet seen in the game.
 
+Mappers can say what their own surfaces are made of (metal, glass, gloss, lamps, their own normal maps) with
+`q3map_rtx_` lines in their shaders, which stock ET and q3map2 skip: see `docs/MAPPING-RTX.md`.
+
 ## The ET: Legacy maps
 
 The ten `etl_*_v*.pk3` map packs are ET: Legacy's own remakes of the classic maps. Get them from ET: Legacy

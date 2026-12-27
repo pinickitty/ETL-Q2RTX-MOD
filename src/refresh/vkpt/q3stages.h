@@ -182,7 +182,10 @@ enum {
     Q3SS_COUNT
 };
 
-enum { Q3SS_SCOPE_GLOBAL, Q3SS_SCOPE_MAP, Q3SS_SCOPE_CONSOLE };
+// PACK: our generated et.mat; MAPPER: a mapper's q3map_rtx_stage lines
+// (material.c RTX KEYWORDS). Most specific first: console, the map's .mat,
+// the mapper's, our pack's, the global .mat files.
+enum { Q3SS_SCOPE_GLOBAL, Q3SS_SCOPE_MAP, Q3SS_SCOPE_CONSOLE, Q3SS_SCOPE_PACK, Q3SS_SCOPE_MAPPER, Q3SS_NUM_SCOPES };
 
 // What one stage of one material has: the Q3SS_* bits it states, and their values.
 typedef struct {

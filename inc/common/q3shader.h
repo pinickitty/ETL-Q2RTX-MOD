@@ -220,6 +220,61 @@ typedef struct {
     float       value;
 } q3etfog_t;
 
+/*
+RTX KEYWORDS FOR MAPPERS (MAPPING-RTX.md). A shader line that starts with
+q3map_rtx_ says what the path tracer should make of the surface - metal, glass,
+how rough, its own normal map, how bright a lamp - where the game itself and
+the map compiler skip it (both skip any q3map_* line they do not know, to the
+end of the line). Read from the shader itself, from scripts/<any>.rtxshader
+(a texture set, every map) and from maps/<map>.rtxshader (one map), which the
+game never reads; vkpt material.c applies them, within the fair-play limits.
+*/
+enum {
+    Q3RTX_MATERIAL,
+    Q3RTX_ROUGHNESS,
+    Q3RTX_METALNESS,
+    Q3RTX_SPECULAR,
+    Q3RTX_PBR,
+    Q3RTX_BASEMAP,
+    Q3RTX_NORMALMAP,
+    Q3RTX_ROUGHNESSMAP,
+    Q3RTX_METALMAP,
+    Q3RTX_GLOWMAP,
+    Q3RTX_GLOW,
+    Q3RTX_LIGHT,
+    Q3RTX_NOLIGHT,
+    Q3RTX_NOPACK,
+    Q3RTX_IOR,              // v2: parsed, not used yet
+    Q3RTX_THICKNESS,        // v2: parsed, not used yet
+    Q3RTX_NUM_FIELDS
+};
+
+#define Q3RTX_MAX_STAGE_LINES   8
+
+typedef struct {
+    int         stage;
+    char        setting[16];        // normalmap, roughnessmap, metalmap, roughness, metalness, specular, bumpscale, glow
+    char        value[MAX_QPATH];
+    char        where[MAX_QPATH];   // "scripts/x.shader:12"
+} q3rtx_stage_t;
+
+typedef struct q3rtx_s {
+    uint32_t    set;                // 1 << Q3RTX_*
+    char        material[16];       // the class: metal, stone, glass...
+    float       roughness, metalness, specular, glow, ior, thickness;
+    float       light;              // q3map_surfacelight units
+    bool        has_light_rgb;
+    vec3_t      light_rgb;          // brightest channel 1
+    float       bump_scale;         // with the normal map, 1 when not stated
+    char        basemap[MAX_QPATH], normalmap[MAX_QPATH], roughnessmap[MAX_QPATH];
+    char        metalmap[MAX_QPATH], glowmap[MAX_QPATH];
+    int         num_stage_lines;
+    q3rtx_stage_t stage_lines[Q3RTX_MAX_STAGE_LINES];
+    char        where[Q3RTX_NUM_FIELDS][MAX_QPATH];    // each field's file:line
+} q3rtx_t;
+
+const char *Q3Shader_RtxFieldName(int field);     // "q3map_rtx_material"...
+
 typedef struct q3shader_s {
     char        name[MAX_QPATH];    // lower case, no extension
     char        file[MAX_QPATH];    // the script it came from, "" for an implicit shader
@@ -328,6 +383,9 @@ typedef struct q3shader_s {
 
     // anything that moves or changes over time: tcMod, animMap, wave colours
     bool        animated;
+
+    // its own q3map_rtx_* lines (NULL for none); Q3Shader_RtxFor adds the side files'
+    q3rtx_t     *rtx;
 } q3shader_t;
 
 // Quake III's waveform tables, for evaluating a q3wave_t at a time in seconds.
@@ -396,6 +454,15 @@ bool Q3Shader_Available(void);
 // defines one. An image with no script is an "implicit" shader in Quake III;
 // this returns NULL for those and callers treat them as a plain opaque image.
 const q3shader_t *Q3Shader_Find(const char *name);
+
+// The RTX keywords for the surface of that name (a shader's or a plain
+// texture's): the shader's own lines, then scripts/*.rtxshader over them, then
+// the current map's maps/<map>.rtxshader, field by field. False when none says
+// anything. Does not look at pt_rtx_keywords.
+bool Q3Shader_RtxFor(const char *name, q3rtx_t *out);
+// The current map's maps/<map>.rtxshader (<map> without maps/ or .bsp), read
+// again; NULL or "" lets the last one go.
+void Q3Shader_RtxMapChanged(const char *map);
 
 // Quake III names images ".tga" in its scripts but ships many of them as .jpg,
 // and the engine silently tried the other. Writes the path of the file that

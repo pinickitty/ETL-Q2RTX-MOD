@@ -310,6 +310,11 @@ typedef struct pbr_material_s {
 	// ... and its shader's q3map_surfacelight, which that light is worked out
 	// from (bsp_mesh.c A SURFACE LIGHT AS STRONG AS ITS MAP'S LIGHTMAPS HAVE IT)
 	float q3_cast_value;
+	// ... a light a mapper's q3map_rtx_light made where the compiler cast none:
+	// not measured against the map's lightmaps, which never had it (bsp_mesh.c)
+	bool q3_cast_nobake;
+	// made with a mapper's q3map_rtx_* lines (material.c RTX KEYWORDS)
+	bool rtx_keywords;
 } pbr_material_t;
 
 extern pbr_material_t r_materials[MAX_PBR_MATERIALS];

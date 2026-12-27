@@ -2028,7 +2028,7 @@ q3_cast_bake_none(float most)
 		return;
 	int num = 0;
 	for (int i = 0; i < MAX_PBR_MATERIALS; i++)
-		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f) {
+		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f && !r_materials[i].q3_cast_nobake) {
 			q3_cast_bake_shares[i] = min(none, most);
 			num++;
 		}
@@ -2075,6 +2075,9 @@ static float
 q3_cast_bake_share(const pbr_material_t *mat)
 {
 	const ptrdiff_t index = mat - r_materials;
+	// (a mapper's new light: the lightmaps never had it - material.c RTX KEYWORDS)
+	if (mat->q3_cast_nobake)
+		return 1.f;
 	return (index >= 0 && index < MAX_PBR_MATERIALS) ? q3_cast_bake_shares[index] : 1.f;
 }
 
@@ -2102,7 +2105,7 @@ q3_cast_bake_measure(bsp_t *bsp)
 	for (int i = 0; i < bsp->numfaces; i++) {
 		mface_t *f = bsp->faces + i;
 		const pbr_material_t *m = face_effective_material(bsp, f);
-		if (m && m->q3_cast && m->q3_cast_value > 0.f && f->numsurfedges == 3 && !belongs_to_model(bsp, f))
+		if (m && m->q3_cast && m->q3_cast_value > 0.f && !m->q3_cast_nobake && f->numsurfedges == 3 && !belongs_to_model(bsp, f))
 			count++;
 	}
 	if (!count) {
@@ -2117,7 +2120,7 @@ q3_cast_bake_measure(bsp_t *bsp)
 	for (int i = 0; i < bsp->numfaces && num < count; i++) {
 		mface_t *f = bsp->faces + i;
 		const pbr_material_t *m = face_effective_material(bsp, f);
-		if (!m || !m->q3_cast || !(m->q3_cast_value > 0.f) || f->numsurfedges != 3 || belongs_to_model(bsp, f)
+		if (!m || !m->q3_cast || !(m->q3_cast_value > 0.f) || m->q3_cast_nobake || f->numsurfedges != 3 || belongs_to_model(bsp, f)
 			|| m < r_materials || m >= r_materials + MAX_PBR_MATERIALS)
 			continue;
 		q3_cast_face_t *l = lights + num++;
@@ -2295,7 +2298,7 @@ q3_cast_bake_measure(bsp_t *bsp)
 	}
 	// ... and those on its doors and other moving parts alone (no face of theirs was read)
 	for (int i = 0; i < MAX_PBR_MATERIALS && num_measured; i++)
-		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f && sums[i][0] == 0.0)
+		if (r_materials[i].q3_cast && r_materials[i].q3_cast_value > 0.f && !r_materials[i].q3_cast_nobake && sums[i][0] == 0.0)
 			q3_cast_bake_shares[i] = min(median, most);
 	Com_Printf("Enemy Territory map: %d surface lights as strong as its lightmaps have them, %d measured, "
 		"median %.2f of q3map2's numbers (pt_q3_surfacelight_bake)\n", num_materials, num_measured, median);
