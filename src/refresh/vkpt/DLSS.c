@@ -24,6 +24,7 @@
 #include "reflex.h"
 #include <float.h>
 #include <math.h>
+#include <stdlib.h>
 
 #ifndef _WIN32
 #include <dirent.h>
@@ -232,6 +233,13 @@ NVSDK_NGX_Parameter* DLSSCapabilityParameters(VkDevice device) {
    not exist. Cleared in viewsize_changed(), i.e. whenever the user picks a mode. */
 qboolean dlssRuntimeFailed = qfalse;
 
+/* Set when DLSS itself could not start on this PC (DLSSStartFailed): NGX did not come up
+   (no NVIDIA runtime - Wine without nvngx, an old driver), or it said this card or driver
+   cannot run DLSS. Until the next try (DLSSConstructor, DLSSAdoptParameters), the menu is
+   told none of DLSS is there (DLSSPublishAvailability), and so is the fair lock: online,
+   Ray Reconstruction is held on only where pt_dlss_dldn_available is 1. */
+static qboolean dlssStartFailed = qfalse;
+
 qboolean DLSSEnabled() {
     /* Not an NVIDIA device (no NVX extensions): NGX cannot initialise, and DLSSApply
        treats a missing NGX as fatal, so a pt_dlss left over in a config must not reach it. */
@@ -402,13 +410,22 @@ qboolean DLSSConstructor(VkInstance _instance, VkDevice _device, VkPhysicalDevic
     dlssObj.isInitalized = qfalse;
     dlssObj.pParams = NULL;
     dlssObj.pDlssFeature = NULL;
-   
+    dlssStartFailed = qfalse;   // a new try
+
     dlssObj.isInitalized = TryInit(_instance,  _physDevice, _pAppGuid, _enableDebug);
+
+    /* Neither is fatal any more: DLSSApply with no NGX used to end the game ("Nvidia DLSS
+       is not supported"). The game runs on without DLSS (DLSSStartFailed). */
+    if (!dlssObj.isInitalized) {
+        DLSSStartFailed("NVIDIA's DLSS runtime did not start");
+        return qfalse;
+    }
 
     ReportFrameGenSupport();
     DLSSPublishAvailability();  // before CheckSupport, which asks DLSSModeDenoise
 
     if (!CheckSupport()) {
+        DLSSStartFailed("the graphics card, driver or DLSS files do not support it");
         return qfalse;
     }
 
@@ -438,10 +455,18 @@ qboolean TryInit(VkInstance _instance, VkPhysicalDevice _physDevice, const char*
 
     NVSDK_NGX_EngineType engineTypeEnum = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
 
+    /* A test hook: ETRTX_TEST_NO_NGX=1 in the environment acts as if NGX could not start
+       (as on a card or driver without it), to check the game runs on without DLSS. */
+    const char* no_ngx = getenv("ETRTX_TEST_NO_NGX");
+    if (no_ngx && no_ngx[0] == '1') {
+        Com_WPrintf("DLSS: ETRTX_TEST_NO_NGX=1 - NGX not started (test)\n");
+        return qfalse;
+    }
+
     res = NVSDK_NGX_VULKAN_Init_with_ProjectID(_pAppGuid, engineTypeEnum, LONG_VERSION_STRING, dataPath, _instance, _physDevice, dlssObj.device, NULL, NULL, &commonInfo, NVSDK_NGX_Version_API);
 
     if (NVSDK_NGX_FAILED(res)) {
-        Com_EPrintf("DLSS failed init with Project id: %d", res);
+        Com_EPrintf("DLSS failed init with Project id: %d\n", res);
         return qfalse;
     }
 
@@ -449,7 +474,7 @@ qboolean TryInit(VkInstance _instance, VkPhysicalDevice _physDevice, const char*
 
     if (NVSDK_NGX_FAILED(res))
     {
-        Com_EPrintf("DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters fail: %d", res);
+        Com_EPrintf("DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters fail: %d\n", res);
 
         NVSDK_NGX_VULKAN_Shutdown1(dlssObj.device);
         dlssObj.pParams = NULL;
@@ -487,17 +512,17 @@ qboolean CheckSupport() {
     {
         if (needsUpdatedDriver)
         {
-            Com_EPrintf("DLSS: Can't load: Outdated driver. Min driver version: %.0f", minDriverVersionMinor);
+            Com_EPrintf("DLSS: Can't load: Outdated driver. Min driver version: %.0f\n", minDriverVersionMinor);
             return qfalse;
         }
         else
         {
-            Com_EPrintf("DLSS: Reported Min driver version: %.0f", minDriverVersionMinor);
+            Com_EPrintf("DLSS: Reported Min driver version: %.0f\n", minDriverVersionMinor);
         }
     }
     else
     {
-        Com_EPrintf("DLSS: Minimum driver version was not reported");
+        Com_EPrintf("DLSS: Minimum driver version was not reported\n");
     }
     
     NVSDK_NGX_Result featureInitResult;
@@ -523,7 +548,7 @@ qboolean CheckSupport() {
         
         if (NVSDK_NGX_SUCCEED(res))
         {
-            Com_EPrintf("DLSS: Not available on this hardware/platform. FeatureInitResult=%d", (int)(featureInitResult));
+            Com_EPrintf("DLSS: Not available on this hardware/platform. FeatureInitResult=%d\n", (int)(featureInitResult));
         }
 
         return qfalse;
@@ -544,6 +569,7 @@ qboolean DLSSAdoptParameters(NVSDK_NGX_Parameter* params) {
     dlssObj.pParams = params;
     dlssObj.pDlssFeature = NULL;
     dlssObj.isInitalized = params != NULL ? qtrue : qfalse;
+    dlssStartFailed = qfalse;   // a new try (frontend.c dlss_start)
 
     DLSSPublishAvailability();  // before CheckSupport, which asks DLSSModeDenoise
 
@@ -662,7 +688,7 @@ static qboolean DLSSFeatureAvailable(const char* folder, const char* dll, const 
 {
     float available = 0.0f;
 
-    if (!qvk.supports_ngx || !DLSSFeatureFilePresent(folder, dll))
+    if (!qvk.supports_ngx || dlssStartFailed || !DLSSFeatureFilePresent(folder, dll))
         return qfalse;
 
     // NGX not up (it starts only with pt_dlss on): the DLL is all there is to go by
@@ -931,9 +957,31 @@ void DLSSFeatureFailed(void) {
         Com_EPrintf("DLSS: no feature could be created, so DLSS is switching itself "
             "off rather than aborting. Re-select a DLSS mode to retry. See the "
             "reason above and DLSSTemp/nvngx*.log.\n");
+        // the client's box (DLSSStartFailed)
+        Cvar_FullSet("pt_dlss_unavailable", "its setup on this screen failed", CVAR_ROM, FROM_CODE);
     }
     dlssRuntimeFailed = qtrue;
     recreateSwapChain = qtrue;
+}
+
+/* DLSS COULD NOT START ON THIS PC (2026-12-27, fixes/dlss_firststart). It used to end the
+   game ("FATAL: Nvidia DLSS is not supported"): an AMD or Intel ray-tracing card with
+   pt_dlss left on, an old driver, Wine without NVIDIA's nvngx. Now the game runs on
+   without DLSS - the renderer's own path (A-SVGF denoiser, TAA, the full render size),
+   as pt_dlss 0 - and says so once: a console line, and pt_dlss_unavailable holds the
+   reason for the client's on-screen box (client main.c CL_DrawNotices). pt_dlss itself
+   is left as the player set it: on a PC where DLSS works the next start uses it.
+   Online: nothing is forced that cannot be had - pt_dlss_dldn_available goes to 0, so the
+   fair lock does not hold Ray Reconstruction on (cmd.c Cmd_FairLockDLSSOff); where DLSS
+   does start, RR is still held on as before. */
+void DLSSStartFailed(const char* why) {
+    Com_WPrintf("DLSS is not available on this PC (%s): the game runs without it, "
+        "with its own denoiser and full render size. Nothing else changes.\n", why);
+    dlssStartFailed = qtrue;
+    dlssRuntimeFailed = qtrue;
+    recreateSwapChain = qtrue;
+    DLSSPublishAvailability();
+    Cvar_FullSet("pt_dlss_unavailable", why, CVAR_ROM, FROM_CODE);
 }
 
 /* pt_dlss_debug - THE ONE TABLE BOTH RENDERERS SHOW.
@@ -1135,7 +1183,11 @@ void DLSSApply(VkCommandBuffer cmd,  QVK_t qvk, struct DLSSRenderResolution resO
            menu's DLSS choice, after starting with DLSS off ended the game (lock43). */
         if (cvar_modified & CVAR_REFRESH)
             return;
-        Com_Error(ERR_FATAL, "Nvidia DLSS is not supported (or DLSS dynamic library files are notfound). Check availability before usage.");
+        /* Was a fatal error ("Nvidia DLSS is not supported ..."), which ended the game on
+           any PC where DLSS could not start. DLSSConstructor now switches DLSS off then
+           (DLSSStartFailed), so this is only a last guard: the same, for this frame on. */
+        DLSSStartFailed("DLSS was not running when the frame needed it");
+        return;
     }
 
     DLSSClampResolution(&resObject);

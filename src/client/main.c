@@ -3678,6 +3678,27 @@ void CL_DrawNotices(void)
             MakeColor(255, 200, 64, 255),
             va("First start after an update: about %d minute%s more before the map shows. Please wait.",
                build_cold->integer, build_cold->integer == 1 ? "" : "s"), 0.75f);
+    /* (vkpt DLSS.c DLSSStartFailed, fixes/dlss_firststart) DLSS could not start on this
+       PC and the game runs on without it: said in a box for 12 s, once per reason */
+    static char dlss_shown[MAX_QPATH * 2];
+    static unsigned dlss_until;     // 0: up until 12 s into the game
+    static bool dlss_box;
+    // (read, not registered here: a Cvar_Get with CVAR_ROM would put the renderer's
+    // value back to the default "")
+    const char *dlss_unavailable = Cvar_VariableString("pt_dlss_unavailable");
+    if (dlss_unavailable[0] && strcmp(dlss_shown, dlss_unavailable)) {
+        Q_strlcpy(dlss_shown, dlss_unavailable, sizeof(dlss_shown));
+        dlss_box = true;
+        dlss_until = 0;
+    }
+    if (dlss_box && !dlss_until && cls.state == ca_active)
+        dlss_until = cls.realtime + 12000;
+    if (dlss_box && dlss_until && (int)(cls.realtime - dlss_until) >= 0)
+        dlss_box = false;
+    if (dlss_box)
+        cl_draw_notice_box("Running without DLSS", MakeColor(255, 200, 64, 255),
+            va("DLSS could not start on this PC (%s). The game works without it; "
+               "the picture may be a little softer or grainier.", dlss_shown), 0.25f);
     if (cl_map_fail_shown[0] && cls.state <= ca_disconnected)
         cl_draw_notice_box("Map did not load", MakeColor(255, 80, 64, 255), cl_map_fail_shown, 0.5f);
     // (vk31) a mistyped map while playing: the game goes on, the box for a few seconds

@@ -1409,10 +1409,10 @@ bool d3d12_frontend_prepare_frame(refdef_t *fd, int waterLevel, d3d12_world_fram
     ngx_log_flush();
     // NGX for the first frame that wants DLSS - started in the background at R_Init
     // when pt_dlss was on (d3d12_frontend_ngx_prestart); if it cannot start, DLSS is
-    // off until pt_dlss is changed (DLSSFeatureFailed)
+    // off until pt_dlss is changed (DLSSStartFailed: the game runs on without it, and says so)
     if (DLSSEnabled() && !ngx_params && !ngx_start_failed && !dlss_start()) {
         ngx_start_failed = true;
-        DLSSFeatureFailed();
+        DLSSStartFailed("NVIDIA's DLSS runtime did not start");
     }
     // DRS (vkpt main.c's drs_process, over this renderer's PROFILER_FRAME_TIME):
     // the render scale, photo mode's pin included. The images are made for the

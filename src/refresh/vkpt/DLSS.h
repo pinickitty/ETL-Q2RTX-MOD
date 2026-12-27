@@ -120,6 +120,7 @@ qboolean DLSSDescribeFeature(struct DLSSRenderResolution resObject, NVSDK_NGX_Pa
                              NVSDK_NGX_DLSS_Create_Params* sr, NVSDK_NGX_DLSSD_Create_Params* rr);
 void DLSSDescribeEvaluation(const vec2 jitterOffset, DLSSEvaluation* ev);
 void DLSSFeatureFailed(void);
+void DLSSStartFailed(const char* why);
 void DLSSModeSelected(cvar_t* self);
 NVSDK_NGX_Resource_VK ToNGXResource(VkImage image, VkImageView imageView, NVSDK_NGX_Dimensions size, VkFormat format, bool withWriteAccess);
 NVSDK_NGX_Resource_VK ToNGXBufferResource(VkBuffer buffer, size_t bufferSize, bool withWriteAccess);
