@@ -31,7 +31,8 @@ extern "C" {
 // version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals).
 // version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
 // version 6: the 2D calls. version 7 (2026-12-26): the weather (ete_scene_t.weather)
-#define ETE_API_VERSION     7
+// version 8 (2026-12-27): the rain's switch as ET has it (ete_scene_t.rain_choice)
+#define ETE_API_VERSION     8
 
 // ete_scene_t.weather (version 7)
 #define ETE_WEATHER_NONE    0
@@ -400,6 +401,13 @@ typedef struct ete_scene_s {
     // RAIN), NONE while cg_atmosphericEffects is 0 or the map has no tracemap
     // (no drops fall then). For the renderer's wet surfaces (pt_wet).
     int         weather;
+
+    // version 8: the engine's etl_rain now - 0 or 1, or -1 if the host gave
+    // none. The player switches it in ET's own options menu (OPTIONS -> VIEW,
+    // "Rain (RTX):", which the engine adds: src/etl/sys/etl_menu.c); the host
+    // takes it as its own (saved) etl_rain. 0 hides the rain the engine added
+    // to this map at once, drops and weather; 1 shows it.
+    int         rain_choice;
 } ete_scene_t;
 
 // version 6: a 2D call of the frame (the client's console, cgame's HUD, the

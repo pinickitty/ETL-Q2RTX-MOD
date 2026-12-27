@@ -114,7 +114,7 @@ static cvar_t *etl_world_match;     // 1: ET's scene drawn only while its world 
 static cvar_t *etl_model_bodies;    // 1: the bodies made all at once behind the load, each .mdm fitted once (model_mdm.c), the pose kept
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
-static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, at their load - see RAIN
+static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, 0 none (at once; ET's menu too) - see RAIN
 static cvar_t *etl_rain_skip;       // ... but never on these maps (the snow and desert ones), names with spaces between
 static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a map's "atmosphere" key - see RAIN
 static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
@@ -1962,9 +1962,11 @@ static void etl_omni_bot_counts(const char *omni, int bots)
 /* RAIN (2026-12-19): ET's client game rains where a map's worldspawn has an
    "atmosphere" key (radar). etlengine adds radar's rain to the maps with none
    (src/etl/sys/etl_capture.c ETE_GetEntityToken), when ET's console has
-   etl_rain 1 and the map is not in etl_rain_skip as it loads. Ours are said
+   etl_rain and the map is not in etl_rain_skip as it loads. Ours are said
    to it under the same names: on its command line, and again whenever one
-   changes (for the next map load). Its rain is cg_atmosphericEffects', as
+   changes. etl_rain switches the added rain at once (2026-12-27): 0 hides its
+   drops and its weather, 1 shows them; ET's options menu has it too ("Rain
+   (RTX):", etl_rain_choice_frame). Its rain is cg_atmosphericEffects', as
    radar's: 0 none (realshot.sh's test pictures). */
 #define ETL_RAIN_SKIP_DEFAULT   "etl_frostbite etl_ice fueldump railgun etl_warbell et_village " \
                                 "oasis capuzzo goldrush et_mor teuthonia_final"
@@ -2030,6 +2032,30 @@ static void etl_rain_push(cvar_t *self)
     Q_snprintf(cmd, sizeof(cmd), "set etl_rain %d; set etl_rain_skip \"%s\"; set etl_rain_atmosphere \"%s\"",
                etl_rain->integer ? 1 : 0, skip, atm);
     etl.api->command(cmd);
+}
+
+/* THE MENU'S SWITCH (2026-12-27): ET's options menu has "Rain (RTX):" on its
+   VIEW page, under ET's own "Atmospheric Effects:" (the engine adds the line as
+   it reads the menu: src/etl/sys/etl_menu.c), bound to the engine's etl_rain.
+   Its value comes back in the scene (ete_scene_t.rain_choice, version 8) and
+   becomes ours, which is archived: the config is written at once, so the
+   choice is kept for the next start (offline and online alike) even if the
+   game is killed. Only a change of the engine's value is taken - the frames
+   before our own change (console, etl_rain_push) reached it are not one. */
+static void etl_rain_choice_frame(void)
+{
+    static int seen = -1;
+    const ete_scene_t *scene = etl.api->scene();
+
+    if (!scene || scene->rain_choice < 0)
+        return;
+    if (seen >= 0 && scene->rain_choice != seen && scene->rain_choice != etl_rain->integer) {
+        Com_Printf("ET: \"Rain (RTX):\" %s in its menu: etl_rain %d, saved\n",
+                   scene->rain_choice ? "on" : "off", scene->rain_choice);
+        Cvar_SetInteger(etl_rain, scene->rain_choice, FROM_CODE);
+        CL_WriteConfig();
+    }
+    seen = scene->rain_choice;
 }
 
 /* ONLINE, ET STARTS IN LEGACY (online47 + online49; vps45 fix 1, online47 review N1).
@@ -2620,6 +2646,7 @@ void CL_ETL_Frame(void)
         return;
     }
     etl_paks_poll();
+    etl_rain_choice_frame();
     etl_follow_world();
     etl_own_watch_join();
     if (etl.draw_models && etl_show->integer)

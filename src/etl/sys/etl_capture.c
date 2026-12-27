@@ -106,6 +106,9 @@ typedef struct
 
 static qboolean ETE_Near(const float *a, const float *b);
 static int      ETE_Weather(void);
+static int      ETE_RainChoice(void);
+static qboolean ETE_RainHidden(void);
+static qboolean ETE_RainDrop(qhandle_t shader);
 
 static ete_frame_t ete_frames[2];
 static int         ete_building;            /* index of the frame being built */
@@ -213,6 +216,7 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->draw2d_verts     = f->draw2d_verts;
 	s->dropped_draw2d   = f->dropped_draw2d;
 	s->weather          = ETE_Weather();
+	s->rain_choice      = ETE_RainChoice();
 	{
 		int ref[6];
 
@@ -411,6 +415,10 @@ static void ETE_AddPoly(qhandle_t hShader, int numVerts, const polyVert_t *verts
 
 static void ETE_AddPolyToScene(qhandle_t hShader, int numVerts, const polyVert_t *verts)
 {
+	if (ETE_RainDrop(hShader))
+	{
+		return;
+	}
 	ETE_AddPoly(hShader, numVerts, verts);
 	ete_gl1.AddPolyToScene(hShader, numVerts, verts);
 }
@@ -419,6 +427,10 @@ static void ETE_AddPolysToScene(qhandle_t hShader, int numVerts, const polyVert_
 {
 	int i;
 
+	if (ETE_RainDrop(hShader))
+	{
+		return;
+	}
 	for (i = 0; i < numPolys; i++)
 	{
 		ETE_AddPoly(hShader, numVerts, verts + i * numVerts);
@@ -432,6 +444,10 @@ static void ETE_AddPolyBufferToScene(polyBuffer_t *pb)
 	ete_poly_t  *p;
 	int         i;
 
+	if (pb && ETE_RainDrop(pb->shader))
+	{
+		return;
+	}
 	if (pb && pb->numVerts > 0 && pb->numIndicies > 0)
 	{
 		if (f->num_polys >= ETE_MAX_POLYS || f->num_verts + pb->numVerts > ETE_MAX_VERTS
@@ -748,7 +764,10 @@ static void ETE_RenderScene(const refdef_t *fd)
  * At LoadWorld it is decided, from two cvars the host sets (src/client/etl.c
  * etl_rain_push: q2rtx's etl_rain and etl_rain_skip, under the same names in
  * ET's console), whether this map gets rain:
- *   etl_rain       1: maps with no "atmosphere" of their own rain; 0: none
+ *   etl_rain       given (0 or 1): maps with no "atmosphere" of their own get
+ *                  the rain, shown while it is 1 and hidden while 0, switched
+ *                  at once (THE SWITCH below; ET's options menu: etl_menu.c);
+ *                  not given (etlhost): none
  *   etl_rain_skip  map names (spaces or commas between) that never do: the
  *                  snow and desert maps
  * A map with its own "atmosphere" key (radar's rain, railgun's and warbell's
@@ -793,6 +812,15 @@ enum
 	ETE_RAIN_PAST           /* past the worldspawn: the rest as it is */
 };
 static qboolean ete_rain_add;       /* this map gets rain */
+static qboolean ete_rain_added;     /* ... and its worldspawn was given it (none of its own) */
+/* THE SWITCH (2026-12-27, sys/etl_menu.c: "Rain (RTX):" in ET's options menu):
+   etl_rain, the host's; "" when the host gave none (etlhost). Read every frame:
+   0 during a map with the rain added hides its drops (gfx/misc/raindrop polys,
+   cg_atmospheric.c) and its weather (the wet ground dries); 1 shows them again.
+   The client game still moves its drops meanwhile. Snow and the maps' own rain
+   are never touched. ete_scene_t.rain_choice (version 8) gives it back to the
+   host, which keeps and saves it. */
+static cvar_t   *ete_rain_cvar;
 /* THE WEATHER (ETE_WEATHER_*, ete_scene_t.weather, 2026-12-26: the renderer's wet
    surfaces, pt_wet): this map's "atmosphere" - the rain added here, or the map's
    own (radar's rain, railgun's and warbell's snow), read from its T= as the
@@ -854,11 +882,44 @@ static int ETE_WeatherOf(const char *value)
 	return ETE_WEATHER_NONE;
 }
 
+static cvar_t *ETE_RainCvar(void)
+{
+	if (!ete_rain_cvar && ete_ri.Cvar_Get)
+	{
+		ete_rain_cvar = ete_ri.Cvar_Get("etl_rain", "", 0);
+	}
+	return ete_rain_cvar;
+}
+
+/* the rain added to this map, switched off (etl_rain 0) */
+static qboolean ETE_RainHidden(void)
+{
+	return (qboolean)(ete_rain_added && ete_rain_cvar && !ete_rain_cvar->integer);
+}
+
+/* a drop of the rain added here while it is switched off: not drawn (GL1 neither) */
+static qboolean ETE_RainDrop(qhandle_t shader)
+{
+	return (qboolean)(ETE_RainHidden() && shader > 0 && !Q_stricmp(ETE_Name(1, shader), "gfx/misc/raindrop"));
+}
+
+/* etl_rain now: 0 or 1, -1 if the host gave none (ete_scene_t.rain_choice) */
+static int ETE_RainChoice(void)
+{
+	cvar_t *rain = ETE_RainCvar();
+
+	if (!rain || !rain->string[0])
+	{
+		return -1;
+	}
+	return rain->integer ? 1 : 0;
+}
+
 /* the weather the client game draws now: the map's, unless cg_atmosphericEffects
    is 0 (realshot.sh's test pictures, a player's own choice) or no drop can fall */
 static int ETE_Weather(void)
 {
-	if (!ete_weather_kind || !ete_weather_tracemap || !ete_ri.Cvar_VariableIntegerValue)
+	if (!ete_weather_kind || !ete_weather_tracemap || !ete_ri.Cvar_VariableIntegerValue || ETE_RainHidden())
 	{
 		return ETE_WEATHER_NONE;
 	}
@@ -878,6 +939,7 @@ static void ETE_RainWorld(const char *world)
 	ete_rain_state  = ETE_RAIN_START;
 	ete_rain_tokens = 0;
 	ete_rain_add    = qfalse;
+	ete_rain_added  = qfalse;
 	ete_weather_kind     = ETE_WEATHER_NONE;
 	ete_weather_tracemap = qfalse;
 	if (!ete_ri.Cvar_Get)
@@ -900,10 +962,12 @@ static void ETE_RainWorld(const char *world)
 		*dot = '\0';
 	}
 
-	/* off unless the host says (etlhost, the headless test host, does not) */
-	rain = ete_ri.Cvar_Get("etl_rain", "0", 0);
+	/* none unless the host gives etl_rain (etlhost, the headless test host, does
+	   not); given, the rain is added whether it is 0 or 1 now: shown or hidden
+	   every frame (ETE_RainHidden), so the menu's switch works during the map */
+	rain = ETE_RainCvar();
 	skip = ete_ri.Cvar_Get("etl_rain_skip", "", 0);
-	ete_rain_add = (qboolean)(map[0] && rain && rain->integer && !(skip && ETE_RainSkipped(map, skip->string)));
+	ete_rain_add = (qboolean)(map[0] && rain && rain->string[0] && !(skip && ETE_RainSkipped(map, skip->string)));
 	value = ete_ri.Cvar_Get("etl_rain_atmosphere", "", 0);
 	if (value && !Q_stricmpn(value->string, "T=", 2))
 	{
@@ -932,6 +996,7 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 	case ETE_RAIN_CLOSE:
 		Q_strncpyz(buffer, "}", size);
 		ete_rain_state = ETE_RAIN_PAST;
+		ete_rain_added = qtrue;
 		ete_weather_kind = ETE_WeatherOf(ete_rain_value);
 		return qtrue;
 	default:
@@ -974,7 +1039,8 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 					ete_rain_state = ETE_RAIN_VALUE;
 					if (ete_ri.Printf)
 					{
-						ete_ri.Printf(PRINT_ALL, "etl_rain: rain on %s (etl_rain 0 or etl_rain_skip for none)\n", ete_world);
+						ete_ri.Printf(PRINT_ALL, "etl_rain: rain on %s, %s (etl_rain 0/1 or the menu's \"Rain (RTX):\" switches it; "
+						              "etl_rain_skip for none)\n", ete_world, ete_rain_cvar && ete_rain_cvar->integer ? "shown" : "hidden");
 						if (strcmp(ete_rain_value, ETE_RAIN_ATMOSPHERE))
 						{
 							ete_ri.Printf(PRINT_ALL, "etl_rain: atmosphere \"%s\" (etl_rain_atmosphere)\n", ete_rain_value);
