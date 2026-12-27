@@ -713,7 +713,11 @@ static void rtx_parse_line(q3rtx_t **rtx, q3rtx_t *fixed, const char *keyword, c
         bool known = false;
         for (int i = 0; i < (int)q_countof(rtx_stage_settings); i++)
             known |= !Q_stricmp(setting, rtx_stage_settings[i]);
-        if (!rtx_number(stage_tok, &v) || v < 0 || v >= Q3S_MAX_STAGES || v != (int)v || !known || !value[0]) {
+        // (a number where the setting is one: "nan" would reach the GPU as it is)
+        float number;
+        const bool is_path = !Q_stricmp(setting, "normalmap") || !Q_stricmp(setting, "roughnessmap") || !Q_stricmp(setting, "metalmap");
+        if (!rtx_number(stage_tok, &v) || v < 0 || v >= Q3S_MAX_STAGES || v != (int)v || !known || !value[0]
+            || (!is_path && (!rtx_number(value, &number) || number < 0))) {
             Com_WPrintf("%s: %s on %s: expected <stage 0-%d> <normalmap|roughnessmap|metalmap|roughness|"
                         "metalness|specular|bumpscale|glow> <value>, skipped\n", where, keyword, shader, Q3S_MAX_STAGES - 1);
             return;

@@ -2707,7 +2707,7 @@ static bool rtx_stock_see_through(const q3shader_t* q3)
 
 static float rtx_clamp(float v, float lo, float hi)
 {
-	return v < lo ? lo : v > hi ? hi : v;
+	return !(v >= lo) ? lo : v > hi ? hi : v;   // (not a number: lo)
 }
 
 /* THE DEFINITION WITH THE KEYWORDS. (matdef) is what MAT_Find or 'mat reload'

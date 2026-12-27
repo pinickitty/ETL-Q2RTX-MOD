@@ -215,7 +215,7 @@ bool vkpt_q3_stage_setting_add(int scope, const char *material, int stage, int f
     } else if (!none) {
         char *end;
         number = strtof(value, &end);
-        if (end == value || *end) {
+        if (end == value || *end || !isfinite(number)) {    // (nan, inf: a mapper's file may say anything)
             Q_strlcpy(err, "not a number (or none)", err_size);
             return false;
         }
