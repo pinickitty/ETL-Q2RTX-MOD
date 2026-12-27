@@ -7443,6 +7443,46 @@ static void fill_thin_tubes(const refdef_t *fd, QVKUniformBuffer_t *ubo)
 		Cvar_Set("pt_thin_floor_log", "0");   // one shot
 }
 
+/* WET SURFACES WHILE IT RAINS (pt_wet, global_ubo.h; shader/wet.glsl;
+   review_day/fixes/wet, 2026-12-26). The client says whether it rains
+   (refdef_t.rain: Enemy Territory's client game drawing rain, etl.c THE
+   WEATHER); the level follows it, wetting in pt_wet_ramp seconds and drying in
+   pt_wet_dry - but in a map's first 10 s at once both ways, so a map that loads
+   in the rain is wet from the start and the test pictures' cg_atmosphericEffects
+   0 (at 3 s) leaves it dry. The UBO's pt_wet is the cvar x the level: 0, and the
+   shaders do nothing, unless it rains. pt_wet_force 0..1 sets the level. */
+static cvar_t *cvar_pt_wet_ramp, *cvar_pt_wet_dry;
+static float wet_level;
+static float wet_map_age = -1.f;    // seconds since the world was loaded; < 0: none yet
+
+static void
+wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float frame_time, float wallclock_time)
+{
+	if (!render_world || !fd)
+	{
+		ubo->pt_wet = 0.f;      // (a menu's own view: the level kept for the world)
+		return;
+	}
+	const float target = fd->rain > 0.f ? 1.f : 0.f;
+	if (wet_map_age < 0.f)
+		wet_map_age = 0.f;
+	wet_map_age += max(wallclock_time, 0.f);
+	if (wet_map_age < 10.f)
+		wet_level = target;
+	else if (target > wet_level)
+	{
+		const float ramp = cvar_pt_wet_ramp ? cvar_pt_wet_ramp->value : 30.f;
+		wet_level = ramp > 0.f ? min(target, wet_level + frame_time / ramp) : target;
+	}
+	else if (target < wet_level)
+	{
+		const float dry = cvar_pt_wet_dry ? cvar_pt_wet_dry->value : 120.f;
+		wet_level = dry > 0.f ? max(target, wet_level - frame_time / dry) : target;
+	}
+	const float level = ubo->pt_wet_force >= 0.f ? min(ubo->pt_wet_force, 1.f) : wet_level;
+	ubo->pt_wet = level > 0.f ? max(ubo->pt_wet, 0.f) * level : 0.f;
+}
+
 static void
 prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, const vec3_t sky_matrix[3], bool render_world, int waterLevel)
 {
@@ -9297,6 +9337,7 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	eye_pvs_fill(render_world ? bsp_world_model : NULL, fd);   // (before the light buffer goes up below)
 	QVKUniformBuffer_t *ubo = &vkpt_refdef.uniform_buffer;
 	prepare_ubo(fd, viewleaf, &ref_mode, sky_matrix, render_world, waterLevel);
+	wet_update(ubo, fd, render_world, frame_time, frame_wallclock_time);     // (WET SURFACES: after prepare_ubo's cvar copy)
 	ubo->prev_adapted_luminance = prev_adapted_luminance;
 
 	// Tell the fog march how many model lights this frame has. Model lights are
@@ -12766,6 +12807,9 @@ vkpt_init_frontend(void)
 #define UBO_CVAR_DO(name, default_value) cvar_##name = Cvar_Get(#name, #default_value, 0);
 	UBO_CVAR_LIST
 #undef UBO_CVAR_LIST
+	// WET SURFACES' ramp, seconds from dry to wet and back (wet_update)
+	cvar_pt_wet_ramp = Cvar_Get("pt_wet_ramp", "30", 0);
+	cvar_pt_wet_dry = Cvar_Get("pt_wet_dry", "120", 0);
 
 	// 1 = the same eye as everywhere else; the video menu's "eye adjustment vs
 	// bots" picks a faster one (prepare_ubo)
@@ -14279,6 +14323,7 @@ static bool map_is_quake3(const char *name)
 void
 vkpt_begin_registration(const char *name)
 {
+	wet_map_age = -1.f;     // (WET SURFACES: a new map's first seconds follow the rain at once; both renderers)
 	// the bench's scene points into the map being unloaded
 	vkpt_cpu_trace_stop();
 

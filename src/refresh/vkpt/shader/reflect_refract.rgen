@@ -39,6 +39,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "projection.glsl"
 #include "flow.glsl"
 #include "fog_q3.glsl"   // the Quake III fog brushes along bounces 1-3' legs
+#include "wet.glsl"      // wet surfaces while it rains (pt_wet)
 
 layout(constant_id = 0) const uint spec_bounce_index = 0;
 // 0 = compiled without the Flow march below. path_tracer.c binds that variant on
@@ -2118,6 +2119,26 @@ main()
 		vis_buf.y = triangle.instance_prim;
 		imageStore(IMG_PT_VISBUF_PRIM_A, ipos, uvec4(vis_buf, 0, 0));
 		imageStore(IMG_PT_VISBUF_BARY_A, ipos, vec4(bary.yz, 0, 0));
+	}
+
+	/* WET SURFACES WHILE IT RAINS (pt_wet, wet.glsl), as primary_rays.rgen: the
+	   wet street seen in a mirror or through a window; not under water */
+	if (global_ubo.pt_wet > 0.0)
+	{
+		vec3 wet_debug;
+		float wetness = 0.0;
+		if (primary_medium == MEDIUM_NONE)
+			wetness = apply_wet(material_id, triangle.instance_index, int(cluster_idx),
+				position, geo_normal, primary_emissive, 0.0,
+				primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
+		if (global_ubo.pt_wet_debug > 0.0 && primary_medium == MEDIUM_NONE)
+		{
+			primary_base_color = wet_debug;
+			primary_metallic = 0.0;
+			primary_roughness = 1.0;
+			primary_specular_factor = 0.0;
+		}
+		primary_metallic = wet_encode_metallic(primary_metallic, wetness);
 	}
 
 	// Store the surface parameters into the G-buffer for the indirect lighting shader

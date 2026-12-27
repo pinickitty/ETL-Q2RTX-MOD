@@ -30,7 +30,13 @@ extern "C" {
 // version 3 (4b, 2026-12-11): keys and the mouse.
 // version 4 (4b, 2026-12-11): projected decals (ete_scene_t.decals).
 // version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
-#define ETE_API_VERSION     6
+// version 6: the 2D calls. version 7 (2026-12-26): the weather (ete_scene_t.weather)
+#define ETE_API_VERSION     7
+
+// ete_scene_t.weather (version 7)
+#define ETE_WEATHER_NONE    0
+#define ETE_WEATHER_RAIN    1
+#define ETE_WEATHER_SNOW    2
 
 // THE RAIN'S "atmosphere" value (2026-12-20): what the engine adds to a map
 // with no weather of its own (src/etl/sys/etl_capture.c RAIN), unless the
@@ -388,6 +394,12 @@ typedef struct ete_scene_s {
     int         num_draw2d_verts;
     const ete_poly_vert_t *draw2d_verts;
     int         dropped_draw2d;
+
+    // version 7: the weather the client game draws now (ETE_WEATHER_*): the
+    // world's "atmosphere" (its own, or the rain the engine adds: etl_capture.c
+    // RAIN), NONE while cg_atmosphericEffects is 0 or the map has no tracemap
+    // (no drops fall then). For the renderer's wet surfaces (pt_wet).
+    int         weather;
 } ete_scene_t;
 
 // version 6: a 2D call of the frame (the client's console, cgame's HUD, the

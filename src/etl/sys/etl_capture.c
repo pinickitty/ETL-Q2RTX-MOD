@@ -105,6 +105,7 @@ typedef struct
 } ete_frame_t;
 
 static qboolean ETE_Near(const float *a, const float *b);
+static int      ETE_Weather(void);
 
 static ete_frame_t ete_frames[2];
 static int         ete_building;            /* index of the frame being built */
@@ -211,6 +212,7 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->num_draw2d_verts = f->num_draw2d_verts;
 	s->draw2d_verts     = f->draw2d_verts;
 	s->dropped_draw2d   = f->dropped_draw2d;
+	s->weather          = ETE_Weather();
 	{
 		int ref[6];
 
@@ -787,9 +789,17 @@ enum
 	ETE_RAIN_WORLDSPAWN,    /* in the worldspawn's keys and values */
 	ETE_RAIN_VALUE,         /* "atmosphere" was given in place of its '}': the value next */
 	ETE_RAIN_CLOSE,         /* ... and then that '}' */
+	ETE_RAIN_OWN,           /* the map's own "atmosphere" was the last token: its value next */
 	ETE_RAIN_PAST           /* past the worldspawn: the rest as it is */
 };
 static qboolean ete_rain_add;       /* this map gets rain */
+/* THE WEATHER (ETE_WEATHER_*, ete_scene_t.weather, 2026-12-26: the renderer's wet
+   surfaces, pt_wet): this map's "atmosphere" - the rain added here, or the map's
+   own (radar's rain, railgun's and warbell's snow), read from its T= as the
+   client game reads it - known once the client game has walked the worldspawn;
+   and whether the map has a tracemap, without which no drop falls */
+static int      ete_weather_kind;
+static qboolean ete_weather_tracemap;
 static int      ete_rain_state = ETE_RAIN_START;
 static int      ete_rain_tokens;    /* the worldspawn's tokens after its '{': even, a key comes next */
 
@@ -824,6 +834,37 @@ static qboolean ETE_RainSkipped(const char *map, const char *list)
 	return qfalse;
 }
 
+/* an "atmosphere" value's weather: its T= (cg_atmospheric.c CG_EffectParse) */
+static int ETE_WeatherOf(const char *value)
+{
+	const char *t = value ? strstr(value, "T=") : NULL;
+
+	if (!t)
+	{
+		return ETE_WEATHER_NONE;
+	}
+	if (!Q_stricmpn(t + 2, "RAIN", 4))
+	{
+		return ETE_WEATHER_RAIN;
+	}
+	if (!Q_stricmpn(t + 2, "SNOW", 4))
+	{
+		return ETE_WEATHER_SNOW;
+	}
+	return ETE_WEATHER_NONE;
+}
+
+/* the weather the client game draws now: the map's, unless cg_atmosphericEffects
+   is 0 (realshot.sh's test pictures, a player's own choice) or no drop can fall */
+static int ETE_Weather(void)
+{
+	if (!ete_weather_kind || !ete_weather_tracemap || !ete_ri.Cvar_VariableIntegerValue)
+	{
+		return ETE_WEATHER_NONE;
+	}
+	return ete_ri.Cvar_VariableIntegerValue("cg_atmosphericEffects") ? ete_weather_kind : ETE_WEATHER_NONE;
+}
+
 /* a new world: whether it gets rain (the cvars are read now) */
 static void ETE_RainWorld(const char *world)
 {
@@ -837,6 +878,8 @@ static void ETE_RainWorld(const char *world)
 	ete_rain_state  = ETE_RAIN_START;
 	ete_rain_tokens = 0;
 	ete_rain_add    = qfalse;
+	ete_weather_kind     = ETE_WEATHER_NONE;
+	ete_weather_tracemap = qfalse;
 	if (!ete_ri.Cvar_Get)
 	{
 		return;
@@ -866,6 +909,12 @@ static void ETE_RainWorld(const char *world)
 	{
 		Q_strncpyz(ete_rain_value, value->string, sizeof(ete_rain_value));
 	}
+	/* the drops fall only where the tracemap says sky is above (BG_GetSkyHeightAtPoint);
+	   FS_ReadFile with no buffer gives the length, from a pk3 too */
+	if (map[0] && ete_ri.FS_ReadFile)
+	{
+		ete_weather_tracemap = (qboolean)(ete_ri.FS_ReadFile(va("maps/%s_tracemap.tga", map), NULL) > 0);
+	}
 }
 
 /* the entity string's tokens to the client game, with the rain's key added
@@ -883,6 +932,7 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 	case ETE_RAIN_CLOSE:
 		Q_strncpyz(buffer, "}", size);
 		ete_rain_state = ETE_RAIN_PAST;
+		ete_weather_kind = ETE_WeatherOf(ete_rain_value);
 		return qtrue;
 	default:
 		break;
@@ -901,14 +951,24 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 	{
 	case ETE_RAIN_START:
 		ete_rain_tokens = 0;
-		ete_rain_state  = (ete_rain_add && !strcmp(buffer, "{")) ? ETE_RAIN_WORLDSPAWN : ETE_RAIN_PAST;
+		/* (the worldspawn's keys are walked whether or not rain is added: the
+		   map's own "atmosphere" says its weather) */
+		ete_rain_state  = !strcmp(buffer, "{") ? ETE_RAIN_WORLDSPAWN : ETE_RAIN_PAST;
+		break;
+	case ETE_RAIN_OWN:
+		ete_weather_kind = ETE_WeatherOf(buffer);
+		ete_rain_state   = ETE_RAIN_PAST;
 		break;
 	case ETE_RAIN_WORLDSPAWN:
 		if (!(ete_rain_tokens & 1))     /* a key, or the worldspawn's end */
 		{
 			if (!strcmp(buffer, "}"))
 			{
-				if (size > sizeof("atmosphere"))
+				if (!ete_rain_add)
+				{
+					ete_rain_state = ETE_RAIN_PAST;     /* no rain added, none of its own */
+				}
+				else if (size > sizeof("atmosphere"))
 				{
 					Q_strncpyz(buffer, "atmosphere", size);
 					ete_rain_state = ETE_RAIN_VALUE;
@@ -929,7 +989,7 @@ static qboolean ETE_GetEntityToken(char *buffer, size_t size)
 			}
 			if (!Q_stricmp(buffer, "atmosphere"))
 			{
-				ete_rain_state = ETE_RAIN_PAST;     /* weather of its own */
+				ete_rain_state = ETE_RAIN_OWN;      /* weather of its own: its value next */
 				break;
 			}
 		}

@@ -297,6 +297,7 @@ static struct {
     // [0] place, radius; [1] colour, intensity (x etl_dlights_gl1)
     int                 num_gl1;
     vec4_t              gl1[32][2];
+    bool                rain;           // ET's client game draws rain (THE WEATHER, pt_wet)
     int                 remap_serial;   // ete_scene_t.remap_serial last taken
     int                 num_remaps;     // ET's shader remaps in force
     int                 decal_serial;   // the scene whose decals were taken
@@ -2215,6 +2216,7 @@ static void etl_map_started(void)
     etl.script_game_ms = 0;
     etl.have_view = false;
     etl.have_clock = false;
+    etl.rain = false;
 }
 
 static qhandle_t etl_pic(int shader, const char *name, int *flags, int *index_out);
@@ -5743,6 +5745,14 @@ void CL_ETL_RenderView(void)
         etl.world_other_frames = 0;
     }
     const ete_view_t *view = scene ? etl_main_view(scene) : NULL;
+    // THE WEATHER (pt_wet, 2026-12-26): it rains where ET's client game draws rain
+    // (ete_scene_t.weather: the map's own or the rain etl_rain adds, none while
+    // cg_atmosphericEffects is 0); the last scene's while none is ours
+    if (scene && etl.rain != (scene->weather == ETE_WEATHER_RAIN)) {
+        etl.rain = !etl.rain;
+        Com_Printf("ET: %s (pt_wet)\n", etl.rain ? "it rains: the world gets wet" : "no rain: the world dries");
+    }
+    cl.refdef.rain = etl.rain ? 1.f : 0.f;
     if (scene) {
         etl_fx_preload_new();
         etl_2d_preload_new();

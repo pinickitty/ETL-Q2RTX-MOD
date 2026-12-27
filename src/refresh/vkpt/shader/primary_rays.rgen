@@ -39,6 +39,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "projection.glsl"
 #include "water_warp.glsl"
 #include "flow.glsl"
+#include "wet.glsl"
 
 #ifndef KHR_RAY_QUERY
 // path_tracer_hit_shaders.h is the any-hit shaders' here: the particle buffer and
@@ -3167,6 +3168,27 @@ main()
 			float n_dot_v = abs(dot(direction, normal));
 			primary_emissive *= 1.0 - (0.1 + 0.9 * pow(1.0 - n_dot_v, 5.0));
 		}
+	}
+
+	/* WET SURFACES WHILE IT RAINS (pt_wet, wet.glsl): the static world's faces open
+	   to the sky, before anything is stored - Ray Reconstruction's guides are made
+	   from these. global_ubo.pt_wet is 0 when it does not rain: one uniform branch. */
+	if (global_ubo.pt_wet > 0.0)
+	{
+		const float wet_footprint = distance_curr * half_cone_angle * 2.0
+			/ max(abs(dot(direction, geo_normal)), 0.15);
+		vec3 wet_debug;
+		const float wetness = apply_wet(material_id, triangle.instance_index, triangle.cluster,
+			position, geo_normal, primary_emissive, wet_footprint,
+			primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
+		if (global_ubo.pt_wet_debug > 0.0)
+		{
+			primary_base_color = wet_debug;
+			primary_metallic = 0.0;
+			primary_roughness = 1.0;
+			primary_specular_factor = 0.0;
+		}
+		primary_metallic = wet_encode_metallic(primary_metallic, wetness);
 	}
 
 	// Store the surface parameters into the G-buffer for the lighting shaders

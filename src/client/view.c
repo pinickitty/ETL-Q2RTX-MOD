@@ -848,6 +848,7 @@ void V_RenderView(void)
         cl.refdef.d3_lights = NULL;
         VectorClear(cl.refdef.d3_lens_glow);    // and its flashlight's lens (d3_flashlight_emissive)
         cl.refdef.num_q3_lightning = 0;         // (ET's lights from a way: etl.c LIGHTNING)
+        cl.refdef.rain = 0;                     // (ET's rain: etl.c, pt_wet)
         CL_D3_RenderView();
         // ET's game (etl.c): the same, for an ET map
         CL_ETL_RenderView();

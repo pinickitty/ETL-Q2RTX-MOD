@@ -1170,7 +1170,19 @@ float q3_shine_cap(vec3 shine, vec3 lit, float metallic)
 {
 	if (global_ubo.pt_q3_shine_most <= 0.0 || global_ubo.pt_maxlight <= 0.0 || metallic > 0.5)
 		return 1.0;
-	float peak = max(shine.r, max(shine.g, shine.b)), most = global_ubo.pt_q3_shine_most * max(lit.r, max(lit.g, lit.b));
+	float share = global_ubo.pt_q3_shine_most;
+	/* ... LOOSENED ON A WET SURFACE (pt_wet_shine_most, a puddle pt_wet_puddle_shine;
+	   wet.glsl WET IN THE METALLIC: 0 dry .. 3 a puddle in the stored metallic's two
+	   lowest bits while it rains), so a puddle reflects the sky */
+	if (global_ubo.pt_wet > 0.0)
+	{
+		const uint wet = uint(round(metallic * 255.0)) & 3u;
+		if (wet == 3u)
+			share = max(share, global_ubo.pt_wet_puddle_shine);
+		else if (wet > 0u)
+			share = mix(share, max(share, global_ubo.pt_wet_shine_most), float(wet) * 0.5);
+	}
+	float peak = max(shine.r, max(shine.g, shine.b)), most = share * max(lit.r, max(lit.g, lit.b));
 	return peak > most ? most / max(peak, 1e-8) : 1.0;
 }
 

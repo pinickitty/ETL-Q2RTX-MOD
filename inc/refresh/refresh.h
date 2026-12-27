@@ -792,6 +792,11 @@ typedef struct refdef_s {
     int                 num_q3_lightning;
     vec4_t              q3_lightning[MAX_Q3_LIGHTNING * 2];
 
+    // [Q2RTX] it rains on the world now (client etl.c: Enemy Territory's weather,
+    // ete_scene_t.weather): 0 dry, 1 rain. The RTX renderers wet the surfaces open
+    // to the sky by it (vkpt main.c WET SURFACES, pt_wet).
+    float               rain;
+
     int         decal_beg;
     int         decal_end;
     decal_t     decal[MAX_DECALS];
