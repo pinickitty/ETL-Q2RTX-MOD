@@ -771,6 +771,11 @@ vkpt_find_permanent_images(void)
 	water_normal_texture = IMG_Find("textures/water_n.tga", IT_SKIN, IF_PERMANENT);
 }
 
+/* (pt_build_notice) true while a cold start builds its pipelines: between the entries the
+   window's events are taken in, so the system does not call the window "not responding"
+   while the notice is up (Windows greys a window that has not read its events for 5 s) */
+static bool build_pump_events;
+
 VkResult
 vkpt_initialize_all(VkptInitFlags_t init_flags)
 {
@@ -794,6 +799,9 @@ vkpt_initialize_all(VkptInitFlags_t init_flags)
 
 		if (!init->is_initialized)
 		  Com_Error(ERR_FATAL, "Couldn't initialize %s.\n", init->name);
+
+		if (build_pump_events)
+			SDL_PumpEvents();
 	}
 
 	if ((VKPT_INIT_DEFAULT & init_flags) == init_flags)
@@ -8645,7 +8653,7 @@ static void vulkan_upload_envmap(int w, int h, byte *data)
 	vkpt_textures_upload_envmap(w, h, data);
 }
 
-/* BUILDING SHADERS (2026-12-23, review_day/fixes/misc27; pt_build_notice, 0 = off).
+/* BUILDING SHADERS (2026-12-23, review_day/fixes/misc27; pt_build_notice, 1 by default, 0 = off).
    After an update (new shaders, or a new driver) the driver's disk cache has none of
    the pipelines: R_Init_RTX builds them for ~2 minutes before anything is drawn - a
    black window on the stream - and an Enemy Territory map's first view builds the
@@ -8655,8 +8663,8 @@ static void vulkan_upload_envmap(int w, int h, byte *data)
    <start-up ms> <first view ms>", written after the start-up's build and again
    after the first view's) names another
    version or driver, one picture is put on the screen before the build - the
-   line "Building shaders ... about N minutes", N from the last cold build's
-   times (none: 8) - by a copy into the swapchain image, with no pipeline; and
+   line "Preparing graphics for this PC ... first start only", with the last cold build's
+   minutes when known - by a copy into the swapchain image, with no pipeline; and
    pt_build_cold holds the first view's minutes for the client's own 2D line
    (client main.c CL_DrawNotices) until that build is done. A warm start reads
    one small file and draws nothing; nothing of it runs in a frame. */
@@ -8769,19 +8777,25 @@ static void build_notice_present(void)
 		pix[i * 4 + 0] = pix[i * 4 + 1] = pix[i * 4 + 2] = 12;
 		pix[i * 4 + 3] = 255;
 	}
-	char l3[96];
+	/* plain words (fixes/dlss_firststart): "Building shaders ... about 8 minutes" was a
+	   guess where no build was known, and a Windows PC under Wine took over 15 */
+	char est[96];
 	const unsigned total = build_stamp.last_start_ms + build_stamp.last_view_ms;
-	Q_snprintf(l3, sizeof(l3), "about %d minutes - please wait", total > 0 ? build_minutes(total) : 8);
-	const char *lines[3] = { "Building shaders", "First start after an update:", l3 };
-	const uint32_t colors[3] = { MakeColor(255, 200, 64, 255), MakeColor(255, 255, 255, 255), MakeColor(255, 255, 255, 255) };
+	Q_snprintf(est, sizeof(est), "Last time this took about %d minutes.", build_minutes(total));
+	const char *lines[4] = { "Preparing graphics for this PC",
+		"First start only - this can take several minutes.",
+		"Please wait: the game has not frozen.", est };
+	const uint32_t colors[4] = { MakeColor(255, 200, 64, 255), MakeColor(255, 255, 255, 255),
+		MakeColor(255, 255, 255, 255), MakeColor(170, 170, 170, 255) };
+	const int n = total > 0 ? 4 : 3;
 	// letters ~1/22 of the screen's height, smaller if a line would not fit
 	const int gw = fw / 16, gh = fh / 16;
 	int k = max(1, (h / 22 + gh / 2) / gh), longest = 0;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < n; i++)
 		longest = max(longest, (int)strlen(lines[i]));
 	while (k > 1 && longest * gw * k > w * 9 / 10)
 		k--;
-	build_notice_text(pix, w, h, font, fw, fh, lines, colors, 3, k);
+	build_notice_text(pix, w, h, font, fw, fh, lines, colors, n, k);
 	IMG_FreePixels(font);
 	if (bgr || a2b10 || a2r10) {
 		for (size_t i = 0; i < (size_t)w * h; i++) {
@@ -12993,7 +13007,9 @@ R_Init_RTX(bool total)
 
 	/* (pt_build_notice) a cold start: the notice up before the pipelines are built -
 	   most of the ~2 minutes are in the DEFAULT entries' own pipelines */
-	const bool build_notice = Cvar_Get("pt_build_notice", "0", 0)->integer > 0;
+	/* on by default since fixes/dlss_firststart (it was 0 = off unless a launcher set it:
+	   Windows' play.bat did not, and its first start sat on a black window for 15 minutes) */
+	const bool build_notice = Cvar_Get("pt_build_notice", "1", 0)->integer > 0;
 	Cvar_Get("pt_build_cold", "0", 0);
 	const unsigned build_t0 = Sys_Milliseconds();
 	if (build_notice) {
@@ -13003,9 +13019,11 @@ R_Init_RTX(bool total)
 			build_notice_present();
 	}
 
+	build_pump_events = build_notice && build_stamp.cold;
 	_VK(vkpt_initialize_all(VKPT_INIT_DEFAULT));
 	_VK(vkpt_initialize_all(VKPT_INIT_RELOAD_SHADER));
 	_VK(vkpt_initialize_all(VKPT_INIT_SWAPCHAIN_RECREATE));
+	build_pump_events = false;
 
 	/* (pt_init_fast, textures.c vkpt_textures_prefetch) the swapchain and every
 	   screen image were just made at the DLSS mode's sizes: InitDLSSCvars, run

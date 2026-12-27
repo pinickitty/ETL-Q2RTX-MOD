@@ -3674,9 +3674,10 @@ void CL_DrawNotices(void)
     if (!build_cold)
         build_cold = Cvar_Get("pt_build_cold", "0", 0);
     if (build_cold->integer > 0 && cls.state != ca_active)
-        cl_draw_notice_box("Building shaders",
+        cl_draw_notice_box("Preparing graphics for this PC",
             MakeColor(255, 200, 64, 255),
-            va("First start after an update: about %d minute%s more before the map shows. Please wait.",
+            va("First start only: about %d more minute%s before the map shows. "
+               "Please wait - the game has not frozen.",
                build_cold->integer, build_cold->integer == 1 ? "" : "s"), 0.75f);
     /* (vkpt DLSS.c DLSSStartFailed, fixes/dlss_firststart) DLSS could not start on this
        PC and the game runs on without it: said in a box for 12 s, once per reason */
