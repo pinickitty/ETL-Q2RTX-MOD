@@ -3195,7 +3195,7 @@ main()
 			/ max(abs(dot(direction, geo_normal)), 0.15);
 		vec3 wet_debug;
 		const float wetness = apply_wet(material_id, triangle.instance_index, triangle.cluster,
-			position, geo_normal, primary_emissive, wet_footprint,
+			position, geo_normal, primary_emissive, wet_footprint, abs(dot(direction, geo_normal)),
 			primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
 		if (global_ubo.pt_wet_debug > 0.0)
 		{

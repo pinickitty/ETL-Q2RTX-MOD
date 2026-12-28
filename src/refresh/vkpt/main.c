@@ -7489,6 +7489,18 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 	}
 	const float level = ubo->pt_wet_force >= 0.f ? min(ubo->pt_wet_force, 1.f) : wet_level;
 	ubo->pt_wet = level > 0.f ? max(ubo->pt_wet, 0.f) * level : 0.f;
+	/* A puddle's look ONLINE, also over a map cfg's mapcvar (which the lock's hold
+	   lets through): water as offline, but a paler bed and a lower limit, so a
+	   player's reflection stands out from it no more than it did in the puddles
+	   before (review_day/fixes/puddles2, etl_bergen: 10 levels of 255 against 12;
+	   at the offline defaults 22). */
+	if (Cmd_FairLocked())
+	{
+		ubo->pt_wet_puddle_water = atof(cvar_pt_wet_puddle_water->default_string);
+		ubo->pt_wet_puddle_bed = 0.7f;
+		ubo->pt_wet_puddle_wave = atof(cvar_pt_wet_puddle_wave->default_string);
+		ubo->pt_wet_puddle_most = 0.006f;
+	}
 }
 
 static void

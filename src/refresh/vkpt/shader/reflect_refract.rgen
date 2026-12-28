@@ -2149,7 +2149,7 @@ main()
 		float wetness = 0.0;
 		if (primary_medium == MEDIUM_NONE)
 			wetness = apply_wet(material_id, triangle.instance_index, int(cluster_idx),
-				position, geo_normal, primary_emissive, 0.0,
+				position, geo_normal, primary_emissive, 0.0, abs(dot(direction, geo_normal)),
 				primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
 		if (global_ubo.pt_wet_debug > 0.0 && primary_medium == MEDIUM_NONE)
 		{

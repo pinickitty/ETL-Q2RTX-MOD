@@ -33,6 +33,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 
 // (the map's fog over what is seen through glass: q3_fog_through_on)
 #include "fog_q3.glsl"
+// (a rain puddle's share of a surface: q3_shine_left, q3_shine_cap)
+#include "wet_puddle.glsl"
 
 /* THE GAME'S CURVE WORKED EXACTLY (global_ubo.h pt_light_exact). The light, as a
    share of full light as light, under which a texture of brightness `a` (as
@@ -1186,7 +1188,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
    curve, and concrete's faint sheen on it was a seventh of the picture
    (etl_sp_delivery's dark room, its ceiling round the lamps). Not a metal's,
    which has no other colour than its shine. */
-float q3_shine_left(vec3 light_mul, float metallic)
+float q3_shine_left(vec3 light_mul, float metallic, float roughness)
 {
 	if (global_ubo.pt_q3_shine_held <= 0.0 || global_ubo.pt_maxlight <= 0.0)
 		return 1.0;
@@ -1194,7 +1196,9 @@ float q3_shine_left(vec3 light_mul, float metallic)
 	if (global_ubo.pt_q3_tuned_shine > 0.0 && Q3_TUNED_SHINE_IN(metallic))
 		return 1.0;
 	float left = clamp(dot(light_mul, vec3(1.0 / 3.0)), 0.0, 1.0);
-	return mix(1.0, left, min(global_ubo.pt_q3_shine_held, 1.0) * clamp(1.0 - metallic, 0.0, 1.0));
+	// (nor a puddle's, where it is water: the ground's shadows do not lie on a reflection)
+	return mix(1.0, left, min(global_ubo.pt_q3_shine_held, 1.0) * clamp(1.0 - metallic, 0.0, 1.0)
+		* (1.0 - wet_puddle_share(metallic, roughness)));
 }
 
 /* ... AND THE SHINE'S OWN LIMIT (pt_q3_shine_most, global_ubo.h): the share of
@@ -1207,11 +1211,11 @@ float q3_shine_left(vec3 light_mul, float metallic)
    without the surface pack, and the ceiling's shine alone made the difference
    (1.35 -> 1.04 with it off). Held to the lightmap's light instead, before the
    curve, it was forty times too loose to matter. Not a metal's. */
-float q3_shine_cap(vec3 shine, vec3 lit, float metallic)
+float q3_shine_cap(vec3 shine, vec3 lit, vec3 base_color, float metallic, float roughness)
 {
 	if (global_ubo.pt_q3_shine_most <= 0.0 || global_ubo.pt_maxlight <= 0.0 || metallic > 0.5)
 		return 1.0;
-	float share = global_ubo.pt_q3_shine_most;
+	float share = global_ubo.pt_q3_shine_most, water = 0.0;
 	/* ... A HAND-TUNED SURFACE'S OWN (pt_q3_tuned_shine, global_ubo.h; offline only:
 	   material.c tuned_shine, in bit 2 of the stored metallic - wet.glsl
 	   tuned_encode_metallic): a polished floor or a steel beam set by hand in
@@ -1224,13 +1228,27 @@ float q3_shine_cap(vec3 shine, vec3 lit, float metallic)
 	if (global_ubo.pt_wet > 0.0)
 	{
 		const uint wet = uint(round(metallic * 255.0)) & 3u;
-		if (wet == 3u)
+		if (wet == 3u && global_ubo.pt_wet_puddle_water > 0.0)
+			water = wet_puddle_share(metallic, roughness);
+		if (wet == 3u && global_ubo.pt_wet_puddle_water <= 0.0)
 			share = max(share, global_ubo.pt_wet_puddle_shine);
 		else if (wet > 0u)
-			share = mix(share, max(share, global_ubo.pt_wet_shine_most), float(wet) * 0.5);
+			share = mix(share, max(share, global_ubo.pt_wet_shine_most), min(float(wet), 2.0) * 0.5);
 	}
 	float peak = max(shine.r, max(shine.g, shine.b)), most = share * max(lit.r, max(lit.g, lit.b));
-	return peak > most ? most / max(peak, 1e-8) : 1.0;
+	const float kept = peak > most ? most / max(peak, 1e-8) : 1.0;
+	if (water <= 0.0)
+		return kept;
+	/* A PUDDLE'S (pt_wet_puddle_water, wet.glsl): its limit from the light that falls
+	   on it, not from the texel under it - what an even bed of the albedo
+	   pt_wet_puddle_most would show there, x pt_wet_puddle_shine - and reached in a
+	   curve, so the reflection keeps its own picture: clouds, a wall's edge, stronger
+	   along the surface. Held to its own texel the water was the gravel again. */
+	const vec3 light = lit / (0.96 * max(base_color, vec3(1e-3)));
+	const float water_most = global_ubo.pt_wet_puddle_shine * global_ubo.pt_wet_puddle_most
+		* max(light.r, max(light.g, light.b));
+	const float x = peak / max(water_most, 1e-8);
+	return mix(kept, x > 0.5 ? (1.0 - 0.25 / x) / x : 1.0, water);
 }
 
 /* A GLOW OVER A LIT SURFACE, AS THE GAME ADDS IT (pt_q3_glow_add, global_ubo.h):

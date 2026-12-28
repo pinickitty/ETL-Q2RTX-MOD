@@ -57,6 +57,16 @@ float wet_value_noise(vec2 p)
 	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// its slope (the noise's derivative, per unit of p)
+vec2 wet_value_noise_slope(vec2 p)
+{
+	vec2 i = floor(p), f = fract(p);
+	vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+	float a = wet_hash(i), b = wet_hash(i + vec2(1, 0));
+	float c = wet_hash(i + vec2(0, 1)), d = wet_hash(i + vec2(1, 1));
+	return du * vec2(b - a + (a - b - c + d) * u.y, c - a + (a - b - c + d) * u.x);
+}
+
 // open to the sky straight above
 bool wet_open_to_sky(vec3 position, vec3 geo_normal, int cluster)
 {
@@ -113,10 +123,22 @@ float tuned_encode_metallic(float metallic, uint material_id)
    footprint: the pixel's size on the surface, world units (puddle edges
    widen with it so far puddles do not alias); debug_color (pt_wet_debug 1):
    red = wet, blue = puddle, black = not open to the sky (dark grey: a surface
-   left alone). */
+   left alone).
+   NoV: the cosine between the eye's ray and the surface (geometric).
+
+   A PUDDLE AS WATER (pt_wet_puddle_water 1, 2026-12-28, review_day/fixes/puddles2).
+   Until then a puddle was the ground's own texture made paler: its reflection was
+   the sky's LIGHT (one even colour, brighter than the sky drawn), at twice water's
+   strength, and held to 1.75 x the light of the very texel under it - so it was that
+   texel again, 1.5 times as bright as the wet ground beside it. And the limit
+   changed in one pixel at the shore. Now: a darker bed, water's own reflectivity
+   (2% looking down, all of it along the surface), the sky as it is drawn
+   (indirect_lighting.rgen), a limit without the texture in it and a soft shore
+   (q3_compose.glsl), a third octave for a ragged outline, and a still, slight
+   unevenness of the surface, so a wall's reflected edge is not ruler-straight. */
 float apply_wet(
 	uint material_id, uint instance_index, int cluster,
-	vec3 position, vec3 geo_normal, vec3 emissive, float footprint,
+	vec3 position, vec3 geo_normal, vec3 emissive, float footprint, float NoV,
 	inout vec3 base_color, inout vec3 normal, inout float metallic,
 	inout float roughness, inout float specular_factor, out vec3 debug_color)
 {
@@ -154,6 +176,7 @@ float apply_wet(
 
 	// puddles on flat ground, in its low spots
 	float puddle = 0.0;
+	const bool water = global_ubo.pt_wet_puddle_water > 0.0;
 	const float flat_ground = smoothstep(0.96, 0.995, up);
 	if (flat_ground > 0.0 && global_ubo.pt_wet_puddles > 0.0)
 	{
@@ -161,15 +184,22 @@ float apply_wet(
 		const vec2 p = position.xy * scale;
 		// two octaves, the second turned (37 degrees) so the value noise's grid shows no straight edges
 		const vec2 q = mat2(0.799, -0.602, 0.602, 0.799) * p * 2.73 + vec2(17.1, 5.3);
-		float n = 0.65 * wet_value_noise(p) + 0.35 * wet_value_noise(q);
+		float n;
+		if (water)
+			// (a third, turned 67 degrees: a ragged shore)
+			n = 0.58 * wet_value_noise(p) + 0.30 * wet_value_noise(q)
+				+ 0.12 * wet_value_noise(mat2(0.391, 0.920, -0.920, 0.391) * p * 7.1 + vec2(3.7, 61.2));
+		else
+			n = 0.65 * wet_value_noise(p) + 0.35 * wet_value_noise(q);
 		// the cracks and grout, where the normal map tilts away, fill first
 		n += 0.15 * clamp((1.0 - dot(normal, geo_normal)) * 8.0, 0.0, 1.0);
 		// (the two octaves' sum is bunched round 0.5: a share c of it lies above
 		// 0.5 + 0.47 x (0.5 - c), within 0.01 for c 0.15..0.5 - review_day/fixes/wet)
 		const float cover = clamp(global_ubo.pt_wet_puddles, 0.0, 1.0) * level * level;
-		const float t = 0.5 + 0.47 * (0.5 - cover);
+		// (three octaves: 0.445, from 0.02 lower and 0.09 wide - the same ground under water within 0.01)
+		const float t = 0.5 + (water ? 0.445 : 0.47) * (0.5 - cover) - (water ? 0.02 : 0.0);
 		// a soft shore (~15 units), wider where a pixel covers more
-		const float edge = max(0.06, footprint * scale * 3.0);
+		const float edge = max(water ? 0.09 : 0.06, footprint * scale * 3.0);
 		const float grows = flat_ground * clamp(cover * 20.0, 0.0, 1.0);
 		puddle = smoothstep(t, t + edge, n) * grows;
 		// round it the ground soaked darker and smoother, the water's damp rim
@@ -184,13 +214,30 @@ float apply_wet(
 			roughness = mix(roughness, max(global_ubo.pt_wet_puddle_rough, 0.03), puddle);
 			normal = normalize(mix(normal, geo_normal, puddle));
 			metallic = mix(metallic, 0.0, puddle);
-			base_color *= mix(1.0, 0.7, puddle);
-			specular_factor = mix(specular_factor, 1.0, puddle);
+			base_color *= mix(1.0, water ? clamp(global_ubo.pt_wet_puddle_bed, 0.0, 1.0) : 0.7, puddle);
+			if (water)
+			{
+				// water's Fresnel (2% head on) out of the dielectric's 4% (get_reflectivity)
+				const float k = pow(clamp(1.0 - NoV, 0.0, 1.0), 5.0);
+				specular_factor = mix(specular_factor, (0.02 + 0.98 * k) / (0.04 + 0.96 * k), puddle);
+				// not quite level: long low waves (~60 and ~23 units) that stand still (nothing to shimmer),
+				// gone where a pixel is too wide for them
+				const float wave = global_ubo.pt_wet_puddle_wave * puddle * (1.0 - smoothstep(2.0, 8.0, footprint));
+				if (wave > 0.0)
+				{
+					const vec2 slope = wet_value_noise_slope(position.xy * 0.0167)
+						+ 0.3 * wet_value_noise_slope(position.yx * 0.0437 + vec2(31.7, 11.9)).yx;
+					normal = normalize(normal - vec3(slope * wave, 0.0));
+				}
+			}
+			else
+				specular_factor = mix(specular_factor, 1.0, puddle);
 		}
 	}
 
 	debug_color = vec3(w, 0.0, puddle);
-	return puddle > 0.5 ? 3.0 : (w >= 0.6 ? 2.0 : 1.0);
+	// (as water: the whole shore, whose share the roughness carries - wet_puddle.glsl)
+	return puddle > (water ? 0.05 : 0.5) ? 3.0 : (w >= 0.6 ? 2.0 : 1.0);
 }
 
 #endif // _WET_GLSL_

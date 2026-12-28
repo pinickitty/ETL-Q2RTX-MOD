@@ -38,6 +38,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "path_tracer_transparency.glsl"
 #include "sharc.h"
 #include "restir_gi.h"
+#include "wet_puddle.glsl"      // a rain puddle's share of a surface
 
 layout(constant_id = 0) const uint spec_bounce_index = 0;
 
@@ -947,6 +948,18 @@ indirect_lighting(
 			// the sky's light through the clouds over the point it left, as its sky
 			// light polygons give it (pt_q3_cloud_shadow_sky; q3_sky.glsl)
 			env *= q3_cloud_sky_shadow(position);
+			/* A PUDDLE REFLECTS THE SKY AS IT IS DRAWN, as water does (reflect_refract.rgen;
+			   pt_wet_puddle_water, wet.glsl), not the sky as light - one even colour under
+			   pt_q3_sky_even, up to 5 times as bright as the sky drawn (bremen). Not brighter
+			   than the drawn picture either where a map's sky is shown brightened. (From a
+			   third of the way in: with the even colour left in it the shore had a pale rim.) */
+			if (is_specular_ray && spec_bounce_index == 0 && global_ubo.environment_type == ENVIRONMENT_STATIC)
+			{
+				const float water = min(wet_puddle_share(primary_metallic, primary_roughness) * 3.0, 1.0);
+				if (water > 0.0)
+					env = mix(env, env_map_seen(bounce_direction, true, 0.0) * global_ubo.pt_env_scale
+						* min(global_ubo.pt_sky_brightness, 1.0), water);
+			}
 			
 			if(!is_analytic_light)
 				bounce_contrib = bounce_throughput * env * indirect_specular_weight;
