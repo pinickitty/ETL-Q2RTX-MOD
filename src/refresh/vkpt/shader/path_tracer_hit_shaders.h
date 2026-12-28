@@ -180,8 +180,15 @@ vec3 q3_gl1_point_light(vec3 at)
 }
 
 // `at`: where the ray meets the card (for pt_q3_gl1_smoke)
+/* (plan 11.3, pt_q3_smoke_soft) set by pt_logic_sprite for the card it just handed back: the
+   distance (world units) over which it fades out in front of what lies behind it on the ray -
+   a lit puff of ET smoke, which would otherwise show its straight cut where it meets a floor or
+   a stair; 0 = none. Its callers (path_tracer_sprite.rahit, trace_effects_ray's ray query) do it. */
+float pt_sprite_soft = 0.0;
+
 vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 {
+	pt_sprite_soft = 0.0;
 	const vec3 barycentric = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 	
 	vec2 uv;
@@ -334,9 +341,27 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
 			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
 			vec3 shown = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint, vec3(0.0), vec3(1.0));
+			/* (plan 11.3, pt_q3_smoke_light; client etl.c VOLUMETRIC SMOKE) a puff of smoke in the
+			   light where it is: its numbers x the light the client found for it, in the tint's low
+			   byte (255 = unlit, every other card): the whole, 2^((n - 16) / 6) from its top 5 bits,
+			   and the directed share of it, n / 7 from the low 3, which is dimmed here, point by point,
+			   by the smoke between the card and the way that light comes (straight and scattered on:
+			   global_ubo.h q3_smoke_scattered) - and the flashes' light */
+			const uint smoke_byte = info.z & 0xffu;
+			const bool smoke_lit = global_ubo.pt_q3_smoke_light > 0.0 && info.z != 0u && smoke_byte != 255u && smoke_byte != 0u;
+			if (smoke_lit)
+			{
+				const float smoke_k = float(smoke_byte & 7u) / 7.0;
+				// (the sun's way where the map has one: the light the grid has from about there is mostly its)
+				const vec3 smoke_way = (global_ubo.sun_visible != 0) ? global_ubo.sun_direction : global_ubo.q3_smoke_way.xyz;
+				const float smoke_t = (smoke_k > 0.0) ? q3_smoke_scattered(at, smoke_way) : 1.0;
+				shown = min(shown * (exp2((float(smoke_byte >> 3) - 16.0) / 6.0) * (1.0 - smoke_k + smoke_k * smoke_t)), vec3(1.0));
+				pt_sprite_soft = max(global_ubo.pt_q3_smoke_soft, 0.0);
+			}
 			// (light17) lit by a gun's flash or an explosion as a surface is (pt_q3_gl1_smoke)
-			if (global_ubo.pt_q3_gl1_smoke > 0.0 && global_ubo.q3_flash[1].w < 0.0)
-				shown = min(shown * (vec3(1.0) + global_ubo.pt_q3_gl1_smoke * q3_gl1_point_light(at)), vec3(1.0));
+			const float flash_k = max(global_ubo.pt_q3_gl1_smoke, smoke_lit ? global_ubo.pt_q3_smoke_flash : 0.0);
+			if (flash_k > 0.0 && global_ubo.q3_flash[1].w < 0.0)
+				shown = min(shown * (vec3(1.0) + flash_k * q3_gl1_point_light(at)), vec3(1.0));
 			color.rgb = srgb_to_linear(shown) * global_ubo.pt_maxlight * color.a;
 			return color;
 		}

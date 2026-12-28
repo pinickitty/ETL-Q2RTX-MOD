@@ -547,7 +547,13 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	UBO_CVAR_DO(pt_q3_caustics_focus, 12) /* pt_q3_caustics: the depth (world units under the water) at which the lines are sharpest; shallower they soften toward none, deeper they hold (and fade, e^-depth/256). Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_caustics_speed, 1.0) /* pt_q3_caustics: how fast the ripples drift. Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_caustics_depth, 512) /* pt_q3_caustics: the deepest water (world units under its face) that throws them; the pattern also fades with depth (e^-depth/256). Live. APPENDED AT THE END. */ \
-	UBO_CVAR_DO(pt_q3_caustics_sharp, 0.8) /* pt_q3_caustics: how far the ripples fold the light at pt_q3_caustics_focus and deeper (kappa, the bend over the ripples' size; 0-1.6). 0.3 = soft bright patches, 0.8 = a net of bright lines on a darker bed (seen through the water at about half: the pools of capuzzo, et_village, et_mor), 1+ = thinner, sparser lines. Its mean stays 1 (path_tracer_rgen.h q3_caustics). Live. APPENDED AT THE END. */
+	UBO_CVAR_DO(pt_q3_caustics_sharp, 0.8) /* pt_q3_caustics: how far the ripples fold the light at pt_q3_caustics_focus and deeper (kappa, the bend over the ripples' size; 0-1.6). 0.3 = soft bright patches, 0.8 = a net of bright lines on a darker bed (seen through the water at about half: the pools of capuzzo, et_village, et_mor), 1+ = thinner, sparser lines. Its mean stays 1 (path_tracer_rgen.h q3_caustics). Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_light, 0) /* VOLUMETRIC SMOKE, OFFLINE (2026-12-28, plan 11.3, review_day/fixes/smoke113; client etl.c VOLUMETRIC SMOKE, path_tracer_hit_shaders.h, q3_smoke_transmittance below). ET's smoke (smokepuff and every blended shader with smoke in its name: the smoke bomb, airstrike and artillery smoke, explosions, trails, chimneys) is flat grey cards, unlit, as stock GL1 draws it. 1: each puff takes the light grid's light where it is, its directed part dimmed by the smoke toward it and its ambient by the smoke round it (a cloud bright on its sun side, dark at its heart and underneath), in the game's numbers x that light / pt_q3_smoke_light_ref; the puffs (the black ones too) hide the sun from what is under them, the traced sun and the sun's share of the lightmap (pt_q3_smoke_shadow): a soft shadow; a gun's flash or an explosion lights them (pt_q3_smoke_flash). The cards' alpha - how much they hide - is never changed. Held at 0 online (fair lock: the pt_ rule, and the client tests Cmd_FairLocked): the stock look there. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_light_ref, 0.6) /* pt_q3_smoke_light: the light (a share of full light, as the game lights a model: ambient x 0.5 + directed) at which a puff shows exactly as stock; less = brighter smoke everywhere. Client, live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_density, 1) /* pt_q3_smoke_light: how much light the smoke stops, x the cards' own (each -ln(1 - alpha x 0.5) through its middle): its shade inside the cloud and its shadow. Not its cover (the cards are drawn as they are). Client, live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_shadow, 0.8) /* pt_q3_smoke_light: how much of a surface's baked sun the smoke above it takes away (its lightmap's light x 1 - this x the open sky's share x (1 - what the smoke lets through), where it faces the sun); the traced sun is dimmed in full. 0 = no shadow on lightmapped surfaces. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_flash, 1) /* pt_q3_smoke_light: a lit puff takes a gun's flash and an explosion's light (the GL1 dlights, q3_flash) as pt_q3_gl1_smoke does: its numbers x (1 + this x GL1's factor at the card). 0 = none. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_soft, 32) /* pt_q3_smoke_light: a lit puff fades out over this many units in front of what lies behind it on the eye's ray (a soft particle), so its straight cut where it meets a floor, a stair or a wall - which stock shows too, but in one grey that hides it - does not stand out once the puffs differ in light. Offline only, with the rest: it takes that much of the card's cover there. 0 = none. Live. APPENDED AT THE END. */
 
 /* FIELD LAYOUT of the path-tracer screen images (pt_fullres_fields / pt_field_offset).
  *
@@ -942,6 +948,14 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(uvec4,           thin_tile_list[(THIN_TILES_X * THIN_TILES_Y + 3) / 4]) \
 	/* ... the lists: segment indices, two 16-bit ones a uint, eight a uvec4 */ \
 	GLOBAL_UBO_VAR_LIST_DO(uvec4,           thin_tile_refs[MAX_THIN_TILE_REFS / 8]) \
+	/* VOLUMETRIC SMOKE (pt_q3_smoke_light; client etl.c, refdef_t.q3_smoke): .x how many balls, .y pt_q3_smoke_shadow (0 when none) */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_smoke_info) \
+	/* ... a ball round them all (xyz, radius), then each its middle and radius, then their densities four a vec4 */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_smoke_bound) \
+	/* ... the way the puffs' directed light comes from (xyz, unit), w spare */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_smoke_way) \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_smoke[MAX_Q3_SMOKE]) \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_smoke_sigma[MAX_Q3_SMOKE / 4]) \
 	\
 	UBO_CVAR_LIST // WARNING: Do not put any other members into global_ubo after this: the CVAR list is not vec4-aligned
 
@@ -1223,6 +1237,59 @@ bool fog_march_discarded()
 	    && int(global_ubo.pt_fog_froxel_reflect) != 1
 	    && !fog_accum_march()
 	    && !fog_sun_in_march();
+}
+
+/*
+=================
+q3_smoke_tau, q3_smoke_transmittance, q3_smoke_scattered
+
+VOLUMETRIC SMOKE (plan 11.3, pt_q3_smoke_light; client etl.c). The optical depth of ET's
+smoke along the half line from p the way dir (unit): through the client's soft balls, each
+sigma x (1 - (d/R)^2). 0 where there are none - always online, where the client hands none.
+One test against the ball round them all first. What it lets through straight is
+exp(-tau) (the sun on a surface under it); what reaches a puff inside the cloud also comes
+scattered on through it, so a cloud's heart is not black: two octaves, the second at
+0.15 of the depth (as film renderers fake multiple scattering).
+=================
+*/
+float q3_smoke_tau(vec3 p, vec3 dir)
+{
+	const int n = min(int(global_ubo.q3_smoke_info.x), MAX_Q3_SMOKE);
+	if (n <= 0)
+		return 0.0;
+	{
+		const vec4 b = global_ubo.q3_smoke_bound;
+		const vec3 c = b.xyz - p;
+		const float t = dot(c, dir), cc = dot(c, c), r2 = b.w * b.w;
+		if (cc - t * t >= r2 || (t < 0.0 && cc >= r2))
+			return 0.0;
+	}
+	float tau = 0.0;
+	for (int i = 0; i < n; i++)
+	{
+		const vec4 s = global_ubo.q3_smoke[i];
+		const vec3 c = s.xyz - p;
+		const float b = dot(c, dir), r2 = s.w * s.w, d2 = dot(c, c) - b * b;
+		if (d2 >= r2)
+			continue;
+		const float h2 = r2 - d2, h = sqrt(h2), s0 = max(-h, -b);
+		if (s0 >= h)
+			continue;
+		// the integral of 1 - (d^2 + s^2) / R^2 from s0 to h
+		tau += global_ubo.q3_smoke_sigma[i >> 2][i & 3] * ((2.0 / 3.0) * h2 * h - h2 * s0 + s0 * s0 * s0 / 3.0) / r2;
+	}
+	return tau;
+}
+
+float q3_smoke_transmittance(vec3 p, vec3 dir)
+{
+	return exp(-q3_smoke_tau(p, dir));
+}
+
+float q3_smoke_scattered(vec3 p, vec3 dir)
+{
+	const float tau = q3_smoke_tau(p, dir);
+	return 0.5 * exp(-tau) + 0.5 * exp(-0.15 * tau);
 }
 
 #endif

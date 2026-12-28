@@ -268,6 +268,7 @@ static struct {
         int         next_stage; // (etl_fx_stages) its next stage drawn as well: an fx; -1 none, -2 not looked at
         bool        brighten;   // (etl_fx_stages) GL_DST_COLOR GL_ONE: what is under it times 1 + its picture (R_QUAD_BRIGHTEN)
         bool        black;      // GL_ZERO GL_ONE_MINUS_SRC_ALPHA: black by its alpha (etl_decals_ink)
+        bool        smoke;      // "smoke" in its name: smokepuff, smoketrail, blacksmokeanim.. (VOLUMETRIC SMOKE)
     }                   fx[ETL_FX_SHADERS];
     int                 numfx;
     struct {
@@ -3049,10 +3050,17 @@ static void etl_grid_shift(const byte *in, float *out)
         out[i] = (float)(peak > 255 ? c[i] * 255 / peak : c[i]);
 }
 
-bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
+/* the light grid at `at` as the game reads it (R_SetupEntityLightingGrid):
+   ambient and directed light in the compiler's numbers shifted (0-255 a
+   channel, before r_ambientScale) and the way it comes, unit; false where the
+   map has no grid. CL_ETModelLight's, and the smoke's (VOLUMETRIC SMOKE). */
+static bool etl_grid_light(const vec3_t at, vec3_t amb, vec3_t dir, vec3_t way)
 {
     const bsp_t *bsp = cl.bsp;
 
+    VectorClear(amb);
+    VectorClear(dir);
+    VectorSet(way, 0.f, 0.f, 1.f);
     if (!bsp || !bsp->q3_lightgrid)
         return false;
 
@@ -3066,7 +3074,7 @@ bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
         pos[i] = max(0, min(pos[i], b[i] - 1));
     }
 
-    vec3_t amb = { 0 }, dir = { 0 }, way = { 0 };
+    VectorClear(way);
     float total = 0.f;
     for (int i = 0; i < 8; i++) {
         float factor = 1.f;
@@ -3101,6 +3109,17 @@ bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
         VectorScale(amb, 1.f / total, amb);
         VectorScale(dir, 1.f / total, dir);
     }
+    if (VectorNormalize(way) <= 0.f)
+        VectorSet(way, 0.f, 0.f, 1.f);
+    return true;
+}
+
+bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
+{
+    vec3_t amb, dir, way;
+
+    if (!etl_grid_light(at, amb, dir, way))
+        return false;
     VectorScale(amb, 0.5f, amb);    // r_ambientScale
     for (int i = 0; i < 3; i++)
         amb[i] += lift;
@@ -3108,8 +3127,6 @@ bool CL_ETModelLight(const vec3_t at, float lift, entity_t *ent)
         ent->q3_ambient[i] = min(amb[i], 255.f) / 255.f;
         ent->q3_directed[i] = min(dir[i], 255.f) / 255.f;
     }
-    if (VectorNormalize(way) <= 0.f)
-        VectorSet(way, 0.f, 0.f, 1.f);
     VectorCopy(way, ent->q3_light_way);
     return true;
 }
@@ -3592,6 +3609,7 @@ static int etl_fx_shader(const char *name)
     etl.fx[index].stage = etl.fx[index].root_stage = -1;
     etl.fx[index].next_stage = -2;
     etl.fx[index].brighten = etl.fx[index].black = false;
+    etl.fx[index].smoke = Q_stristr(name, "smoke") != NULL;
 
     char map[MAX_QPATH], path[MAX_QPATH + 1];
     uint64_t tq = Sys_Microseconds();
@@ -7657,6 +7675,254 @@ static void etl_gl_order(void)
     }
 }
 
+/* VOLUMETRIC SMOKE, OFFLINE (2026-12-28, plan 11.3, review_day/fixes/smoke113; the renderer's
+   pt_q3_smoke_light, 0 by default and held at 0 online like every pt_ cvar). ET's smoke - the smoke
+   bomb's 512 puffs, the airstrike marker's and the artillery's, an explosion's and a rocket's trail,
+   chimneys - is flat cards in one grey whatever the light: stock GL1 draws a blended shader with no
+   light at all (smokepuff: rgbGen vertex, the cgame's colour, 0.35 for the smoke bomb). With the
+   cvar on:
+   - THE SMOKE TAKES THE LIGHT. Each puff of a blended smoke shader is lit as the game lights a model,
+     from the light grid where it is (etl_grid_light: the sun's light where the bake had it, a room's
+     lamps indoors, the dark of a night map), its directed light dimmed by the smoke between it and
+     the way that light comes and its ambient by the smoke round it - so a cloud is bright on its sun
+     side, dark at its heart and underneath. Its numbers x that light over pt_q3_smoke_light_ref
+     (the light at which a puff shows exactly as stock), in the tint's spare low byte (255 = unlit,
+     as every other quad): its light and the directed share of it, which the renderer dims point by
+     point on the card by the smoke toward the light (vkpt path_tracer_hit_shaders.h).
+   - IT BLOCKS LIGHT. The puffs - the black ones too (blacksmokeanim, GL_ZERO GL_ONE_MINUS_SRC_ALPHA),
+     which take no light but hide it - spread trilinearly over a world-fixed grid of ETL_SMOKE_CELL
+     cells (so a puff drifting over a cell's edge moves its weight smoothly); the MAX_Q3_SMOKE heaviest
+     cells go to the renderer as soft spheres (density 1 - (d/R)^2, the same optical depth in all,
+     pt_q3_smoke_density x the cards': -ln(1 - alpha x ETL_SMOKE_COVER)) through refdef_t.q3_smoke.
+     The renderer dims the sun by them (vkpt global_ubo.h q3_smoke_transmittance): the traced sun,
+     and the sun's share of a surface's lightmap (pt_q3_smoke_shadow) - a soft shadow under the cloud.
+     The same spheres shade the puffs above.
+   - A gun's flash or an explosion lights it (pt_q3_smoke_flash; the GL1 dlights, as pt_q3_gl1_smoke).
+   The cards' alpha - how much they hide - is never touched: a lit cloud hides what stock's does, and
+   online all of this is off (the stock look, the user's "smoke as stock"). */
+#define ETL_SMOKE_CELL      160.f   // the shadow grid's cell, world units
+#define ETL_SMOKE_SLOTS     1024    // its hash (a power of two)
+#define ETL_SMOKE_CARDS     2048    // the most puffs looked at a frame
+#define ETL_SMOKE_COVER     0.5f    // how much of its square a puff's picture covers, on average
+#define ETL_SMOKE_RADIUS    0.35f   // ... and the radius of its round body, of the square's side
+
+typedef struct {
+    int     key[3];
+    bool    used;
+    float   mass, pos[3], spread;   // optical mass; mass x place, mass x (place^2 + puff radius^2), places from the cell's middle
+} etl_smoke_cell_t;
+
+static cvar_t *etl_smoke_cv, *etl_smoke_ref_cv, *etl_smoke_density_cv;
+
+static inline float etl_clampf(float v, float lo, float hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+// the optical depth along the half line from p the way d (unit) through the frame's spheres
+static float etl_smoke_tau(const refdef_t *fd, const vec3_t p, const vec3_t d)
+{
+    float tau = 0.f;
+    for (int k = 0; k < fd->num_q3_smoke; k++) {
+        const float *s = fd->q3_smoke[k];
+        vec3_t c;
+        VectorSubtract(s, p, c);
+        const float b = DotProduct(c, d), d2 = DotProduct(c, c) - b * b, r2 = s[3] * s[3];
+        if (d2 >= r2)
+            continue;
+        const float h2 = r2 - d2, h = sqrtf(h2), s0 = max(-h, -b);
+        if (s0 >= h)
+            continue;
+        // the integral of 1 - (d^2 + s^2) / r^2 from s0 to h: (h^2 s - s^3 / 3) / r^2
+        tau += fd->q3_smoke_sigma[k] * ((2.f / 3.f) * h2 * h - h2 * s0 + s0 * s0 * s0 / 3.f) / r2;
+    }
+    return tau;
+}
+
+static void etl_smoke_light(void)
+{
+    refdef_t *fd = &cl.refdef;
+    static etl_smoke_cell_t cells[ETL_SMOKE_SLOTS];
+    static struct { int quad; vec3_t c; float m; } cards[ETL_SMOKE_CARDS];
+    static unsigned shown;
+
+    fd->num_q3_smoke = 0;
+    if (!etl_smoke_cv)
+        etl_smoke_cv = Cvar_FindVar("pt_q3_smoke_light");
+    if (!etl_smoke_ref_cv)
+        etl_smoke_ref_cv = Cvar_FindVar("pt_q3_smoke_light_ref");
+    if (!etl_smoke_density_cv)
+        etl_smoke_density_cv = Cvar_FindVar("pt_q3_smoke_density");
+    if (!etl_smoke_cv || etl_smoke_cv->value <= 0.f || Cmd_FairLocked() || !etl.num_quads)
+        return;
+    const uint64_t t0 = Sys_Microseconds();
+    const float density = etl_smoke_density_cv ? max(etl_smoke_density_cv->value, 0.f) : 1.f;
+    const float ref = etl_smoke_ref_cv && etl_smoke_ref_cv->value > 0.01f ? etl_smoke_ref_cv->value : 0.6f;
+
+    // the puffs, spread over the grid's cells
+    memset(cells, 0, sizeof(cells));
+    int num_cards = 0, num_cells = 0;
+    for (int i = 0; i < etl.num_quads && num_cards < ETL_SMOKE_CARDS; i++) {
+        const int fx = etl_quad_fx[i];
+        const r_quad_t *q = &etl_quads[i];
+        if (fx < 0 || fx >= etl.numfx || !etl.fx[fx].smoke || (q->flags & R_QUAD_STAGE))
+            continue;
+        const bool lit = q->blend == DECAL_BLEND && (q->flags & R_QUAD_COLOR);
+        if (!lit && !(q->blend == DECAL_DARKEN && etl.fx[fx].black))
+            continue;
+        vec3_t c = { 0, 0, 0 }, e1, e2;
+        for (int k = 0; k < 4; k++)
+            VectorAdd(c, q->corner[k], c);
+        VectorScale(c, 0.25f, c);
+        VectorSubtract(q->corner[1], q->corner[0], e1);
+        VectorSubtract(q->corner[2], q->corner[1], e2);
+        const float r = ETL_SMOKE_RADIUS * 0.5f * (VectorLength(e1) + VectorLength(e2));
+        const float a = etl_clampf(q->alpha * ETL_SMOKE_COVER * density, 0.f, 0.95f);
+        if (r < 1.f || a <= 0.002f)
+            continue;
+        // its optical depth through the middle, as a ball of it: the volume's sum of it
+        const float m = -logf(1.f - a) * (2.f / 3.f) * (float)M_PI * r * r;
+        cards[num_cards].quad = lit ? i : -1;
+        VectorCopy(c, cards[num_cards].c);
+        cards[num_cards].m = m;
+        num_cards++;
+        float g[3], f[3];
+        int g0[3];
+        for (int k = 0; k < 3; k++) {
+            g[k] = c[k] / ETL_SMOKE_CELL - 0.5f;
+            g0[k] = (int)floorf(g[k]);
+            f[k] = g[k] - g0[k];
+        }
+        for (int n = 0; n < 8; n++) {
+            int key[3];
+            float w = 1.f;
+            for (int k = 0; k < 3; k++) {
+                key[k] = g0[k] + ((n >> k) & 1);
+                w *= ((n >> k) & 1) ? f[k] : 1.f - f[k];
+            }
+            if (w <= 1e-4f)
+                continue;
+            unsigned h = ((unsigned)key[0] * 73856093u ^ (unsigned)key[1] * 19349663u ^ (unsigned)key[2] * 83492791u) & (ETL_SMOKE_SLOTS - 1);
+            int tries = 0;
+            while (cells[h].used && (cells[h].key[0] != key[0] || cells[h].key[1] != key[1] || cells[h].key[2] != key[2]) && tries < ETL_SMOKE_SLOTS) {
+                h = (h + 1) & (ETL_SMOKE_SLOTS - 1);
+                tries++;
+            }
+            if (tries >= ETL_SMOKE_SLOTS)
+                continue;
+            etl_smoke_cell_t *cell = &cells[h];
+            if (!cell->used) {
+                cell->used = true;
+                VectorCopy(key, cell->key);
+                num_cells++;
+            }
+            // (places from the cell's middle: world coordinates squared lose the spread in a float)
+            vec3_t rel;
+            for (int k = 0; k < 3; k++)
+                rel[k] = c[k] - (key[k] + 0.5f) * ETL_SMOKE_CELL;
+            const float wm = w * m;
+            cell->mass += wm;
+            VectorMA(cell->pos, wm, rel, cell->pos);
+            cell->spread += wm * (DotProduct(rel, rel) + r * r);
+        }
+    }
+    if (!num_cards)
+        return;
+
+    // the heaviest cells, as soft balls of the same mass
+    float total = 0.f;
+    vec3_t mid = { 0, 0, 0 };
+    for (int k = 0; k < MAX_Q3_SMOKE; k++) {
+        int best = -1;
+        for (int h = 0; h < ETL_SMOKE_SLOTS; h++)
+            if (cells[h].used && cells[h].mass > 0.f && (best < 0 || cells[h].mass > cells[best].mass))
+                best = h;
+        if (best < 0)
+            break;
+        etl_smoke_cell_t *cell = &cells[best];
+        vec3_t rel, at;
+        VectorScale(cell->pos, 1.f / cell->mass, rel);
+        for (int i = 0; i < 3; i++)
+            at[i] = rel[i] + (cell->key[i] + 0.5f) * ETL_SMOKE_CELL;
+        // as wide as its puffs are spread round it (their places' and their own size's), at least most of a cell
+        const float var = max(cell->spread / cell->mass - DotProduct(rel, rel), 0.f);
+        const float R = etl_clampf(sqrtf(var), 0.75f * ETL_SMOKE_CELL, 2.5f * ETL_SMOKE_CELL);
+        float *s = fd->q3_smoke[fd->num_q3_smoke];
+        VectorCopy(at, s);
+        s[3] = R;
+        // the volume's sum of 1 - (d/R)^2 is 8 pi R^3 / 15
+        fd->q3_smoke_sigma[fd->num_q3_smoke] = cell->mass / ((8.f / 15.f) * (float)M_PI * R * R * R);
+        fd->num_q3_smoke++;
+        total += cell->mass;
+        VectorMA(mid, cell->mass, at, mid);
+        cell->mass = 0.f;   // taken
+    }
+    // the box round them all, for the renderer's first test
+    VectorScale(mid, 1.f / max(total, 1e-6f), mid);
+    float reach = 0.f;
+    for (int k = 0; k < fd->num_q3_smoke; k++)
+        reach = max(reach, Distance(mid, fd->q3_smoke[k]) + fd->q3_smoke[k][3]);
+    VectorCopy(mid, fd->q3_smoke_bound);
+    fd->q3_smoke_bound[3] = reach;
+
+    /* each lit puff's light: the grid's, its ambient through the smoke round it (up, and four ways
+       half up), its directed part over a ball's lit half - in the tint's low byte as the whole over
+       pt_q3_smoke_light_ref (5 bits: 2^((n - 16) / 6), 0.16 to 3.2) and the directed share of it
+       (3 bits: n / 7), which the renderer dims point by point on the card by the smoke between it and
+       the way that light comes (path_tracer_hit_shaders.h): a puff's sunward edge lighter than its far
+       one. That way is the frame's one (q3_smoke_way): the puffs' grid ways weighted by their directed
+       light - the sun's out of doors */
+    static const vec3_t round_ways[5] = {
+        { 0, 0, 1 }, { 0.7071f, 0, 0.7071f }, { -0.7071f, 0, 0.7071f }, { 0, 0.7071f, 0.7071f }, { 0, -0.7071f, 0.7071f }
+    };
+    float sum_f = 0.f, sum_k = 0.f, min_f = 1e9f, max_f = 0.f;
+    int num_lit = 0;
+    vec3_t way_sum = { 0, 0, 0 };
+    for (int n = 0; n < num_cards; n++) {
+        if (cards[n].quad < 0)
+            continue;
+        r_quad_t *q = &etl_quads[cards[n].quad];
+        vec3_t amb, dir, way;
+        if (!etl_grid_light(cards[n].c, amb, dir, way)) {
+            VectorSet(amb, 255.f, 255.f, 255.f);
+            VectorClear(dir);
+        }
+        float around = 0.f;
+        for (int k = 0; k < 5; k++) {
+            // straight and scattered on (vkpt global_ubo.h q3_smoke_scattered)
+            const float tau = etl_smoke_tau(fd, cards[n].c, round_ways[k]);
+            around += 0.5f * expf(-tau) + 0.5f * expf(-0.15f * tau);
+        }
+        around *= 0.2f;
+        // as the game lights a model (r_ambientScale 0.5), the directed light over a ball's lit half
+        const float amb_part = max(amb[0], max(amb[1], amb[2])) * 0.5f / 255.f * around;
+        const float dir_part = 0.6f * max(dir[0], max(dir[1], dir[2])) / 255.f;
+        const float light = amb_part + dir_part;
+        const float f = etl_clampf(min(light, 1.5f) / ref, 0.16f, 3.17f);
+        const float k = light > 1e-4f ? dir_part / light : 0.f;
+        const int hi = max(0, min((int)floorf(16.f + 6.f * log2f(f) + 0.5f), 30));
+        const int lo = max(0, min((int)floorf(k * 7.f + 0.5f), 7));
+        q->rgba = (q->rgba & ~0xffu) | (uint32_t)max((hi << 3) | lo, 1);
+        VectorMA(way_sum, dir_part, way, way_sum);
+        sum_f += f;
+        sum_k += k;
+        min_f = min(min_f, f);
+        max_f = max(max_f, f);
+        num_lit++;
+    }
+    if (VectorNormalize(way_sum) <= 0.f)
+        VectorSet(way_sum, 0.f, 0.f, 1.f);
+    VectorCopy(way_sum, fd->q3_smoke_way);
+    if (etl_show->integer > 1 && cls.realtime - shown >= 1000) {
+        shown = cls.realtime;
+        Com_Printf("ET: smoke light: %d puffs (%d lit: x%.2f mean, %.2f..%.2f, directed %.2f, way %.2f %.2f %.2f), %d cells, %d balls, "
+                   "%.0f units round %.0f %.0f %.0f, %.2f ms\n",
+                   num_cards, num_lit, num_lit ? sum_f / num_lit : 0.f, num_lit ? min_f : 0.f, max_f, num_lit ? sum_k / num_lit : 0.f,
+                   way_sum[0], way_sum[1], way_sum[2], num_cells, fd->num_q3_smoke, reach, mid[0], mid[1], mid[2],
+                   (Sys_Microseconds() - t0) / 1000.0);
+    }
+}
+
 void CL_ETL_FixRefdef(void)
 {
     if (!CL_ETL_Active() || !etl.have_view)
@@ -7669,6 +7935,7 @@ void CL_ETL_FixRefdef(void)
         etl_gl_order();
         cl.refdef.num_quads = etl.num_quads;
         cl.refdef.quads = etl_quads;
+        etl_smoke_light();
     }
 }
 

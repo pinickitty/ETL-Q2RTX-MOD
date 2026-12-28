@@ -840,6 +840,18 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 				most_t = 1.0;
 			}
 		}
+		/* ... UNDER ENEMY TERRITORY'S SMOKE, LESS OF ITS SUN (plan 11.3, pt_q3_smoke_light, offline;
+		   client etl.c VOLUMETRIC SMOKE): the bake has the sun's light in it, and the smoke between a
+		   surface and the sun takes its share of that away - pt_q3_smoke_shadow x the open sky's share
+		   of this place's light x how squarely it faces the sun - as it dims the traced sun
+		   (get_sunlight). A soft shadow under the cloud; none where no smoke is (online: never). */
+		if (global_ubo.q3_smoke_info.x > 0.0 && global_ubo.q3_smoke_info.y > 0.0 && global_ubo.sun_visible != 0)
+		{
+			const float sun_facing = smoothstep(0.0, 0.25, dot(normal, global_ubo.sun_direction));
+			const float sun_share = clamp(global_ubo.q3_smoke_info.y * day_open * sun_facing, 0.0, 1.0);
+			if (sun_share > 0.0)
+				least *= 1.0 - sun_share * (1.0 - q3_smoke_transmittance(at - normal * (fill_in - 1.0), global_ubo.sun_direction));
+		}
 		// (with no trace the light is the larger of the two, and the most is the most)
 		{
 			const vec3 span_none = max(amb, least);

@@ -799,6 +799,9 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 
 			case SBTO_SPRITE: // sprites
 				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT);
+				// (plan 11.3, pt_q3_smoke_soft) a lit puff fading out in front of what is behind it
+				if (pt_sprite_soft > 0.0 && transparent.a > 0.0)
+					transparent *= clamp((ray.t_max - hitT) / pt_sprite_soft, 0.0, 1.0);
 				// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
 				if (transparent.a < -2.5)
 				{
@@ -2666,6 +2669,9 @@ get_sunlight(
 
 	// the sky's clouds passing between it and the sun (q3_sky.glsl)
 	radiance *= q3_cloud_shadow(position);
+	// ... and Enemy Territory's smoke (pt_q3_smoke_light, offline; global_ubo.h)
+	if (Q3_SHADERS && global_ubo.q3_smoke_info.x > 0.0)
+		radiance *= q3_smoke_transmittance(position, direction);
 
 #ifdef ENABLE_SHADOW_CAUSTICS
 	if (enable_caustics)

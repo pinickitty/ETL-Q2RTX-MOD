@@ -38,6 +38,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define MAX_PARTICLES   1000000
 #define MAX_LIGHTSTYLES 256
 #define MAX_Q3_LIGHTNING 4      // refdef_t.q3_lightning (vkpt global_ubo.h q3_lightning has room for as many)
+#define MAX_Q3_SMOKE 48         // refdef_t.q3_smoke (vkpt shader/constants.h: the same; a multiple of 4)
 
 // An IMAGE's path - image_t names and a material's texture_* files. Longer
 // than MAX_QPATH (63 characters) because a .mat can name a loose file anywhere,
@@ -791,6 +792,16 @@ typedef struct refdef_s {
     // (vkpt q3_compose.glsl THE GAME'S LIGHTNING). 0: none.
     int                 num_q3_lightning;
     vec4_t              q3_lightning[MAX_Q3_LIGHTNING * 2];
+
+    // [Q2RTX] Enemy Territory's smoke as balls that hide the sun (client etl.c
+    // VOLUMETRIC SMOKE, pt_q3_smoke_light; offline only): each its middle and
+    // radius R, its density 1 - (d/R)^2 x sigma per unit, and a ball round them
+    // all. 0: none (vkpt global_ubo.h q3_smoke_transmittance).
+    int                 num_q3_smoke;
+    vec4_t              q3_smoke[MAX_Q3_SMOKE];
+    float               q3_smoke_sigma[MAX_Q3_SMOKE];
+    vec4_t              q3_smoke_bound;
+    vec3_t              q3_smoke_way;   // the way the puffs' directed light comes from (unit)
 
     // [Q2RTX] it rains on the world now (client etl.c: Enemy Territory's weather,
     // ete_scene_t.weather): 0 dry, 1 rain. The RTX renderers wet the surfaces open

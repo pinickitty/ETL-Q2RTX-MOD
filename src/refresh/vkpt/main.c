@@ -9535,6 +9535,20 @@ vkpt_prepare_frame(refdef_t *fd, int waterLevel, vkpt_frame_prep_t *prep)
 	memset(ubo->q3_lightning, 0, sizeof(ubo->q3_lightning));
 	memcpy(ubo->q3_lightning, fd->q3_lightning, sizeof(ubo->q3_lightning[0])
 	       * min(2 * max(fd->num_q3_lightning, 0), min(2 * MAX_Q3_LIGHTNING, (int)(sizeof(ubo->q3_lightning) / sizeof(ubo->q3_lightning[0])))));
+	/* ET's smoke as balls that hide the sun (refdef_t.q3_smoke: client etl.c VOLUMETRIC SMOKE,
+	   pt_q3_smoke_light; global_ubo.h q3_smoke_transmittance), none unless it sent them */
+	{
+		const int n = cvar_pt_q3_smoke_light->value > 0.f ? max(0, min(fd->num_q3_smoke, MAX_Q3_SMOKE)) : 0;
+		memset(ubo->q3_smoke_sigma, 0, sizeof(ubo->q3_smoke_sigma));
+		Vector4Set(ubo->q3_smoke_info, (float)n, n ? max(cvar_pt_q3_smoke_shadow->value, 0.f) : 0.f, 0.f, 0.f);
+		Vector4Copy(fd->q3_smoke_bound, ubo->q3_smoke_bound);
+		Vector4Set(ubo->q3_smoke_way, fd->q3_smoke_way[0], fd->q3_smoke_way[1], fd->q3_smoke_way[2], 0.f);
+		for (int i = 0; i < n; i++)
+		{
+			Vector4Copy(fd->q3_smoke[i], ubo->q3_smoke[i]);
+			ubo->q3_smoke_sigma[i >> 2][i & 3] = fd->q3_smoke_sigma[i];
+		}
+	}
 	vkpt_bloom_update(ubo, frame_time, ubo->medium != MEDIUM_NONE, qvk.frame_menu_mode, qvk.frame_ui_blur);
 	vkpt_motion_blur_update(frame_time);
 

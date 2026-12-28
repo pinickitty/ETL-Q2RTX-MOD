@@ -80,6 +80,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define THIN_TILES_X 16
 #define THIN_TILES_Y 9
 #define MAX_THIN_TILE_REFS 4096
+// VOLUMETRIC SMOKE (plan 11.3, pt_q3_smoke_light; global_ubo.h q3_smoke): the smoke balls that hide the
+// sun, the client's heaviest cells of ET's puffs (client etl.c; inc/refresh/refresh.h has the same number)
+#ifndef MAX_Q3_SMOKE
+#define MAX_Q3_SMOKE 48
+#endif
 
 /* QUAKE III CODE, COMPILED IN OR OUT (spec_q3, global_ubo.h). The specialization
    constant every shader with Quake III code reads; the C side passes it with this
