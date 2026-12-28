@@ -94,6 +94,21 @@ float wet_encode_metallic(float metallic, float code)
 	return float(c) / 255.0;
 }
 
+/* A HAND-TUNED SURFACE IN THE METALLIC (pt_q3_tuned_shine, offline; material.c
+   tuned_shine): bit 2 of a non-metal's stored metallic (4 of 255), beside the
+   wet code, says the shine limit is pt_q3_tuned_shine's, not the map's
+   (q3_compose.glsl q3_shine_cap). Written on EVERY surface stored while
+   pt_q3_tuned_shine is above 0, so any other reads 0; never online (vkpt main.c). */
+float tuned_encode_metallic(float metallic, uint material_id)
+{
+	if (global_ubo.pt_q3_tuned_shine <= 0.0 || metallic >= 0.5)
+		return metallic;
+	uint c = uint(round(clamp(metallic, 0.0, 1.0) * 255.0)) & ~Q3_TUNED_SHINE_METALLIC_BIT;
+	if ((light_buffer.material_table[(material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS + 13] & MATERIAL_W13_TUNED_SHINE) != 0u)
+		c |= Q3_TUNED_SHINE_METALLIC_BIT;
+	return float(c) / 255.0;
+}
+
 /* Make the surface wet. Returns its code for wet_encode_metallic (0..3).
    footprint: the pixel's size on the surface, world units (puddle edges
    widen with it so far puddles do not alias); debug_color (pt_wet_debug 1):

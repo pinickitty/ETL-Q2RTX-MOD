@@ -1,0 +1,137 @@
+# etl_adlernest: hand-tuned materials (plan 11.6). Made by tools/et/et_tuned_materials.py, do not edit:
+# change its TUNED table and run it again. Offline only (pt_q3_tuned_shine).
+
+# steel trim
+textures/battery_wall/metal_trim1:
+	texture_normals pbr/battery_wall/metal_trim1_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# sealed bunker concrete floor (adlernest)
+textures/bunker_sd/concrete_c07bcmp_sand:
+	texture_normals pbr/bunker_sd/concrete_c07bcmp_sand_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.45
+	specular_factor 0.4
+	tuned_shine 1
+
+# steel girders
+textures/bunker_sd/girder03:
+	texture_normals pbr/bunker_sd/girder03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# indoor stone floor (goldrush)
+textures/egypt_floor_sd/afloor_m02:
+	texture_normals pbr/egypt_floor_sd/afloor_m02_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.5
+	tuned_shine 1
+
+# steel sheet (radar)
+textures/metal_misc/ametal_m03:
+	texture_normals pbr/metal_misc/ametal_m03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# diamond plate
+textures/metal_misc/diamond_m03:
+	texture_normals pbr/metal_misc/diamond_m03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.28
+	specular_factor 0.7
+	tuned_shine 1
+
+# diamond plate floor
+textures/metal_misc/diamond_m_01:
+	texture_normals pbr/metal_misc/diamond_m_01_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.28
+	specular_factor 0.7
+	tuned_shine 1
+
+# painted steel door
+textures/miltary_door/mdoor_m01:
+	texture_normals pbr/miltary_door/mdoor_m01_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.55
+	tuned_shine 1
+
+# concrete floor and yard (bergen, radar)
+textures/miltary_wall/concrete_c07bcmp:
+	texture_normals pbr/miltary_wall/concrete_c07bcmp_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.5
+	specular_factor 0.35
+	tuned_shine 1
+
+# painted steel tug (adlernest)
+textures/railgun_props/tug_side:
+	texture_normals pbr/railgun_props/tug_side_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.55
+	tuned_shine 1
+
+# steel pipes and tanks (supply)
+textures/swf/metal_m01:
+	texture_normals pbr/swf/metal_m01_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# plank floor and beams (radar, adlernest)
+textures/wood/wood_m02:
+	texture_normals pbr/wood/wood_m02_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.5
+	tuned_shine 1
+
+# plank floor and ceiling (adlernest, supply, warbell)
+textures/wood/wood_m08:
+	texture_normals pbr/wood/wood_m08_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.32
+	specular_factor 0.6
+	tuned_shine 1
+
+# painted metal floor panel (adlernest)
+textures/xlab_props/xpanel_c02dm:
+	texture_normals pbr/xlab_props/xpanel_c02dm_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.3
+	specular_factor 0.6
+	tuned_shine 1
+
+# steel wall plate
+textures/xlab_wall/xmetal_c03:
+	texture_normals pbr/xlab_wall/xmetal_c03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1

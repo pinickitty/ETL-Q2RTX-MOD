@@ -1,0 +1,29 @@
+# oasis: hand-tuned materials (plan 11.6). Made by tools/et/et_tuned_materials.py, do not edit:
+# change its TUNED table and run it again. Offline only (pt_q3_tuned_shine).
+
+# indoor stone floor (goldrush)
+textures/desert_sd/floor_inside_1:
+	texture_normals pbr/desert_sd/floor_inside_1_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.5
+	tuned_shine 1
+
+# steel sheet (radar)
+textures/metal_misc/ametal_m03:
+	texture_normals pbr/metal_misc/ametal_m03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# steel wall plate
+textures/xlab_wall/xmetal_c03:
+	texture_normals pbr/xlab_wall/xmetal_c03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1

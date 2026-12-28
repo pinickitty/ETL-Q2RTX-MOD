@@ -1,0 +1,83 @@
+# etl_warbell: hand-tuned materials (plan 11.6). Made by tools/et/et_tuned_materials.py, do not edit:
+# change its TUNED table and run it again. Offline only (pt_q3_tuned_shine).
+
+# steel trim
+textures/battery_wall/metal_trim1:
+	texture_normals pbr/battery_wall/metal_trim1_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# steel girders
+textures/bunker_sd/girder03:
+	texture_normals pbr/bunker_sd/girder03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# worn stone floor tiles, foot-polished
+textures/castle_floor/floor_c04c:
+	texture_normals pbr/castle_floor/floor_c04c_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.5
+	tuned_shine 1
+
+# plank floor (supply, radar, warbell)
+textures/castle_wood/cwood_mo2s1:
+	texture_normals pbr/castle_wood/cwood_mo2s1_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.32
+	specular_factor 0.6
+	tuned_shine 1
+
+# steel sheet (radar)
+textures/metal_misc/ametal_m03:
+	texture_normals pbr/metal_misc/ametal_m03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1
+
+# painted steel door
+textures/miltary_door/mdoor_m01:
+	texture_normals pbr/miltary_door/mdoor_m01_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.38
+	specular_factor 0.55
+	tuned_shine 1
+
+# plank floor and beams (radar, adlernest)
+textures/wood/wood_m02:
+	texture_normals pbr/wood/wood_m02_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.5
+	tuned_shine 1
+
+# plank floor and ceiling (adlernest, supply, warbell)
+textures/wood/wood_m08:
+	texture_normals pbr/wood/wood_m08_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.32
+	specular_factor 0.6
+	tuned_shine 1
+
+# steel wall plate
+textures/xlab_wall/xmetal_c03:
+	texture_normals pbr/xlab_wall/xmetal_c03_n.png
+	metalness_factor 0
+	texture_roughness 0
+	roughness_override 0.35
+	specular_factor 0.6
+	tuned_shine 1

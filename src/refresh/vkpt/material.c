@@ -607,6 +607,7 @@ enum AttributeIndex
 	MAT_EMISSIVE_SCALE,
 	MAT_TINT,
 	MAT_SPLIT_FACES,
+	MAT_TUNED_SHINE,
 };
 enum AttributeType { ATTR_BOOL, ATTR_FLOAT, ATTR_STRING, ATTR_INT };
 
@@ -681,6 +682,10 @@ static struct MaterialAttribute {
 	// "doom3/models/mapobjects/lamps/desklamp.lwo:0-1,5". Live: the models
 	// named are made again (vkpt_d3_models_resplit).
 	{MAT_SPLIT_FACES, "split_faces", ATTR_STRING},
+	// a hand-tuned surface (plan 11.6, baseq2/maps/et/<map>.mat): offline its shine
+	// may reach pt_q3_tuned_shine of its own light instead of the map's shine limit
+	// (global_ubo.h HAND-TUNED SURFACES SHINE, OFFLINE). Live.
+	{MAT_TUNED_SHINE, "tuned_shine", ATTR_BOOL},
 };
 
 static int c_NumAttributes = sizeof(c_Attributes) / sizeof(struct MaterialAttribute);
@@ -1056,6 +1061,8 @@ static int set_material_attribute(pbr_material_t* mat, const char* attribute, co
 	case MAT_DISPLACE_CLAMP: mat->displace_clamp = bvalue; break;
 	// glass only where the base texture is see-through - see material.h
 	case MAT_ALPHA_GLASS: mat->alpha_glass = bvalue; break;
+	// a hand-tuned surface's shine, offline - see material.h
+	case MAT_TUNED_SHINE: mat->tuned_shine = bvalue; break;
 	// light inside this glass bent by the mesh normals - see material.h
 	case MAT_CAUSTIC: mat->glass_caustic = max(0.f, min(fvalue, 15.f)); break;
 	// that light thrown in moving water ripples - see material.h
@@ -1544,6 +1551,8 @@ static void save_materials(const char* file_name, bool save_all, bool force)
 
 		if (mat->alpha_glass && MAT_SPECIFIED(mat, MAT_ALPHA_GLASS))
 			FS_FPrintf(file, "\talpha_glass 1\n");
+		if (mat->tuned_shine)
+			FS_FPrintf(file, "\ttuned_shine 1\n");
 
 		if (mat->glass_caustic > 0.f)
 			FS_FPrintf(file, "\tcaustic %f\n", mat->glass_caustic);
@@ -1779,6 +1788,7 @@ static bool format_attribute_value(const pbr_material_t* mat, enum AttributeInde
 	case MAT_SYNTH_EMISSIVE:     INT_VALUE(mat->synth_emissive ? 1 : 0);
 	case MAT_DISPLACE_CLAMP:     INT_VALUE(mat->displace_clamp ? 1 : 0);
 	case MAT_ALPHA_GLASS:        INT_VALUE(mat->alpha_glass ? 1 : 0);
+	case MAT_TUNED_SHINE:        INT_VALUE(mat->tuned_shine ? 1 : 0);
 	case MAT_IS_LIGHT:           INT_VALUE((mat->flags & MATERIAL_FLAG_LIGHT) ? 1 : 0);
 	case MAT_CURVED_WATER:       INT_VALUE((mat->flags & MATERIAL_FLAG_CURVED_WATER) ? 1 : 0);
 	case MAT_DOUBLE_SIDED:       INT_VALUE((mat->flags & MATERIAL_FLAG_DOUBLE_SIDED) ? 1 : 0);
@@ -2539,9 +2549,38 @@ static int save_to_source_files(void)
 #define ET_MATERIAL_FILE "et.mat"     // sorts before maps/: the map's own entry wins
 
 
+/* HAND-TUNED ONLINE (plan 11.6): an entry of the map's own .mat that says
+   "tuned_shine 1" (baseq2/maps/et/<map>.mat, tools/et/et_tuned_materials.py) is
+   left out while the fair lock is on, so online the surface is the pack's, as
+   for every other player - its polished roughness could show more in a floor
+   than stock does, even under the map's shine limit. Offline it is read. */
+static bool map_materials_locked;
+
+static uint32_t drop_tuned_online(pbr_material_t* first, uint32_t count)
+{
+	if (!map_materials_locked)
+		return count;
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < count; i++)
+	{
+		if (first[i].tuned_shine)
+			continue;
+		if (kept != i)
+			memcpy(first + kept, first + i, sizeof(pbr_material_t));
+		kept++;
+	}
+	if (kept < count)
+	{
+		memset(first + kept, 0, sizeof(pbr_material_t) * (count - kept));
+		Com_DPrintf("%u hand-tuned materials left out online\n", count - kept);
+	}
+	return kept;
+}
+
 static uint32_t load_map_materials(const char* file_name)
 {
 	uint32_t count = 0;
+	map_materials_locked = Cmd_FairLocked();
 	if (FS_ETMode())
 	{
 		loading_pack = true;
@@ -2553,6 +2592,7 @@ static uint32_t load_map_materials(const char* file_name)
 	if (count < MAX_PBR_MATERIALS)
 	{
 		uint32_t own = load_material_file(file_name, r_map_materials + count, MAX_PBR_MATERIALS - count);
+		own = drop_tuned_online(r_map_materials + count, own);
 		if (own > 0)
 			Com_Printf("Loaded %d materials from %s\n", own, file_name);
 		count += own;
@@ -3041,7 +3081,10 @@ void MAT_ChangeMap(const char* map_name)
 	   re-created every wall material from disk and threw that very edit away,
 	   so 'mat is_light 1' appeared to do nothing. Re-reading the files on
 	   request is 'mat reload', which reloads them itself. */
-	if (map_name && current_map_name[0] && !Q_stricmp(map_name, current_map_name))
+	/* (... unless the fair lock came on or went off since: online the hand-tuned
+	   entries are left out, load_map_materials) */
+	if (map_name && current_map_name[0] && !Q_stricmp(map_name, current_map_name)
+		&& map_materials_locked == Cmd_FairLocked())
 	{
 		same_map_reload = true;     // MAT_KeepD3Remaps
 		return;
@@ -3636,6 +3679,7 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	INHERIT(MAT_DISPLACE_OUT, displace_out);
 	INHERIT(MAT_DISPLACE_CLAMP, displace_clamp);
 	INHERIT(MAT_ALPHA_GLASS, alpha_glass);
+	INHERIT(MAT_TUNED_SHINE, tuned_shine);
 	INHERIT(MAT_CAUSTIC, glass_caustic);
 	INHERIT(MAT_CAUSTIC_RIPPLE, caustic_ripple);
 	INHERIT(MAT_STAINED_GLASS, stained_glass);
@@ -7394,6 +7438,8 @@ void MAT_Print(pbr_material_t const * mat)
 		print_field("    curved_water 1\n");
 	if (mat->flags & MATERIAL_FLAG_DOUBLE_SIDED)
 		print_field("    double_sided 1\n");
+	if (mat->tuned_shine)
+		print_field("    tuned_shine 1   (hand-tuned: offline its shine may reach pt_q3_tuned_shine of its light)\n");
 	const char * kind = getMaterialKindName(mat->flags);
 	// "kind GLASSCAUSTIC" / "kind ALPHA_GLASS" have no kind of their own (the
 	// kind field is full): GLASS plus a switch, which is what this line shows

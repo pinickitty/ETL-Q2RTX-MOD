@@ -3212,6 +3212,9 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// bit 23: water the compiler lit what is under it through (light_filter)
 		if (material->light_filter)
 			mat_data[13] |= MATERIAL_W13_LIGHTFILTER;
+		// bit 24: a hand-tuned surface's shine, offline (tuned_shine, pt_q3_tuned_shine)
+		if (material->tuned_shine)
+			mat_data[13] |= MATERIAL_W13_TUNED_SHINE;
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 

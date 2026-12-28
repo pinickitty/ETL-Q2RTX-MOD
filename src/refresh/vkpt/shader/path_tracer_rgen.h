@@ -2165,9 +2165,15 @@ get_polygon_light_mis_weight(float roughness, vec3 N, vec3 V, vec3 L, uint clust
    metallic the surface was made with, worked back from its albedo and
    reflectivity (get_reflectivity), over a half keeps it all, as the shine's
    own limit (q3_compose.glsl q3_shine_cap). Returns the share kept, 1 = all. */
+/* ... not a hand-tuned surface's (pt_q3_tuned_shine, offline): direct_lighting.rgen
+   sets this from the first surface's stored metallic before lighting it */
+bool q3_cast_shine_tuned = false;
+
 float q3_cast_shine(int light_index, vec3 albedo, vec3 base_reflectivity)
 {
 	if (global_ubo.pt_q3_surfacelight_no_shine <= 0.0 || light_index < 0 || light_index >= MAX_LIGHT_POLYS)
+		return 1.0;
+	if (q3_cast_shine_tuned)
 		return 1.0;
 	const vec4 p3 = light_buffer.light_polys[light_index * LIGHT_POLY_VEC4S + 3];
 	if (uint(p3.z) != DYNLIGHT_POLYGON || light_buffer.light_polys[light_index * LIGHT_POLY_VEC4S + 4].z < 0.5)

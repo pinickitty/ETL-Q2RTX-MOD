@@ -2140,6 +2140,8 @@ main()
 		}
 		primary_metallic = wet_encode_metallic(primary_metallic, wetness);
 	}
+	// a hand-tuned surface (pt_q3_tuned_shine, offline: wet.glsl tuned_encode_metallic)
+	primary_metallic = tuned_encode_metallic(primary_metallic, material_id);
 
 	// Store the surface parameters into the G-buffer for the indirect lighting shader
 	if(is_camera(material_id))

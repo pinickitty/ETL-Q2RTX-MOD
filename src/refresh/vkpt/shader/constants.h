@@ -425,6 +425,16 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // lightfilter" - water the compiler lit what is under it through (material.c
 // light_filter; path_tracer_rgen.h q3_lightfilter_through, pt_q3_lightfilter)
 #define MATERIAL_W13_LIGHTFILTER     0x00800000
+// bit 24: a hand-tuned surface (material.c tuned_shine, baseq2/maps/et/<map>.mat):
+// offline its shine is held to pt_q3_tuned_shine of its light, not to the map's
+// pt_q3_shine_most (q3_compose.glsl q3_shine_cap)
+#define MATERIAL_W13_TUNED_SHINE     0x01000000
+// ... which the G-buffer carries in bit 2 of a non-metal's stored metallic (4 of
+// 255, beside the wet code's bits 0-1: wet.glsl WET IN THE METALLIC)
+#define Q3_TUNED_SHINE_METALLIC_BIT  4u
+// ... read back: a non-metal's stored metallic with that bit (only while
+// global_ubo.pt_q3_tuned_shine is above 0 - offline - is it ever written)
+#define Q3_TUNED_SHINE_IN(metallic) ((metallic) < 0.5 && (uint(round((metallic) * 255.0)) & Q3_TUNED_SHINE_METALLIC_BIT) != 0u)
 
 // ModelInstance.instance_pad0 (vkpt main.c q3_model_light_instance): this is an
 // Enemy Territory model with the game's own light for it (client etl.c

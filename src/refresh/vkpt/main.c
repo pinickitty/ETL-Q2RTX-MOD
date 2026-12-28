@@ -8145,6 +8145,12 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
 		ubo->pt_thin_floor = 0.f;
 	fill_thin_tubes(fd, ubo);
 
+	// pt_q3_tuned_shine (global_ubo.h HAND-TUNED SURFACES SHINE, OFFLINE): the other
+	// way round - offline only; online the tuned surfaces' shine is held as every other's
+	if (Cmd_FairLocked())
+		ubo->pt_q3_tuned_shine = 0.f;
+	ubo->pt_q3_tuned_shine = min(max(ubo->pt_q3_tuned_shine, 0.f), 1.f);
+
 	// pt_sun_needs_sky (global_ubo.h): 1 is Doom 3 maps only, the ones with no
 	// hull round them; 2 every map
 	ubo->pt_sun_needs_sky = (cvar_pt_sun_needs_sky->integer >= 2

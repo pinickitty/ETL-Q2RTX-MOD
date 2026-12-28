@@ -253,6 +253,8 @@ direct_lighting_restir(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq,
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).xy;
 	float primary_metallic = metal_rough.x;
 	float primary_roughness = metal_rough.y;
+	// (a hand-tuned surface keeps a cast lamp's highlight: q3_cast_shine, pt_q3_tuned_shine)
+	q3_cast_shine_tuned = global_ubo.pt_q3_tuned_shine > 0.0 && Q3_TUNED_SHINE_IN(primary_metallic);
 	uint cluster_idx = texelFetch(TEX_PT_CLUSTER_A, ipos, 0).x;
 	if(cluster_idx == 0xffff) cluster_idx = ~0u; // because the image is uint16
 	float view_depth =  texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x;
@@ -1102,6 +1104,8 @@ direct_lighting(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq, out ve
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).xy;
 	float primary_metallic = metal_rough.x;
 	float primary_roughness = metal_rough.y;
+	// (a hand-tuned surface keeps a cast lamp's highlight: q3_cast_shine, pt_q3_tuned_shine)
+	q3_cast_shine_tuned = global_ubo.pt_q3_tuned_shine > 0.0 && Q3_TUNED_SHINE_IN(primary_metallic);
 	uint cluster_idx = texelFetch(TEX_PT_CLUSTER_A, ipos, 0).x;
 	if(cluster_idx == 0xffff) cluster_idx = ~0u; // because the image is uint16
 

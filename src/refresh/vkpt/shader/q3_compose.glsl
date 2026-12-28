@@ -1152,6 +1152,9 @@ float q3_shine_left(vec3 light_mul, float metallic)
 {
 	if (global_ubo.pt_q3_shine_held <= 0.0 || global_ubo.pt_maxlight <= 0.0)
 		return 1.0;
+	// (a hand-tuned surface's is not dimmed: pt_q3_tuned_shine, offline)
+	if (global_ubo.pt_q3_tuned_shine > 0.0 && Q3_TUNED_SHINE_IN(metallic))
+		return 1.0;
 	float left = clamp(dot(light_mul, vec3(1.0 / 3.0)), 0.0, 1.0);
 	return mix(1.0, left, min(global_ubo.pt_q3_shine_held, 1.0) * clamp(1.0 - metallic, 0.0, 1.0));
 }
@@ -1171,6 +1174,12 @@ float q3_shine_cap(vec3 shine, vec3 lit, float metallic)
 	if (global_ubo.pt_q3_shine_most <= 0.0 || global_ubo.pt_maxlight <= 0.0 || metallic > 0.5)
 		return 1.0;
 	float share = global_ubo.pt_q3_shine_most;
+	/* ... A HAND-TUNED SURFACE'S OWN (pt_q3_tuned_shine, global_ubo.h; offline only:
+	   material.c tuned_shine, in bit 2 of the stored metallic - wet.glsl
+	   tuned_encode_metallic): a polished floor or a steel beam set by hand in
+	   baseq2/maps/et/<map>.mat shows its shine */
+	if (global_ubo.pt_q3_tuned_shine > 0.0 && Q3_TUNED_SHINE_IN(metallic))
+		share = max(share, global_ubo.pt_q3_tuned_shine);
 	/* ... LOOSENED ON A WET SURFACE (pt_wet_shine_most, a puddle pt_wet_puddle_shine;
 	   wet.glsl WET IN THE METALLIC: 0 dry .. 3 a puddle in the stored metallic's two
 	   lowest bits while it rains), so a puddle reflects the sky */

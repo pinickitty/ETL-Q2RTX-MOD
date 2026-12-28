@@ -216,6 +216,10 @@ typedef struct pbr_material_s {
 	// lit what is under it through it, at about a third (word 13 bit 23,
 	// MATERIAL_W13_LIGHTFILTER; pt_q3_lightfilter)
 	bool light_filter;
+	// a hand-tuned surface ("tuned_shine 1" in baseq2/maps/et/<map>.mat, plan 11.6):
+	// offline its shine may reach pt_q3_tuned_shine of its own light instead of the
+	// map's shine limit (word 13 bit 24, MATERIAL_W13_TUNED_SHINE)
+	bool tuned_shine;
 	// a Doom 3 glow its entity colours ("colored": word 13 bit 19,
 	// MATERIAL_W13_D3_COLORED): a model the game draws tints it by its colour now
 	bool d3_colored;

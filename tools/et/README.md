@@ -27,6 +27,7 @@ The repo sits inside a work folder that also holds what is never committed:
 | `reshoot_all.ps1` | all ten cameras on all 16 maps, stock then ours |
 | `build_q2rtx_pdb.bat` | Release build with a .pdb, 4 compile jobs, one project at a time |
 | `et_media_pack.py` | `classify <game folder> <out folder>`: what each surface of the maps and models is made of, and on what evidence; `build`: normal and roughness maps from ET's pictures, packed into `etmain/q2rtx_et_media.pkz` (Step 9; needs numpy and Pillow) |
+| `et_tuned_materials.py` | `<etmain> baseq2/maps/et`: the hand-tuned materials of the maps played most (plan 11.6): polished floors, varnished wood, steel - `baseq2/maps/et/<map>.mat`, entries marked `tuned_shine 1` (offline only, `pt_q3_tuned_shine`) |
 | `et_vision.py` | asks InvokeAI's LLaVA about the surfaces whose names say nothing, for `classify` (optional; needs Pillow) |
 | `et_*.py`, `tga_look.py` | read-only map file checks (lights, sky, sun, lightmaps, entities) |
 
