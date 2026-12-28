@@ -56,6 +56,9 @@ layout(set = 2, binding = 2, std140) uniform UBO {
 	// the screen's gamma the 2D layer goes under (etl_2d_gamma_order, spec_ui_mode 2):
 	// + on the numbers, - on the light, 0 none
 	float layer_gamma;
+	// HDR (spec_tone_mapping_hdr, spec_ui_mode 2): the world's paper white in scRGB
+	// (tm_hdr_paper_white / 80, hdr_display.c vkpt_hdr_paper_white)
+	float layer_hdr_white;
 #endif
 };
 
@@ -90,6 +93,36 @@ numbers_view()
    UI_NUMBERS holds it (alpha k, rgb add). The picture under it is taken back to
    its numbers before the gamma, the 2D applied, the gamma put on again. Where
    no 2D touched the pixel it is left as it is. */
+/* ON AN HDR SCREEN (vid_hdr; 2026-12-28, plan 11.5) the picture under the 2D is
+   scRGB: the SDR picture at paper white (layer_hdr_white) as an SDR monitor shows
+   it (tm_hdr_sdr_gamma, here ui_hdr_gamma: tone_mapping_hdr.glsl), with highlights
+   above. It is taken back to the SDR picture's light, the 2D laid over it exactly
+   as on an SDR screen, and put back at paper white; what a highlight has above
+   SDR white is kept, times the share of the picture the 2D leaves (alpha). So the
+   game's 2D - HUD, menus, coronas, the binoculars' mask - is at the world's white
+   in HDR as in SDR, under the same gamma. */
+vec3
+hdr_sdr_light(vec3 s)   // scRGB / paper white, 0..1 -> the SDR picture's light
+{
+	return ui_hdr_gamma > 0.0 ? srgb_to_linear(pow(s, vec3(1.0 / ui_hdr_gamma))) : s;
+}
+
+vec3
+hdr_sdr_shown(vec3 c)   // the SDR picture's light, 0..1 -> scRGB / paper white
+{
+	return ui_hdr_gamma > 0.0 ? pow(linear_to_srgb(c), vec3(ui_hdr_gamma)) : c;
+}
+
+// R_2D_ADD_NUMBERS: the light that takes `under` to `shown` (the SDR picture's
+// light), for the additive blend - at paper white on an HDR screen
+vec3
+numbers_added(vec3 shown, vec3 under)
+{
+	if (spec_tone_mapping_hdr != 0)
+		return max(hdr_sdr_shown(clamp(shown, vec3(0), vec3(1))) - hdr_sdr_shown(under), vec3(0)) * layer_hdr_white;
+	return max(shown - under, vec3(0));
+}
+
 void
 ui_composite()
 {
@@ -98,12 +131,21 @@ ui_composite()
 		discard;
 	const float g = abs(layer_gamma) > 0.0 ? abs(layer_gamma) : 1.0;
 	vec3 n = vec3(0);
+	vec3 above = vec3(0);   // HDR: the picture above SDR white
 	if (numbers_source >= 0 && l.a > 0.0) {
-		const vec3 under = clamp(numbers_view(), vec3(0), vec3(1));
+		vec3 under = numbers_view();
+		if (spec_tone_mapping_hdr != 0) {
+			const vec3 s = max(under, vec3(0)) / max(layer_hdr_white, 1e-6);
+			above = max(s - 1.0, vec3(0));
+			under = hdr_sdr_light(min(s, vec3(1)));
+		}
+		under = clamp(under, vec3(0), vec3(1));
 		n = layer_gamma < 0.0 ? linear_to_srgb(pow(under, vec3(g))) : pow(linear_to_srgb(under), vec3(g));
 	}
 	n = clamp(n * l.a + l.rgb, vec3(0), vec3(1));
-	const vec3 shown = layer_gamma < 0.0 ? pow(srgb_to_linear(n), vec3(1.0 / g)) : srgb_to_linear(pow(n, vec3(1.0 / g)));
+	vec3 shown = layer_gamma < 0.0 ? pow(srgb_to_linear(n), vec3(1.0 / g)) : srgb_to_linear(pow(n, vec3(1.0 / g)));
+	if (spec_tone_mapping_hdr != 0)
+		shown = (hdr_sdr_shown(clamp(shown, vec3(0), vec3(1))) + above * l.a) * layer_hdr_white;
 	outColor = vec4(shown, 1.0);
 }
 #endif
@@ -264,12 +306,18 @@ main()
 		   numbers plus these, through the additive blend - over a lit wall far
 		   more than the same numbers added as light. Two that overlap each add
 		   to the view as it was, a little less than the game's sum. With no
-		   view to read (HDR, the CRT, frame generation, D3D12) added in light. */
+		   view to read (the CRT, frame generation, D3D12) added in light; on an HDR screen as on SDR (plan 11.5). */
 		if (spec_ui_mode == 0u && (pic_flags & 768u) == 768u) {
 			const vec3 add = clamp(c.rgb * linear_to_srgb(clamp(t.rgb, vec3(0), vec3(1))) * (c.a * t.a), vec3(0), vec3(1));
 #ifndef VKPT_D3D12
-			if (spec_tone_mapping_hdr == 0 && numbers_source >= 0) {
-				const vec3 under = clamp(numbers_view(), vec3(0), vec3(1));
+			if (numbers_source >= 0) {
+				/* on an HDR screen (plan 11.5) the picture under it is taken back to
+				   the SDR picture's light, and what is added put back at paper white;
+				   above SDR white the picture stays as it is (the blend adds) */
+				const vec3 view = numbers_view();
+				const vec3 under = spec_tone_mapping_hdr != 0
+					? hdr_sdr_light(clamp(max(view, vec3(0)) / max(layer_hdr_white, 1e-6), vec3(0), vec3(1)))
+					: clamp(view, vec3(0), vec3(1));
 				/* etl_coronas_gamma (draw.c): GL1 adds them before the screen's gamma
 				   (tr_flares.c, then tr_gamma.c over the whole frame): the numbers
 				   taken back to before it, the halo added, the gamma put on again */
@@ -283,10 +331,10 @@ main()
 						const vec3 before = linear_to_srgb(pow(under, vec3(g)));
 						shown = pow(srgb_to_linear(min(before + add, vec3(1))), vec3(1.0 / g));
 					}
-					outColor = vec4(max(shown - under, vec3(0)), 0.0);
+					outColor = vec4(numbers_added(shown, under), 0.0);
 					return;
 				}
-				outColor = vec4(max(srgb_to_linear(min(linear_to_srgb(under) + add, vec3(1))) - under, vec3(0)), 0.0);
+				outColor = vec4(numbers_added(srgb_to_linear(min(linear_to_srgb(under) + add, vec3(1))), under), 0.0);
 				return;
 			}
 #endif

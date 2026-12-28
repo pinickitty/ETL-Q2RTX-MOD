@@ -116,7 +116,8 @@ typedef struct {
 	float numbers_gamma;
 	// the screen's gamma the 2D layer goes under (etl_2d_gamma_order, below)
 	float layer_gamma;
-	int32_t numbers_pad[1];
+	// HDR: the world's paper white in scRGB, for the layer laid over it (plan 11.5)
+	float layer_hdr_white;
 } StretchPic_UBO_t;
 
 /* The final blit of this frame (note_final_blit): which source, its covered
@@ -160,7 +161,7 @@ static VkPipeline              pipeline_ui_composite;
    [0] over the picture in light, [1] into UI_NUMBERS (etl_2d_gamma_order) - rgb
    times (1 + colour), and the layer's alpha (the share of the picture left)
    times (1 + its grey). Their places in the queue, in order; the queue is drawn
-   in runs between them. None on an HDR screen (dropped there). */
+   in runs between them. On an HDR screen only [1] (plan 11.5). */
 #define MAX_DST_COLOR_PICS 512
 static VkPipeline              pipeline_dst_color[2];
 static int                     dst_color_pics[MAX_DST_COLOR_PICS];
@@ -1181,9 +1182,13 @@ vkpt_draw_create_pipelines()
 
 	/* etl_2d_gamma_order: the 2D into UI_NUMBERS (spec_ui_mode 1) - colour as
 	   premultiplied, its alpha the share of the picture left (ZERO, ONE_MINUS_SRC_ALPHA) -
-	   and UI_NUMBERS laid over the picture (spec_ui_mode 2); SDR only */
+	   and UI_NUMBERS laid over the picture (spec_ui_mode 2). On an HDR screen too
+	   (plan 11.5): the layer is in the SDR picture's numbers either way, and the
+	   composite takes the scRGB picture back to them and its result to scRGB
+	   (stretch_pic.frag ui_composite, spec_tone_mapping_hdr). */
 	{
-		static const uint32_t spec_layer[2] = { 0, 1 }, spec_composite[2] = { 0, 2 };
+		static const uint32_t spec_layer[2] = { 0, 1 };
+		const uint32_t spec_composite[2] = { qvk.surf_is_hdr ? 1 : 0, 2 };
 		static const VkSpecializationMapEntry ui_entries[] = {
 			{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
 			{ .constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
@@ -1214,15 +1219,16 @@ vkpt_draw_create_pipelines()
 
 		/* R_2D_DST_COLOR (etl_2d_stages): GL_DST_COLOR GL_ONE, [0] over the picture,
 		   [1] into UI_NUMBERS (its alpha, the share of the picture left, scaled by
-		   1 + the pic's grey too); SDR only */
-		if (!qvk.surf_is_hdr) {
+		   1 + the pic's grey too); [0] on an SDR screen only (over scRGB light it
+		   would multiply nits), [1] on either (the layer is in numbers) */
+		{
 			static const uint32_t spec_dst[2][3] = { { 0, 0, 1 }, { 0, 1, 1 } };
 			static const VkSpecializationMapEntry dst_entries[] = {
 				{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
 				{ .constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
 				{ .constantID = 2, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 			};
-			for (int i = 0; i < LENGTH(pipeline_dst_color); i++) {
+			for (int i = qvk.surf_is_hdr ? 1 : 0; i < LENGTH(pipeline_dst_color); i++) {
 				VkSpecializationInfo si_dst = { .mapEntryCount = LENGTH(dst_entries), .pMapEntries = dst_entries,
 				                                .dataSize = sizeof(spec_dst[i]), .pData = spec_dst[i] };
 				VkPipelineShaderStageCreateInfo shader_info_dst[] = {
@@ -1340,18 +1346,18 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	/* R_2D_ADD_NUMBERS: the 3D view under the 2D layer, if this frame blitted
 	   exactly one that stretch_pic.frag can read. Frame generation draws the
 	   layer over several blits from one UBO, so it reads none (added in light). */
-	int numbers_source = (draw_numbers_queued && final_blit_count == 1 && !qvk.surf_is_hdr && !crt_enabled())
+	int numbers_source = (draw_numbers_queued && final_blit_count == 1 && !crt_enabled())
 		? final_blit_last_source : -1;
 
-	/* etl_2d_gamma_order: on an SDR screen without the CRT, over one picture the
-	   layer can read (or none: nothing under the 2D), and not over frame generation's
-	   several */
+	/* etl_2d_gamma_order: without the CRT, over one picture the layer can read (or
+	   none: nothing under the 2D), and not over frame generation's several; on an
+	   HDR screen too (plan 11.5, stretch_pic.frag ui_composite) */
 	/* Only the game's own 2D (game_2d_end): Quake II RTX's menu and console are not
 	   Enemy Territory's and were never under its gamma - put there, the ESC menu came
 	   out brighter than it is drawn everywhere else (review_day/fixes/combo). */
 	const int layer_count = min(game_2d_end, num_stretch_pics);
 	const bool ui_layer = cvar_etl_2d_gamma_order && cvar_etl_2d_gamma_order->integer > 0
-		&& layer_count > 0 && pipeline_ui_layer && framebuffer_ui_layer && !qvk.surf_is_hdr && !crt_enabled()
+		&& layer_count > 0 && pipeline_ui_layer && framebuffer_ui_layer && !crt_enabled()
 		&& (final_blit_count == 0 || (final_blit_count == 1 && final_blit_last_source >= 0));
 	if (ui_layer)
 		numbers_source = final_blit_count == 1 ? final_blit_last_source : -1;
@@ -1367,6 +1373,7 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 	ubo->numbers_out_height = (int32_t)qvk.extent_unscaled.height;
 	ubo->numbers_gamma = draw_numbers_gamma();
 	ubo->layer_gamma = draw_layer_gamma();
+	ubo->layer_hdr_white = vkpt_hdr_paper_white() / 80.f;
 	buffer_unmap(ubo_res);
 	ubo = NULL;
 
@@ -1444,11 +1451,13 @@ draw_stretch_pics_into_current_image(VkCommandBuffer cmd_buf, bool keep_queue)
 				pipeline_layout_stretch_pic, 0, LENGTH(desc_sets), desc_sets, 0, 0);
 		vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_ui_composite);
 		vkCmdDraw(cmd_buf, 4, 1, 0, 0);
-		// the engine's own 2D after the game's, over it as always
+		// the engine's own 2D after the game's, over it as always (at ui_hdr_nits on
+		// an HDR screen)
 		if (num_stretch_pics > layer_count) {
-			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_stretch_pic[STRETCH_PIC_SDR]);
+			const VkPipeline plain = pipeline_stretch_pic[qvk.surf_is_hdr ? STRETCH_PIC_HDR : STRETCH_PIC_SDR];
+			vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, plain);
 			draw_stretch_pic_runs(cmd_buf, layer_count, num_stretch_pics - layer_count,
-			                      pipeline_stretch_pic[STRETCH_PIC_SDR], pipeline_dst_color[0]);
+			                      plain, qvk.surf_is_hdr ? VK_NULL_HANDLE : pipeline_dst_color[0]);
 		}
 		vkCmdEndRenderPass(cmd_buf);
 	} else {
@@ -2225,9 +2234,10 @@ void R_DrawTriangle2D_RTX(const float xy[3][2], const float st[3][2], const uint
 		tri.tex_handle |= STRETCH_PIC_FLAG_OPAQUE;
 	tri.depth = 0;
 	/* R_2D_DST_COLOR: drawn with a pipeline of its own (dst_color_pics); none
-	   (HDR, D3D12) or no room left: not drawn */
+	   (D3D12) or no room left: not drawn. On an HDR screen only [1] exists, the
+	   ET 2D layer's (etl_2d_gamma_order); without the layer it is left out there */
 	if (flags & R_2D_DST_COLOR) {
-		if (!pipeline_dst_color[0] || num_dst_color_pics >= MAX_DST_COLOR_PICS)
+		if ((!pipeline_dst_color[0] && !pipeline_dst_color[1]) || num_dst_color_pics >= MAX_DST_COLOR_PICS)
 			return;
 		tri.tex_handle &= ~(STRETCH_PIC_FLAG_MULTIPLY | STRETCH_PIC_FLAG_ADDITIVE);
 		const int before = num_stretch_pics;

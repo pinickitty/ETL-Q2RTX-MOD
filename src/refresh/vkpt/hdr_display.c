@@ -75,6 +75,7 @@ extern cvar_t *cvar_tm_hdr_sdr_gamma;
 extern cvar_t *cvar_tm_hdr_saturation_scale;
 extern cvar_t *cvar_tm_hdr_calibrate;
 extern cvar_t *cvar_ui_hdr_nits;
+extern cvar_t *cvar_tm_hdr_highlights;
 
 #define HDR_FALLBACK_PEAK   1000.f  // a screen that reports nothing: a common HDR1000 panel
 
@@ -284,6 +285,7 @@ void vkpt_hdr_init_cvars(void)
 	cvar_t *archived[] = {
 		cvar_tm_hdr_mode, cvar_tm_hdr_peak_nits, cvar_tm_hdr_paper_white, cvar_tm_hdr_knee,
 		cvar_tm_hdr_highlight_contrast, cvar_tm_hdr_sdr_gamma, cvar_tm_hdr_saturation_scale, cvar_ui_hdr_nits,
+		cvar_tm_hdr_highlights,
 	};
 	for (int i = 0; i < (int)LENGTH(archived); i++) {
 		if (archived[i])
@@ -304,10 +306,46 @@ float vkpt_hdr_peak_nits(void)
 	return max(80.f, min(10000.f, peak));
 }
 
+/* ONLINE, AN HDR SCREEN SHOWS WHAT AN SDR SCREEN SHOWS (2026-12-28, plan 11.5).
+   The fair lock (common/cmd.c) holds what could show a player more than stock,
+   and HDR's highlights would: what SDR clips to white - a player in front of a
+   sunlit wall, in a lamp's glare - keeps its detail in HDR. So while the lock is
+   on, the world is the SDR picture (tm_hdr_highlights 0 in the UBO, whatever the
+   player chose: tone_mapping_apply.comp), at a game brightness an SDR screen can
+   have - 80 to 480 nits, Windows' own "SDR content brightness" range (the
+   allow-list holds a set outside it; this also covers a value from anywhere
+   else) - with no saturation of its own. Nothing then goes above paper white,
+   so the peak and the highlight settings do nothing online. Offline as chosen. */
+#define HDR_ONLINE_PAPER_MIN   80.f
+#define HDR_ONLINE_PAPER_MAX   480.f
+
+float vkpt_hdr_paper_white(void)
+{
+	const float paper = cvar_tm_hdr_paper_white ? cvar_tm_hdr_paper_white->value : 203.f;
+	if (Cmd_FairLocked())
+		return max(HDR_ONLINE_PAPER_MIN, min(HDR_ONLINE_PAPER_MAX, paper));
+	return max(10.f, min(10000.f, paper));
+}
+
 void vkpt_hdr_prepare_ubo(QVKUniformBuffer_t *ubo, bool hdr_page_open, bool render_world)
 {
 	ubo->tm_hdr_peak_nits = vkpt_hdr_peak_nits();
-	ubo->tm_hdr_paper_white = max(10.f, min(10000.f, ubo->tm_hdr_paper_white));
+	ubo->tm_hdr_paper_white = vkpt_hdr_paper_white();
+	if (Cmd_FairLocked()) {
+		ubo->tm_hdr_highlights = 0.f;
+		ubo->tm_hdr_saturation_scale = 100.f;
+	}
+	// one line when an HDR screen starts or stops showing the SDR picture for the lock
+	static int said = -1;
+	const int sdr_picture = qvk.surf_is_hdr ? (Cmd_FairLocked() ? 2 : ubo->tm_hdr_highlights == 0.f ? 1 : 0) : -1;
+	if (sdr_picture != said) {
+		said = sdr_picture;
+		if (sdr_picture == 2)
+			Com_Printf("HDR online: the SDR picture at %.0f nits (tm_hdr_highlights is 0 while the fair lock is on)\n", ubo->tm_hdr_paper_white);
+		else if (sdr_picture >= 0)
+			Com_Printf("HDR: %s at %.0f nits, peak %.0f nits\n", sdr_picture ? "the SDR picture" : "highlights on",
+				ubo->tm_hdr_paper_white, ubo->tm_hdr_peak_nits);
+	}
 
 	// The test patterns exist only while the HDR page (a `style --clear-view`
 	// menu) is in front, and switch off as soon as it is not: leaving the page

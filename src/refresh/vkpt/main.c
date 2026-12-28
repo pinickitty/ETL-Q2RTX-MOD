@@ -13131,12 +13131,33 @@ R_Shutdown_RTX(bool total)
 	
 }
 
+/* A SCREENSHOT OF AN HDR (scRGB) FRAME AS SDR (2026-12-28, plan 11.5): jpg, png
+   and tga of an HDR screen, which were refused ("not supported in HDR mode"). The
+   world below SDR white is the SDR picture at paper white through the SDR-monitor
+   match (tone_mapping_hdr.glsl), the game's 2D the same (stretch_pic.frag
+   ui_composite), so undoing those gives the SDR screen's own numbers: a picture
+   that is the SDR one where SDR shows it, highlights clipped to white as SDR
+   clips them (no dither: SDR adds its own). `screenshot` alone (and
+   `screenshot hdr`) still writes the full range, a Radiance .hdr. */
+static inline byte
+hdr_screenshot_byte(uint16_t half, float white, float gamma)
+{
+	float v = halfToFloat(half) * white;
+	v = isfinite(v) ? max(0.f, min(1.f, v)) : 0.f;
+	if (gamma > 0.f)
+		v = powf(v, 1.f / gamma);
+	else
+		v = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.f / 2.4f) - 0.055f;
+	return (byte)(v * 255.f + 0.5f);
+}
+
 // for screenshots
 byte *
 IMG_ReadPixels_RTX(int *width, int *height, int *rowbytes)
 {
 	if (qvk.surf_format.format != VK_FORMAT_B8G8R8A8_SRGB &&
-		qvk.surf_format.format != VK_FORMAT_R8G8B8A8_SRGB)
+		qvk.surf_format.format != VK_FORMAT_R8G8B8A8_SRGB &&
+		qvk.surf_format.format != VK_FORMAT_R16G16B16A16_SFLOAT)
 	{
 		Com_EPrintf("IMG_ReadPixels: unsupported swap chain format (%d)!\n", qvk.surf_format.format);
 		return NULL;
@@ -13228,12 +13249,25 @@ IMG_ReadPixels_RTX(int *width, int *height, int *rowbytes)
 	int pitch = qvk.extent_unscaled.width * 3;
 	byte *pixels = FS_AllocTempMem(pitch * qvk.extent_unscaled.height);
 
+	const float hdr_white = 80.f / max(vkpt_hdr_paper_white(), 1.f);
+	const float hdr_gamma = vkpt_draw_ui_hdr_gamma();
+
 	for (int row = 0; row < qvk.extent_unscaled.height; row++)
 	{
 		byte* src_row = (byte*)device_data + subresource_layout.rowPitch * row;
 		byte* dst_row = pixels + pitch * (qvk.extent_unscaled.height - row - 1);
 
-		if (qvk.surf_format.format == VK_FORMAT_B8G8R8A8_SRGB)
+		if (qvk.surf_format.format == VK_FORMAT_R16G16B16A16_SFLOAT)
+		{
+			const uint16_t *src = (const uint16_t *)src_row;
+			for (int col = 0; col < qvk.extent_unscaled.width; col++, src += 4, dst_row += 3)
+			{
+				dst_row[0] = hdr_screenshot_byte(src[0], hdr_white, hdr_gamma);
+				dst_row[1] = hdr_screenshot_byte(src[1], hdr_white, hdr_gamma);
+				dst_row[2] = hdr_screenshot_byte(src[2], hdr_white, hdr_gamma);
+			}
+		}
+		else if (qvk.surf_format.format == VK_FORMAT_B8G8R8A8_SRGB)
 		{
 			for (int col = 0; col < qvk.extent_unscaled.width; col++)
 			{
@@ -14897,7 +14931,7 @@ void R_RegisterFunctionsRTX()
 	IMG_Unload = IMG_Unload_RTX;
 	IMG_ReadPixels = IMG_ReadPixels_RTX;
 	IMG_ReadPixelsHDR = IMG_ReadPixelsHDR_RTX;
-	IMG_ReadPixelsTakesHDR = false;     // IMG_ReadPixels_RTX: 8-bit swapchains only
+	IMG_ReadPixelsTakesHDR = true;      // IMG_ReadPixels_RTX: an HDR frame comes back as SDR (plan 11.5)
 	R_GrabView = R_GrabView_RTX;
 	IMG_ReadGrabbedView = IMG_ReadGrabbedView_RTX;
 	MOD_LoadMD2 = MOD_LoadMD2_RTX;

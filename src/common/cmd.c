@@ -2034,6 +2034,10 @@ load switches), and input, sound, network, the console and the HUD.
    stock's own range, 0.5 to 3 (ET: Legacy's tr_image.c clamps r_gamma there,
    its menu slider goes 1 to 3, and a server's sv_cvar rules never reach our
    renderer); the map cfg's 1.3 comes back with every map, as offline.
+ - HDR (vid_hdr 1): online the screen shows the SDR picture - the same tone
+   curve, clip and gamma - at a game brightness of 80 to 480 nits
+   (tm_hdr_paper_white), nothing above it (refresh/vkpt/hdr_display.c; the
+   peak, the highlight settings and tm_hdr_highlights then do nothing).
  - pt_num_bounce_rays may go down, not up. vid_rtx is free, but a renderer started
    online is a path tracer (client/refresh.c): not the GL or software one.
 The renderer's own sets (FROM_CODE: the map's sun, a trusted cfg's mapcvar)
@@ -2067,6 +2071,8 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "pt_sharc_clamp", LOCK_EQ },
     { "tm_hdr_sdr_gamma", LOCK_EQ },        // (0 lifts near-black in HDR)
     { "tm_hdr_calibrate", LOCK_EQ },
+    { "tm_hdr_saturation_scale", LOCK_EQ }, // (colour the SDR picture does not have)
+    { "tm_hdr_mode", LOCK_EQ },             // (0: the 2021 mapping, the whole frame at the peak)
     // 2. kept as they are while online
     { "etl_connect", LOCK_KEEP },
     { "etl_fair_lock", LOCK_KEEP },
@@ -2074,6 +2080,10 @@ static const fair_lock_rule_t fair_lock_rules[] = {
     { "sky_type", LOCK_KEEP },
     // 3. the screen's gamma, in stock's range
     { "tm_gamma", LOCK_RANGE, 0.5f, 3.0f },
+    //    HDR's game brightness, in an SDR screen's range (Windows' SDR content
+    //    brightness, 80 to 480 nits); online HDR shows the SDR picture at it
+    //    (refresh/vkpt/hdr_display.c, plan 11.5)
+    { "tm_hdr_paper_white", LOCK_RANGE, 80.0f, 480.0f },
     //    the radiance cache: off or on (0-2); 3 and up are its debug views (global_ubo.h)
     { "pt_sharc", LOCK_RANGE, 0.0f, 2.0f },
     //    RAY RECONSTRUCTION ON where the card has it (lock43, the user's choice

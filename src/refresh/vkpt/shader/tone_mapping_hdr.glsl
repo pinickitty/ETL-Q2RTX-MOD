@@ -56,6 +56,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // shadows are not lifted against the SDR look. In linear scRGB they otherwise
 // come out brighter than SDR ever showed them - the usual "washed out HDR".
 //
+// Enemy Territory (plan 11.5): the screen's gamma tm_gamma is put on as SDR puts
+// it (tm_hdr_screen_gamma), and tm_hdr_highlights 0 - always online - shows the
+// finished SDR picture at paper white instead (hdr_sdr_picture), so an HDR
+// screen online shows no more than an SDR one.
+//
 // tm_hdr_calibrate draws test patterns over the frame while the HDR menu page
 // is open (the CPU zeroes it otherwise; hdr_display.c).
 //
@@ -196,6 +201,43 @@ vec3 tm_hdr_sdr_gamma(vec3 c)
     return mix(sdr, c, step(vec3(1), c));
 }
 
+// THE SCREEN'S GAMMA IN HDR (tm_gamma: Enemy Territory's r_gamma, et.cfg's 1.3;
+// 2026-12-28, plan 11.5). SDR puts it on the finished picture
+// (tone_mapping_apply.comp) and ET's maps are lit for it; without it an HDR
+// screen showed every ET map darker than SDR does - a wall at 20 of 255 in SDR
+// at 15. Below SDR white this is the SDR branch's own arithmetic (on the
+// numbers with tm_gamma_encoded, else on the light); above it the same power,
+// which is the curve's own log-log slope at white, so highlights carry on
+// without a step. 1 = none (Quake II).
+vec3 tm_hdr_screen_gamma(vec3 c)
+{
+    const float g = global_ubo.tm_gamma;
+    if (g == 1.0 || !(g > 0.0))
+        return c;
+    const vec3 x = clamp(c, vec3(0), vec3(1));
+    vec3 below;
+    if (global_ubo.tm_gamma_encoded > 0.0)
+    {
+        vec3 e = mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+        e = pow(max(e, vec3(0.0)), vec3(1.0 / g));
+        below = mix(e / 12.92, pow((e + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), e));
+    }
+    else
+        below = pow(x, vec3(1.0 / g));
+    const vec3 above = pow(max(c, vec3(1)), vec3(1.0 / g));
+    return mix(below, above, step(vec3(1), c));
+}
+
+// tm_hdr_highlights 0, and ALWAYS ONLINE (hdr_display.c): the finished SDR
+// picture - `sdr` is the SDR branch's result, clipped to white and with the
+// screen's gamma, as linear light - shown as an SDR screen at
+// tm_hdr_paper_white shows it. Nothing is brighter than paper white, nothing
+// needs the roll-off, and the saturation stays the SDR one.
+vec3 hdr_sdr_picture(vec3 sdr)
+{
+    return tm_hdr_sdr_gamma(sdr) * (tm_hdr_paper() / 80.0);
+}
+
 // The whole HDR mapping, scene-linear in, scRGB (1.0 = 80 nits) out.
 vec3 hdr_tone_map(vec3 input_color, float lum, bool menu_cap)
 {
@@ -205,6 +247,7 @@ vec3 hdr_tone_map(vec3 input_color, float lum, bool menu_cap)
 
     // hue and saturation kept, as the SDR mapping does: 1.0 = SDR white
     vec3 c = input_color * (y / lum);
+    c = tm_hdr_screen_gamma(c);
     c = tm_hdr_sdr_gamma(c);
     c = apply_saturation_scale(c, global_ubo.tm_hdr_saturation_scale * 0.01);
     c *= tm_hdr_paper();

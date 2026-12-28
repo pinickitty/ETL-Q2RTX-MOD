@@ -213,11 +213,13 @@ begin hdr
         blank
         range --live --min-text "auto" --status "the brightest your screen can show - only highlights go near it. Turn on the peak test pattern and raise this until the centres of the two squares just disappear. auto = what the screen reports (vid_hdr_display_peak) (tm_hdr_peak_nits)" \
             -f "%.0f nits" "peak brightness" tm_hdr_peak_nits 0 4000 10
-        range --live --status "how bright ordinary scenery is: where SDR white lands. 203 is the HDR standard (BT.2408); raise it for a bright room. Does not change the peak (tm_hdr_paper_white)" \
-            -f "%.0f nits" "game brightness" tm_hdr_paper_white 80 500 5
-        range --live --status "menus and HUD (ui_hdr_nits)" \
+        range --live --status "how bright ordinary scenery is: where SDR white lands. 203 is the HDR standard (BT.2408); raise it for a bright room. Does not change the peak. Enemy Territory's HUD and menus follow it (tm_hdr_paper_white)" \
+            -f "%.0f nits" "game brightness" tm_hdr_paper_white 80 480 5
+        range --live --status "this menu and the console; Enemy Territory's own HUD and menus are at game brightness (ui_hdr_nits)" \
             -f "%.0f nits" "UI brightness" ui_hdr_nits 80 500 5
         blank
+        pairs --live --status "HDR: lamps, sky and sunlit walls go brighter than SDR white. SDR picture: exactly what an SDR screen shows, at game brightness. Online it is always the SDR picture, so HDR shows no more than SDR (tm_hdr_highlights)" \
+            "highlights" tm_hdr_highlights HDR 1 "SDR picture" 0
         range --live -p --status "how far up the picture stays exactly as SDR shows it before highlights go brighter than SDR white. Lower gives more of the picture HDR punch (tm_hdr_knee)" \
             -f "%.0f%% of white" "highlights start" tm_hdr_knee 0.2 0.9 0.05
         range --live -p --status "0 = highlights keep the SDR picture's contrast, only brighter. 100 = the scene's real contrast: lamps, sky and fire far brighter than the walls (tm_hdr_highlight_contrast)" \

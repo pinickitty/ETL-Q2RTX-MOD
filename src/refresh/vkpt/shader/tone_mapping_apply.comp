@@ -356,6 +356,25 @@ void main()
         // Apply dither:
         mapped_color = srgb_dither(mapped_color, ipos);
     }
+    else if(global_ubo.tm_hdr_highlights == 0)
+    {
+        // HDR showing the SDR picture (tm_hdr_highlights 0, and always online:
+        // hdr_display.c): the SDR branch above worked out again - its knee, its own
+        // white point (not the HDR one), its clip and the screen's gamma - then put
+        // at paper white (tone_mapping_hdr.glsl hdr_sdr_picture). Either tone mapper.
+        vec3 sdr = input_color * out_luminance / lum;
+        const vec3 sdr_knee = step(global_ubo.tm_knee_start, sdr);
+        sdr = mix(sdr, (push.knee_w*sdr + push.knee_a)/max(vec3(1e-6), sdr + push.knee_b), sdr_knee);
+        const float sdr_white_squared = global_ubo.tm_white_point * global_ubo.tm_white_point;
+        const float sdr_luminance = (scaled_luminance * (1 + scaled_luminance / sdr_white_squared)) / (1 + scaled_luminance);
+        const vec3 sdr_ae = input_color * sdr_luminance / lum;
+        if (global_ubo.tm_reinhard >= 1.0)
+            sdr = sdr_ae;
+        else if (global_ubo.tm_reinhard > 0.0)
+            sdr = mix(sdr, sdr_ae, global_ubo.tm_reinhard);
+        sdr = tm_hdr_screen_gamma(clamp(sdr, vec3(0), vec3(1)));
+        mapped_color = hdr_sdr_picture(sdr);
+    }
     else if(global_ubo.tm_hdr_mode != 0)
     {
         // HDR (tm_hdr_mode 1, tone_mapping_hdr.glsl): the SDR picture at game brightness

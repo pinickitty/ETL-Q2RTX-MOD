@@ -1406,6 +1406,7 @@ void  vkpt_hdr_detect_display(void);                // the window's screen, aske
 void  vkpt_hdr_prepare_ubo(QVKUniformBuffer_t *ubo, bool hdr_page_open, bool render_world);
 bool  vkpt_hdr_calibrating(void);                   // a test pattern is on screen this frame
 float vkpt_hdr_peak_nits(void);                     // tm_hdr_peak_nits, 0 resolved
+float vkpt_hdr_paper_white(void);                  // tm_hdr_paper_white in use (online: 80..480)
 void  vkpt_hdr_metadata(vkpt_hdr_metadata_t *md);   // for the swapchain's HDR10 metadata
 VkResult vkpt_bloom_record_cmd_buffer(VkCommandBuffer cmd_buf);
 // whether R_EndFrame_RTX records bloom this frame; motion blur's copy hand-off depends on it (bloom.c)
