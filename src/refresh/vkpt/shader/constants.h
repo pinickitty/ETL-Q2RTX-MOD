@@ -429,6 +429,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // offline its shine is held to pt_q3_tuned_shine of its light, not to the map's
 // pt_q3_shine_most (q3_compose.glsl q3_shine_cap)
 #define MATERIAL_W13_TUNED_SHINE     0x01000000
+// bit 25: an Enemy Territory water face, whatever kind its drawing made it
+// (material.c et_water): the sun's ripples on what lies under it
+// (path_tracer_rgen.h q3_caustics, pt_q3_caustics)
+#define MATERIAL_W13_ET_WATER        0x02000000
 // ... which the G-buffer carries in bit 2 of a non-metal's stored metallic (4 of
 // 255, beside the wet code's bits 0-1: wet.glsl WET IN THE METALLIC)
 #define Q3_TUNED_SHINE_METALLIC_BIT  4u

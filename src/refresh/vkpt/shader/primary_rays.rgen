@@ -3170,6 +3170,22 @@ main()
 		}
 	}
 
+	/* WATER CAUSTICS (pt_q3_caustics, path_tracer_rgen.h q3_caustics): with the eye
+	   in the water, the sun's ripples on the world it sees, in its colour (seen
+	   through the water from above: reflect_refract.rgen) */
+	if (global_ubo.pt_q3_caustics > 0.0 && global_ubo.medium == MEDIUM_WATER
+		&& q3_caustics_world(triangle.instance_index) && !q3_et_water(material_id)
+		&& !is_sky(material_id) && !is_camera(material_id) && !IS_REFLECT_REFRACT_KIND(material_id))
+	{
+		const float caustic_footprint = distance_curr * half_cone_angle * 2.0
+			/ max(abs(dot(direction, geo_normal)), 0.15);
+		const float caustic = q3_caustics(position, geo_normal, caustic_footprint);
+		if (global_ubo.pt_q3_caustics > 1.5)
+			primary_base_color = vec3(0.5 * caustic);
+		else
+			primary_base_color *= caustic;
+	}
+
 	/* WET SURFACES WHILE IT RAINS (pt_wet, wet.glsl): the static world's faces open
 	   to the sky, before anything is stored - Ray Reconstruction's guides are made
 	   from these. global_ubo.pt_wet is 0 when it does not rain: one uniform branch. */

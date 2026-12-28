@@ -216,6 +216,10 @@ typedef struct pbr_material_s {
 	// lit what is under it through it, at about a third (word 13 bit 23,
 	// MATERIAL_W13_LIGHTFILTER; pt_q3_lightfilter)
 	bool light_filter;
+	// an Enemy Territory water face, whatever kind it was drawn as (material.c WATER
+	// THAT THROWS RIPPLING LIGHT UNDER IT): what lies under it gets the sun's ripples
+	// (word 13 bit 25, MATERIAL_W13_ET_WATER; pt_q3_caustics)
+	bool et_water;
 	// a hand-tuned surface ("tuned_shine 1" in baseq2/maps/et/<map>.mat, plan 11.6):
 	// offline its shine may reach pt_q3_tuned_shine of its own light instead of the
 	// map's shine limit (word 13 bit 24, MATERIAL_W13_TUNED_SHINE)

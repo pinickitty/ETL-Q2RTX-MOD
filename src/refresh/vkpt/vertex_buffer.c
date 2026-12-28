@@ -3215,6 +3215,9 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// bit 24: a hand-tuned surface's shine, offline (tuned_shine, pt_q3_tuned_shine)
 		if (material->tuned_shine)
 			mat_data[13] |= MATERIAL_W13_TUNED_SHINE;
+		// bit 25: an Enemy Territory water face (et_water, pt_q3_caustics)
+		if (material->et_water)
+			mat_data[13] |= MATERIAL_W13_ET_WATER;
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 

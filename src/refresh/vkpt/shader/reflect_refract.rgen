@@ -316,6 +316,12 @@ main()
 	   the water's normal). What this ray reaches past it is dimmed once it is
 	   known whether that has a lightmap of its own (q3_lightfilter_reached, after
 	   the trace). */
+	/* WATER CAUSTICS (pt_q3_caustics, path_tracer_rgen.h q3_caustics): this field
+	   went on through an Enemy Territory water - the sun's ripples go on what it
+	   reaches (below, with the surface's colour) */
+	const bool caustics_through = global_ubo.pt_q3_caustics > 0.0
+		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0 && q3_et_water(material_id);
+
 	float lightfilter_through = 1.0;
 	if (primary_is_transparent && global_ubo.pt_q3_lightfilter > 0.0 && global_ubo.pt_q3_lightfilter <= 1.5
 		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0)
@@ -2119,6 +2125,20 @@ main()
 		vis_buf.y = triangle.instance_prim;
 		imageStore(IMG_PT_VISBUF_PRIM_A, ipos, uvec4(vis_buf, 0, 0));
 		imageStore(IMG_PT_VISBUF_BARY_A, ipos, vec4(bary.yz, 0, 0));
+	}
+
+	/* WATER CAUSTICS (pt_q3_caustics, path_tracer_rgen.h q3_caustics): the sun's
+	   ripples on a world surface seen through the water, in its colour */
+	if (caustics_through && q3_caustics_world(triangle.instance_index) && !q3_et_water(material_id)
+		&& !is_sky(material_id) && !is_camera(material_id))
+	{
+		const float caustic_footprint = optical_path_length * half_cone_angle * 2.0
+			/ max(abs(dot(direction, geo_normal)), 0.15);
+		const float caustic = q3_caustics(position, geo_normal, caustic_footprint);
+		if (global_ubo.pt_q3_caustics > 1.5)
+			primary_base_color = vec3(0.5 * caustic);
+		else
+			primary_base_color *= caustic;
 	}
 
 	/* WET SURFACES WHILE IT RAINS (pt_wet, wet.glsl), as primary_rays.rgen: the

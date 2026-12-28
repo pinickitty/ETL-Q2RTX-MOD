@@ -1838,6 +1838,154 @@ float q3_lightfilter_reached(float through, bool found, Triangle t, uint water_i
 	return through;
 }
 
+/* WATER CAUSTICS ON WHAT LIES UNDER AN ENEMY TERRITORY WATER (pt_q3_caustics,
+   global_ubo.h; plan 11.4, 2026-12-28; review_day/fixes/caustics114). The sun
+   through a rippling water face is bent by each ripple and lands on the bed and
+   the walls under it in moving lines of light. Quake II RTX makes these from the
+   shadow ray (trace_caustic_ray), but only for kind WATER, and an Enemy Territory
+   map's light is its bake: the rules in q3_compose.glsl hold a surface between
+   its lightmap's least and most, so a factor in the traced sun was clipped away
+   and its dark half kept. Here the ripple is a factor on the surface's colour
+   (albedo) instead, which the rules do not touch and which Ray Reconstruction
+   takes as a guide, the current frame's: a sharp, steady pattern with no
+   accumulation lag and no new noise. The water itself is not drawn differently.
+
+   `position`, `geo_normal`: a surface seen under such a water (through it from
+   above - reflect_refract.rgen - or with the eye in it - primary_rays.rgen);
+   `footprint`: a pixel's width there, world units. Returns the factor, 1 =
+   none. A world (or brush model) surface only, and only the world's geometry
+   is asked where the water and the sun are: a player neither gets the ripples
+   nor puts a gap in them (the fair lock: nothing here says where anyone is).
+   Its mean over a lit bed is 1 near the eye, 0.85-1.1 farther, where it fades
+   out (light moved, not added: logs/caustic_table.txt).
+
+   1. the sun under the water: its ray refracted through a level surface
+      (n = 1.33); a face turned from it gets none;
+   2. up that ray, through the world and its see-through faces, to the first
+      thing met - an Enemy Territory water face (MATERIAL_W13_ET_WATER, whatever
+      its kind) lying within 45 degrees of level, at most pt_q3_caustics_depth
+      under it; anything else first (the bank, a jetty, the bed's own rock)
+      shades it, and the light there is the bake's alone;
+   3. the sun at that point of the water: one shadow ray through the world;
+   4. the ripple: two drifting octaves of the water normal map
+      (textures/water_n.tga, as get_water_normal) as the surface's slope, one
+      pt_q3_caustics_size across. A slope s at the entry point x moves the light
+      to x + k s on the bed (kappa = k / size grows with the depth up to
+      pt_q3_caustics_sharp at pt_q3_caustics_focus, then holds: the light folds
+      over itself into a net of bright lines on a darker bed, and deeper still
+      it would turn to grey noise); the light there is 1 / |det(I + k grad s)|
+      - the area it was spread over against the area it lands on - read at the
+      point that lands HERE (one step back from x), held between 0.2 and 4, and
+      divided by its mean at that kappa (measured: so its mean is 1). The map's
+      mip is the pixel's footprint, so far away the lines soften, and by mip 3
+      they are gone, instead of shimmering;
+   5. how much shows: pt_q3_caustics_strength, x the sun's strength (none
+      below 30 of the compiler's units, all above 80 - the night maps' moons
+      are 5 to 25), x how squarely the face meets the bent sun, fading in
+      over the first 8 units of depth and out with depth (e^-depth/256).
+   pt_q3_caustics 2 (to look at): the factor alone, as grey; 3: which of the
+   steps above it stopped at, as grey steps of 0.3 (1.35 = it got through). */
+// (an Enemy Territory map's water only: a Quake II map's kind WATER has its own,
+// trace_caustic_ray's; an Enemy Territory face of kind WATER has the bit too)
+bool q3_et_water(uint material_id)
+{
+	return (light_buffer.material_table[
+		(material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS + 13] & MATERIAL_W13_ET_WATER) != 0u;
+}
+
+// a world or brush-model surface (the visibility buffer's instance), not a model's
+bool q3_caustics_world(uint instance_index)
+{
+	return instance_index == ~0u || (instance_index < MAX_MODEL_INSTANCES
+		&& instance_buffer.model_instances[instance_index].source_buffer_idx == VERTEX_BUFFER_WORLD
+		&& instance_buffer.model_instances[instance_index].render_buffer_idx == VERTEX_BUFFER_WORLD);
+}
+
+// the ripples' slope at x (the water's plane, world units): two octaves
+vec2 q3_caustic_slope(vec2 x, float f, float lod)
+{
+	const float t = global_ubo.time * global_ubo.pt_q3_caustics_speed;
+	vec2 a = global_textureLod(global_ubo.water_normal_texture, x * f + t * vec2(0.031, 0.017), lod).xy * 2.0 - 1.0;
+	vec2 b = global_textureLod(global_ubo.water_normal_texture, vec2(-x.y, x.x) * (f * 1.73) + t * vec2(-0.023, 0.029), lod + 0.79).xy * 2.0 - 1.0;
+	return a * 0.6 + b * 0.4;
+}
+
+// (pt_q3_caustics 3, to look at: where it stopped, as grey steps of 0.3)
+#define Q3_CAUSTIC_OUT(n) (global_ubo.pt_q3_caustics > 2.5 ? 0.3 * float(n) : 1.0)
+float q3_caustics(vec3 position, vec3 geo_normal, float footprint)
+{
+	if (global_ubo.pt_q3_caustics <= 0.0 || global_ubo.map_sun_active == 0 || global_ubo.pt_q3_caustics_strength <= 0.0)
+		return Q3_CAUSTIC_OUT(1);
+	const vec3 s = global_ubo.sun_direction;
+	if (s.z < 0.05)
+		return Q3_CAUSTIC_OUT(2);
+	const float sun = smoothstep(1.5, 4.0, max(global_ubo.sun_color.r, max(global_ubo.sun_color.g, global_ubo.sun_color.b)));
+	if (sun <= 0.0)
+		return Q3_CAUSTIC_OUT(3);
+
+	// 1. the sun's ray under the water, back up toward the sun
+	const vec3 up = -refract(-s, vec3(0, 0, 1), 1.0 / 1.33);
+	const float facing = dot(geo_normal, up);
+	if (facing <= 0.02 || up.z <= 0.05)
+		return Q3_CAUSTIC_OUT(4);
+
+	// 2. up it to the water
+	Ray ray;
+	ray.origin = position + geo_normal * 0.1;
+	ray.direction = up;
+	ray.t_min = 0.0;
+	ray.t_max = max(global_ubo.pt_q3_caustics_depth, 1.0) / up.z;
+	trace_geometry_ray(ray, false, AS_FLAG_WORLD_STATIC | AS_FLAG_TRANSPARENT);
+	if (!found_intersection(ray_payload_geometry))
+		return Q3_CAUSTIC_OUT(5);
+	const Triangle w = get_hit_triangle(ray_payload_geometry);
+	if (!q3_et_water(w.material_id) || abs(w.normals[0].z) < 0.7)
+		return Q3_CAUSTIC_OUT(6);
+	const float t = ray_payload_geometry.hit_distance;
+	const vec3 q = ray.origin + up * t;
+	const float depth = t * up.z;
+
+	// 3. the sun at the water
+	Ray sun_ray = get_shadow_ray(q + vec3(0, 0, 0.5), q + s * 16384.0, 0);
+	if (trace_shadow_ray(sun_ray, AS_FLAG_WORLD_STATIC) <= 0.0)
+		return Q3_CAUSTIC_OUT(7);
+
+	// 4. the ripple's light there
+	const float size = max(global_ubo.pt_q3_caustics_size, 4.0);
+	const float f = 1.0 / size;
+	const float texels = float(max(global_textureSize(global_ubo.water_normal_texture, 0).x, 1));
+	const float lod = log2(max(footprint * f * texels, 1.0));
+	// (kappa: the bend over the ripples' size - all the pattern's look depends on -
+	// up to pt_q3_caustics_sharp as it comes into focus)
+	const float kappa = clamp(global_ubo.pt_q3_caustics_sharp, 0.0, 1.6) * clamp(depth / max(global_ubo.pt_q3_caustics_focus, 1.0), 0.0, 1.0);
+	const float k = kappa * size;
+	const float e = max(footprint, size / 128.0);
+	vec2 x = q.xy - k * q3_caustic_slope(q.xy, f, lod);
+	const vec2 s0 = q3_caustic_slope(x, f, lod);
+	const vec2 sx = q3_caustic_slope(x + vec2(e, 0.0), f, lod);
+	const vec2 sy = q3_caustic_slope(x + vec2(0.0, e), f, lod);
+	const mat2 J = mat2(1.0) + (k / e) * mat2(sx - s0, sy - s0);
+	// ... over its mean at that kappa (tools/caustic_table.py, logs/caustic_table.txt:
+	// the 1 / |det| read one step back averages 1.45 at kappa 0.3 and 0.58 at 1.0 on
+	// this normal map; a coarser mip blurs the slopes, which reads as about kappa x
+	// 2^(-mip/2)). So divided, its mean is 1.000 at mip 0, 0.85-1.11 at mips 1-3,
+	// where the amount below fades it out.
+	const float mean_at[17] = float[17](1.000, 1.112, 1.404, 1.452, 1.314, 1.138, 0.977, 0.845,
+		0.738, 0.651, 0.581, 0.526, 0.481, 0.445, 0.415, 0.390, 0.369);
+	const float kappa_seen = clamp(kappa * exp2(-0.5 * lod), 0.0, 1.6) * 10.0;
+	const int ki = min(int(kappa_seen), 15);
+	const float mean = mix(mean_at[ki], mean_at[ki + 1], kappa_seen - float(ki));
+	const float light = clamp(1.0 / max(abs(determinant(J)), 0.25), 0.2, 4.0) / mean;
+
+	// 5. how much of it shows
+	const float amount = global_ubo.pt_q3_caustics_strength * sun * clamp(facing * 2.0, 0.0, 1.0)
+		* smoothstep(0.0, 8.0, depth) * exp(-depth / 256.0)
+		* clamp(1.5 - 0.5 * lod, 0.0, 1.0);   // (gone by mip 3: no far shimmer, and the mean's error there)
+	if (global_ubo.pt_q3_caustics > 2.5)
+		return 2.7;
+	return max(1.0 + amount * (light - 1.0), 0.0);
+}
+
 /* A SEE-THROUGH LAYER'S LIGHTMAP ON WHAT IS BEHIND IT (pt_q3_through_lightmap,
    global_ubo.h; 2026-12-18). An Enemy Territory see-through program whose
    '$lightmap' stage multiplies the screen (blendFunc filter: GL_DST_COLOR

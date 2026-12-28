@@ -4719,6 +4719,25 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 	   it (q3_compose.glsl) are what the factor is measured against. */
 	mat->light_filter = (q3->surface_flags & Q3_SURF_LIGHTFILTER) && q3->translucent
 		&& BSP_Q3_IsEnemyTerritory();
+
+	/* WATER THAT THROWS RIPPLING LIGHT UNDER IT (2026-12-28, plan 11.4; pt_q3_caustics,
+	   global_ubo.h; path_tracer_rgen.h q3_caustics). An Enemy Territory map's water
+	   face, whatever kind its drawing made it (bsp_q3.c A LIQUID BY ITS STAGES makes
+	   most of them TRANSPARENT or REGULAR, not WATER): its shader's contents say
+	   water (caen2's river, oasis's and et_mor's pools, etl_bergen's harbour,
+	   stiglitz's lake, venice's canal), or it is the light-filtering sea (battery's
+	   ocean_0, whose contents are only "trans"), or its name says sea or ocean
+	   (pirates' textures/pirates/ocean/sea: no water contents at all). Not a
+	   waterfall's sheet or its spray, nor the fog brush under venice's canal. */
+	{
+		const char *leaf = strrchr(q3->name, '/');
+		leaf = leaf ? leaf + 1 : q3->name;
+		const bool named_sea = Q_strHas(q3->name, "/ocean/") || !Q_strncasecmp(leaf, "ocean", 5)
+			|| !Q_strncasecmp(leaf, "sea", 3);
+		const bool not_a_sheet = !Q_strHas(leaf, "fall") && !Q_strHas(leaf, "spray") && !Q_strHas(leaf, "fog");
+		mat->et_water = BSP_Q3_IsEnemyTerritory() && type == IT_WALL && !q3->sky && not_a_sheet
+			&& ((q3->content_flags & Q3_CONTENTS_WATER) || mat->light_filter || named_sea);
+	}
 }
 
 /*
