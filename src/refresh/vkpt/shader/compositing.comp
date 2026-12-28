@@ -198,6 +198,7 @@ main()
 		{
 			layer.rgb /= STORAGE_SCALE_HDR;
 			layer = q3_compose_fog_effects(layer, imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).w);
+			layer = q3_daytime_effects(layer);
 			layer.rgb *= STORAGE_SCALE_HDR;
 			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, layer);
 		}
@@ -275,6 +276,7 @@ main()
 	vec3 base_color = texelFetch(TEX_PT_BASE_COLOR_A, ipos, 0).rgb;
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).rg;
 	vec4 transparent = texelFetch(TEX_PT_TRANSPARENT, ipos, 0);
+	transparent = q3_daytime_effects(transparent);   // (pt_q3_daytime, offline)
 
 	// (pt_light_exact 2, to look at: the light alone, as in asvgf_atrous.comp)
 	if (global_ubo.pt_light_exact > 1.5 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)

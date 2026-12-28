@@ -841,6 +841,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_flash[16]) \
 	/* an Enemy Territory map's least light in its colour, brightest channel 1, in the compiler's numbers; w 1 = the floor is each channel's by itself, as the compiler's (asvgf_atrous.comp pt_minlight; bsp_q3.c) */ \
 	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_minlight_color) \
+	/* THE TIME OF DAY (pt_q3_daytime, offline; q3stages.c): the baked sun's share out of doors x the map's own, w the open ground's sky-only light as a share of full light (0 = off); and the sky's light, drawn and baked, x the map's own, w 1 = on (q3_compose.glsl, path_tracer_rgen.h env_map_sky) */ \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_daytime_open) \
+	GLOBAL_UBO_VAR_LIST_DO(vec4,            q3_daytime_sky) \
 	\
 	/* 'MAT AUTHOR' (mat_author.c MAT_AuthorFillUBO): painting a map in photo    */ \
 	/* mode. author_cursor: the brush cursor in render pixels, -1 = off the view;*/ \

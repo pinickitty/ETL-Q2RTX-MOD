@@ -91,6 +91,9 @@ float q3_whole_map_fog_at(float depth, bool sky, float sky_d, out vec3 color, ou
 		}
 		lin = max(lin, clamp(d, 0.0, 1.0));
 	}
+	// the time of day (pt_q3_daytime, offline): the game's flat fog colour as the sky's light goes
+	if (global_ubo.q3_daytime_sky.w > 0.0)
+		color *= global_ubo.q3_daytime_sky.rgb;
 	return f;
 }
 
@@ -520,6 +523,8 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 	q3_light_held = 1.0;
 	// (that room: the light with no trace, the most - below 0 none - and how much that most holds)
 	float span_lo = 0.0, span_hi = -1.0, span_t = 1.0;
+	// (how much this place's light is the open sky's and the sun's, for the time of day below)
+	float day_open = 0.0;
 #define Q3_LIGHT_ADD(x) { vec3 q3_more = (x); lit += q3_more; add += q3_more; }
 #define Q3_LIGHT_TIMES(x) { lit *= (x); mul *= (x); add *= (x); }
 
@@ -563,6 +568,7 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		float way_len = length(way);
 		// (this place's light is the sun's or the sky's: dynamiclights.c, the picture's fourth number)
 		float way_open = mix(global_textureLod(fill_way, uv0, 0.0).a, global_textureLod(fill_way, uv1, 0.0).a, fz);
+		day_open = way_open;
 		// as a lightmap has a lamp's light: directed x how far the surface faces it
 		// ... reaching round as a room's several lamps and its own walls do
 		// (pt_q3_grid_fill_wrap, q3stages.c)
@@ -1039,6 +1045,26 @@ void q3_compose_light(ivec2 ipos, vec3 normal, vec3 base_color, vec3 lit, out ve
 		}
 	}
 
+	/* THE TIME OF DAY (pt_q3_daytime, offline: q3stages.c, which says what it
+	   can and cannot do). Out of doors - where the light grid's light comes from
+	   open sky - the light the rules give, in the compiler's sense (before the
+	   curve below), is split: up to the open ground's sky-only light it is the
+	   sky's and goes with the sky; over it, the sun's, and goes with the sun on
+	   level ground. Both as shares of the map's own hour, so the map's hour is
+	   the map as it is. Nothing sent: one uniform test. */
+	if (global_ubo.q3_daytime_open.w > 0.0 && day_open > 0.0 && global_ubo.pt_maxlight > 0.0
+		&& abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
+	{
+		const vec3 l = max(lit, vec3(0.0));
+		const float peak = max(l.r, max(l.g, l.b));
+		if (peak > 1e-6)
+		{
+			const float sky_part = min(peak, global_ubo.q3_daytime_open.w * global_ubo.pt_maxlight);
+			const vec3 k = (sky_part * global_ubo.q3_daytime_sky.rgb + (peak - sky_part) * global_ubo.q3_daytime_open.rgb) / peak;
+			Q3_LIGHT_TIMES(mix(vec3(1.0), k, clamp(day_open, 0.0, 1.0)))
+		}
+	}
+
 	// ... and the most (pt_maxlight, global_ubo.h): a lightmap's clip at full light
 	if (global_ubo.pt_maxlight > 0.0 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)
 	{
@@ -1402,6 +1428,19 @@ vec3 q3_compose_fog(ivec2 ipos, vec3 final_color, vec3 mean)
    its own colour, showed black where the game shows it fog-grey: railgun's
    view 0, 0 to 1 against the game's 70 to 79, 770 to 850 units deep in fog
    that is all there at 2560 (2026-12-17). */
+/* THE TIME OF DAY ON WHAT IS DRAWN IN ITS OWN COLOUR (pt_q3_daytime, offline;
+   q3stages.c): a blended card - battery's sea, smoke, a decal - is lit by no
+   light of the map's, so the light rules above never dim it, and battery's sea
+   stayed day-bright at night. Its covering part goes with the sky's light;
+   what is added (a flame, a glow: no cover) keeps its own. Nothing sent: one
+   uniform test. */
+vec4 q3_daytime_effects(vec4 effects)
+{
+	if (global_ubo.q3_daytime_sky.w > 0.0)
+		effects.rgb *= mix(vec3(1.0), global_ubo.q3_daytime_sky.rgb, clamp(effects.a, 0.0, 1.0));
+	return effects;
+}
+
 vec4 q3_compose_fog_effects(vec4 effects, float depth)
 {
 	if (global_ubo.pt_fog_q3_effects <= 0.0 || !q3_fog_exact_on() || depth <= 0.0 || all(equal(effects, vec4(0.0))))

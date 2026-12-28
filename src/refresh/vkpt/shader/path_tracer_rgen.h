@@ -173,6 +173,9 @@ env_map_sky(vec3 direction, bool remove_sun, vec4 q1_fog, bool seen, float pixel
 		float avg = (envmap.x + envmap.y + envmap.z) / 3.0;
 		envmap = mix(envmap, avg.xxx, 0.1) * 0.5;
 #endif
+		// the time of day (pt_q3_daytime, offline; q3stages.c): dimmer at dusk and night, warmer at a low sun
+		if (global_ubo.q3_daytime_sky.w > 0.0)
+			envmap *= global_ubo.q3_daytime_sky.rgb;
 	}
 	return envmap;
 }

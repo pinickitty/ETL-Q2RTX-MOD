@@ -3047,6 +3047,7 @@ static struct {
     vec3_t      sun_dir;            // towards the sun, as Enemy Territory has it
     float       cloud_height;
     bool        has_sun;
+    bool        sun_said;           // that sun is the sky shader's own (not pt_q3_sun_stand_in's)
     vec3_t      sun_light;          // q3map_sun's normalised colour x its intensity
     float       sun_degrees;
     float       sun_elevation;
@@ -3437,7 +3438,7 @@ static float q3_sky_units(void)
     /* (A sky whose script says nothing of its light, neither a sun nor
        q3map_skylight - bremen_final's, lit with options of its compile: what
        the bake has on the open ground is then the sky's, all of it.) */
-    if (q3_light_curve() > 0.f && !q3_sky.has_sun && q3_sky.sky_light <= 0.f && cvar_pt_q3_outdoor_sky
+    if (q3_light_curve() > 0.f && !q3_sky.sun_said && q3_sky.sky_light <= 0.f && cvar_pt_q3_outdoor_sky
         && cvar_pt_q3_outdoor_sky->value > 0.f)
         return max(cvar_pt_q3_outdoor_sky->value - max(Cvar_VariableValue("pt_q3_outdoor_flood"), 0.f), 1.f)
             * max(0.f, cvar_pt_q3_skylight->value);
@@ -3451,8 +3452,9 @@ static float q3_sky_units(void)
 static float q3_outdoor_gain(void)
 {
     const float measured = cvar_pt_q3_outdoor ? cvar_pt_q3_outdoor->value : 0.f;
-    // (a sky that states no light has the bake's measure for its units already, q3_sky_units)
-    if (!q3_sky.has_sun && q3_sky.sky_light <= 0.f)
+    // (a sky that states no light has the bake's measure for its units already, q3_sky_units;
+    // a stand-in sun too - pt_q3_sun_stand_in - whose strength is the bake's measure)
+    if (!q3_sky.sun_said && q3_sky.sky_light <= 0.f)
         return 1.f;
     if (measured <= 0.f || q3_light_curve() <= 0.f || !cvar_pt_q3_outdoor_match || cvar_pt_q3_outdoor_match->value <= 0.f)
         return 1.f;
@@ -3555,10 +3557,14 @@ static cvar_t *cvar_pt_q3_exposure;
 static cvar_t *cvar_pt_q3_exposure_up;
 static cvar_t *cvar_pt_q3_exposure_down;
 
+static void q3_daytime_cvars(void);   // (THE TIME OF DAY, below: registered with these, before a map's cfg runs)
+
 static void q3_sky_cvars(void)
 {
     if (cvar_pt_q3_sky_clouds)
         return;
+
+    q3_daytime_cvars();
 
     // 1 = a Quake III sky's cloud layers move, drawn per ray; 0 = baked still into
     // the cube map, as before. Read when a map's sky is set (the next map load).
@@ -3883,10 +3889,13 @@ static void sky_sun_picture_set(const q3shader_t *sky)
     }
 }
 
+static unsigned q3_sky_sets;        // how many skies were set: pt_q3_sun_stand_in looks again on each
+
 bool vkpt_q3_sky_set(const q3shader_t *sky)
 {
     q3_sky_cvars();
     memset(&q3_sky, 0, sizeof(q3_sky));
+    q3_sky_sets++;
     // the layers' textures in numbers or not, for the sky set below
     // (pt_q3_sky_in_numbers: looked at with the next frame's uploads)
     vkpt_image_sky_layers_changed();
@@ -3900,6 +3909,7 @@ bool vkpt_q3_sky_set(const q3shader_t *sky)
 
     if (sky->has_sun) {
         q3_sky.has_sun = true;
+        q3_sky.sun_said = true;
         VectorScale(sky->sun_color, sky->sun_intensity, q3_sky.sun_light);
         q3_sky.sun_degrees = sky->sun_degrees;
         q3_sky.sun_elevation = sky->sun_elevation;
@@ -4019,11 +4029,246 @@ bool vkpt_q3_sky_layer_image(const image_t *image)
     return false;
 }
 
+/*
+===============================================================================
+
+A SUN IN PLACE OF ONE THE SKY DOES NOT STATE, AND THE TIME OF DAY
+
+(2026-12-28, plan 11.7; review_day/fixes/sunsky117.) The map's sun is its sky
+shader's q3map_sun / q3map_sunExt: the compiler lit the map with it, so its
+traced shadows fall where the lightmaps have theirs. tools/et/et_sun_audit.py
+and et_sun_shadow_check.py measured that on the 28 maps of the check: the
+lightmaps' sunlit and shadowed floors (for a low sun, its sun-facing walls) are
+split best by the stated sun, within 0 to 3 degrees, on every map whose bake
+has sun shadows to speak of (etl_base's moon of strength 5 casts none).
+
+ONE DOES NOT AGREE: bremen_final. Its sky shader states no sun (the one it was
+compiled with did; the released script has none), yet its lightmaps have sharp
+sun shadows (AUC 0.95-0.96, from bearing 211, 57-60 degrees up, floors and
+sun-facing walls; colour 0.91 0.84 1.0, the sunlit floors' over the shaded). With no sun the path
+tracer had none: no player's or object's shadow in the sun, no crisp edge where
+the lightmap's is soft. pt_q3_sun_stand_in "r g b intensity degrees elevation"
+(baseq2/maps/et/bremen_final.cfg) is that sun. OFFLINE ONLY: online (the fair
+lock) the map is as before - a sun that was not there would cast players'
+shadows round corners that the game and the map's other players never had.
+Its strength is the bake's own measure of its open ground (q3_outdoor_each),
+as for a stated sun.
+
+THE TIME OF DAY (pt_q3_daytime, OFFLINE ONLY, default off). The sun moves on a
+day's arc through where the map has it: pt_q3_daytime_shift hours from the
+map's own hour (0 = the map as it is), and with pt_q3_daytime 2 the clock runs
+on from there, pt_q3_daytime_speed game hours a real minute. The arc: a pole
+50 degrees up (a European latitude), set so the map's sun lies 75 degrees
+from it (a summer day) - or on the arc's top, for a sun higher than such a day
+reaches - and on its afternoon side: later hours take it down. The light and
+the sky go with it, always as a share of the map's own hour, so at shift 0
+everything is exactly as without it:
+ - the traced sun: its direction, and its colour and strength through the air
+   it crosses (redder and weaker low down, gone below the horizon);
+ - the sky, drawn and as light: dimmer at twilight and night, warmer when the
+   sun is low (q3_daytime_sky; path_tracer_rgen.h env_map_sky);
+ - the BAKED light out of doors (q3_compose.glsl THE TIME OF DAY), where the
+   light grid's light comes from open sky: what a surface's lightmap holds up
+   to the open ground's sky-only level is the sky's, and goes with the sky;
+   what is over it is the sun's, and goes with the sun on level ground
+   (q3_daytime_open). Rooms lit by lamps are left as they are;
+ - the map's flat fog colour, and the covering part of blended cards drawn in
+   their own colour (smoke, haze, decals: q3_compose.glsl q3_daytime_effects).
+THE LIMIT: the lightmaps are baked. Their sun shadows stay where the map's own
+sun put them; they fade with the sun's share as it sets, and come back as it
+rises, but they do not turn with it. What is traced - a player's, a vehicle's,
+an object's shadow, the shine, a shadow's crisp edge - follows the moving sun.
+So the further from the map's hour, the more the two disagree; near it (within
+an hour or two) they hardly differ. Night is the sky's dim light alone, and a
+night map's moon moves as its sun would. Also not followed (measured,
+sunsky117): a surface drawn in its own colour that is not a blended card -
+battery's sea keeps its day colour at night - and what the grid does not count
+as open (vertex-lit rocks in battery's water); a lamp out of doors dims with
+the sky round it. A map whose sky has no sun (and no stand-in) has no day.
+===============================================================================
+*/
+static cvar_t *cvar_pt_q3_sun_stand_in;
+static cvar_t *cvar_pt_q3_daytime;
+static cvar_t *cvar_pt_q3_daytime_shift;
+static cvar_t *cvar_pt_q3_daytime_speed;
+
+static struct {
+    bool    on;
+    vec3_t  dir;            // towards the sun now
+    float   degrees;        // the same as bearing and height, as q3map_sun has them
+    float   elevation;
+    vec3_t  sun_mul;        // the traced sun's light, x the map's own
+    vec3_t  open_sun;       // the baked sun's share out of doors, x the map's own
+    vec3_t  sky_mul;        // the sky's light, drawn and baked, x the map's own
+    float   sky_level;      // the open ground's sky-only light, share of full light (before the curve)
+} q3_day;
+
+static float q3_clip(float v, float lo, float hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void q3_daytime_cvars(void)
+{
+    if (cvar_pt_q3_daytime)
+        return;
+    // "r g b intensity degrees elevation", as q3map_sun; a sky with a sun of its own ignores it
+    cvar_pt_q3_sun_stand_in = Cvar_Get("pt_q3_sun_stand_in", "", 0);
+    // 0 = off (the map's own sun), 1 = the sun at pt_q3_daytime_shift hours from the map's own,
+    // 2 = and the clock running on from there. Offline only.
+    cvar_pt_q3_daytime = Cvar_Get("pt_q3_daytime", "0", CVAR_ARCHIVE);
+    cvar_pt_q3_daytime_shift = Cvar_Get("pt_q3_daytime_shift", "0", CVAR_ARCHIVE);
+    cvar_pt_q3_daytime_speed = Cvar_Get("pt_q3_daytime_speed", "1", CVAR_ARCHIVE);
+}
+
+// a sky that states no sun gets pt_q3_sun_stand_in's, offline
+static void q3_sun_stand_in(void)
+{
+    static unsigned seen_sets = ~0u;
+    static char seen[MAX_QPATH];
+    static bool seen_lock;
+    const bool lock = Cmd_FairLocked();
+
+    q3_daytime_cvars();
+    if (seen_sets == q3_sky_sets && !strcmp(seen, cvar_pt_q3_sun_stand_in->string) && seen_lock == lock)
+        return;
+    seen_sets = q3_sky_sets;
+    Q_strlcpy(seen, cvar_pt_q3_sun_stand_in->string, sizeof(seen));
+    seen_lock = lock;
+
+    if (q3_sky.sun_said)
+        return;
+    q3_sky.has_sun = false;
+    VectorClear(q3_sky.sun_light);
+
+    float c[6];
+    if (lock || sscanf(cvar_pt_q3_sun_stand_in->string, "%f %f %f %f %f %f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5]) != 6)
+        return;
+    vec3_t colour = { max(c[0], 0.f), max(c[1], 0.f), max(c[2], 0.f) };
+    if (VectorNormalize(colour) <= 0.f || c[3] <= 0.f || c[5] <= 0.f || c[5] > 90.f)
+        return;
+    q3_sky.has_sun = true;
+    VectorScale(colour, c[3], q3_sky.sun_light);
+    q3_sky.sun_degrees = c[4];
+    q3_sky.sun_elevation = c[5];
+}
+
+static void q3_dir_of(float degrees, float elevation, vec3_t out)
+{
+    const float a = DEG2RAD(degrees), e = DEG2RAD(elevation);
+    VectorSet(out, cosf(a) * cosf(e), sinf(a) * cosf(e), sinf(e));
+}
+
+// v turned by `angle` radians about the unit axis k (Rodrigues)
+static void q3_turn(const vec3_t v, const vec3_t k, float angle, vec3_t out)
+{
+    vec3_t kxv;
+    CrossProduct(k, v, kxv);
+    const float c = cosf(angle), s = sinf(angle), kv = DotProduct(k, v) * (1.f - c);
+    for (int i = 0; i < 3; i++)
+        out[i] = v[i] * c + kxv[i] * s + k[i] * kv;
+}
+
+// the sun's light through the air at `elevation` degrees, by channel (Kasten and Young's air mass)
+static void q3_sun_through_air(float elevation, vec3_t out)
+{
+    static const vec3_t thick = { 0.09f, 0.16f, 0.33f };    // the air's take per air mass: blue the most
+    const float e = max(elevation, -1.f);
+    const float mass = 1.f / (sinf(DEG2RAD(max(e, 0.f))) + 0.50572f * powf(e + 1.f + 6.07995f, -1.6364f));
+    for (int i = 0; i < 3; i++)
+        out[i] = expf(-thick[i] * mass);
+    // (gone below the horizon: its disc set over two degrees)
+    VectorScale(out, q3_clip((e + 1.f) / 3.f, 0.f, 1.f), out);
+}
+
+// the sky's light at that height of the sun: full by day, dimmer through twilight, a moonless night's least
+static void q3_sky_at(float elevation, vec3_t out)
+{
+    const float t = q3_clip((elevation + 12.f) / 24.f, 0.f, 1.f);
+    const float level = 0.03f + 0.97f * t * t * (3.f - 2.f * t);
+    // warmer as the sun goes down to the horizon, bluer once it is under it
+    const float low = 1.f - q3_clip(elevation / 15.f, 0.f, 1.f);
+    const float under = q3_clip(-elevation / 8.f, 0.f, 1.f);
+    VectorSet(out, level * (1.f - 0.10f * under), level * (1.f - 0.12f * low * (1.f - under) - 0.02f * under),
+              level * (1.f - 0.28f * low * (1.f - under)));
+}
+
+static void q3_daytime_eval(float time)
+{
+    q3_daytime_cvars();
+    q3_day.on = false;
+
+    const int mode = cvar_pt_q3_daytime->integer;
+    // (only under the map's own sky, where its sun is the one traced: vkpt_evaluate_sun_light)
+    if (mode <= 0 || Cmd_FairLocked() || !q3_sky.has_sun || !cvar_pt_q3_sun->integer || !vkpt_physical_sky_uses_skybox())
+        return;
+
+    float hours = q3_clip(cvar_pt_q3_daytime_shift->value, -12.f, 12.f);
+    if (mode >= 2)
+        hours += time / 60.f * cvar_pt_q3_daytime_speed->value;
+    hours = fmodf(hours + 12.f, 24.f);
+    if (hours < 0.f)
+        hours += 24.f;
+    hours -= 12.f;
+
+    const float e0 = q3_clip(q3_sky.sun_elevation, 1.f, 89.f);
+    vec3_t s0, pole, s;
+    q3_dir_of(q3_sky.sun_degrees, e0, s0);
+
+    // the pole: 50 degrees up, 75 from the map's sun (or the arc's top, for a higher sun)
+    const float lat = DEG2RAD(50.f);
+    const float from_pole = DEG2RAD(min(75.f, 130.f - e0));
+    const float cos_d = q3_clip((cosf(from_pole) - sinf(lat) * sinf(DEG2RAD(e0))) / (cosf(lat) * cosf(DEG2RAD(e0))), -1.f, 1.f);
+    q3_dir_of(q3_sky.sun_degrees - RAD2DEG(acosf(cos_d)), 50.f, pole);
+
+    // the afternoon side: an hour later is lower (at the top either way is)
+    float sense = 1.f;
+    q3_turn(s0, pole, DEG2RAD(7.5f), s);
+    if (s[2] > s0[2])
+        sense = -1.f;
+    q3_turn(s0, pole, sense * DEG2RAD(15.f * hours), s);
+    VectorNormalize(s);
+
+    VectorCopy(s, q3_day.dir);
+    q3_day.elevation = RAD2DEG(asinf(q3_clip(s[2], -1.f, 1.f)));
+    q3_day.degrees = RAD2DEG(atan2f(s[1], s[0]));
+
+    // the light, as shares of the map's own hour's
+    vec3_t air, air0, sky, sky0;
+    q3_sun_through_air(q3_day.elevation, air);
+    q3_sun_through_air(e0, air0);
+    q3_sky_at(q3_day.elevation, sky);
+    q3_sky_at(e0, sky0);
+    const float level = max(sinf(DEG2RAD(q3_day.elevation)), 0.f) / sinf(DEG2RAD(e0));
+    for (int i = 0; i < 3; i++) {
+        q3_day.sun_mul[i] = min(air[i] / max(air0[i], 1e-4f), 2.f);
+        q3_day.open_sun[i] = min(q3_day.sun_mul[i] * level, 2.f);
+        q3_day.sky_mul[i] = min(sky[i] / max(sky0[i], 1e-4f), 1.25f);
+    }
+    q3_day.sky_level = q3_sky_share();
+    q3_day.on = true;
+}
+
+static void q3_daytime_upload(QVKUniformBuffer_t *ubo)
+{
+    Vector4Clear(ubo->q3_daytime_open);
+    Vector4Clear(ubo->q3_daytime_sky);
+    if (!q3_day.on)
+        return;
+    // w: the open ground's sky-only light as a share of full light, 0 = no split (all as the sky)
+    put_vec4(&ubo->q3_daytime_open, q3_day.open_sun[0], q3_day.open_sun[1], q3_day.open_sun[2], max(q3_day.sky_level, 1e-4f));
+    put_vec4(&ubo->q3_daytime_sky, q3_day.sky_mul[0], q3_day.sky_mul[1], q3_day.sky_mul[2], 1.f);
+}
+
 void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
 {
     int n = 0;
 
     time = fmodf(time, 86400.f);   // as vkpt_q3_upload
+
+    // (before the sun picture below: it stands where the time of day has the sun)
+    q3_sun_stand_in();
+    q3_daytime_eval(time);
 
     for (int l = 0; l < q3_sky.num_layers; l++) {
         const q3pstage_t *ps = &q3_sky.layers[l];
@@ -4064,8 +4309,11 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
             eval_tcmods(&q3_sky.sun, time, m1, m2, &turb_amp, &turb_now);
             affine_then(m1, m2);
             stage_colour(&q3_sky.sun, time, colour);
-            sky_perpendicular(e1, q3_sky.sun_dir);
-            put_vec4(&ubo->q3_sky_sun[0], q3_sky.sun_dir[0], q3_sky.sun_dir[1], q3_sky.sun_dir[2], 0.2f);
+            // (where the time of day has the sun now: pt_q3_daytime, THE TIME OF DAY below)
+            vec3_t sun_dir;
+            VectorCopy(q3_day.on ? q3_day.dir : q3_sky.sun_dir, sun_dir);
+            sky_perpendicular(e1, sun_dir);
+            put_vec4(&ubo->q3_sky_sun[0], sun_dir[0], sun_dir[1], sun_dir[2], 0.2f);
             put_vec4(&ubo->q3_sky_sun[1], e1[0], e1[1], e1[2], 0.f);
             put_vec4(&ubo->q3_sky_sun[2], m1[0], m1[1], m1[2], m1[3]);
             put_uvec4(&ubo->q3_sky_sun[3], float_bits(m1[4]), float_bits(m1[5]), (uint32_t)(image - r_images),
@@ -4076,6 +4324,7 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
     }
 
     q3_cloud_shadow_upload(ubo);
+    q3_daytime_upload(ubo);
     q3_grid_fill_upload(ubo);
     q3_bake_fill_upload(ubo);
     q3_flash_upload(ubo);
@@ -4084,6 +4333,7 @@ void vkpt_q3_sky_upload(QVKUniformBuffer_t *ubo, float time)
 bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation)
 {
     q3_sky_cvars();
+    q3_sun_stand_in();
 
     if (!q3_sky.has_sun || !cvar_pt_q3_sun->integer)
         return false;
@@ -4128,6 +4378,15 @@ bool vkpt_q3_sky_sun(vec3_t color, float *degrees, float *elevation)
 
     *degrees = q3_sky.sun_degrees;
     *elevation = q3_sky.sun_elevation;
+
+    // the time of day (pt_q3_daytime: offline, off by default) - where the sun is now,
+    // and its light through the air there as a share of the map's own hour's
+    if (q3_day.on) {
+        for (int i = 0; i < 3; i++)
+            color[i] *= q3_day.sun_mul[i];
+        *degrees = q3_day.degrees;
+        *elevation = q3_day.elevation;
+    }
     return true;
 }
 
