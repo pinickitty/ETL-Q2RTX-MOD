@@ -4142,8 +4142,12 @@ static void q3_sun_stand_in(void)
     VectorClear(q3_sky.sun_light);
 
     float c[6];
-    if (lock || sscanf(cvar_pt_q3_sun_stand_in->string, "%f %f %f %f %f %f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5]) != 6)
+    if (sscanf(cvar_pt_q3_sun_stand_in->string, "%f %f %f %f %f %f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5]) != 6)
         return;
+    if (lock) {
+        Com_Printf("pt_q3_sun_stand_in: not online, this sky has no sun\n");
+        return;
+    }
     vec3_t colour = { max(c[0], 0.f), max(c[1], 0.f), max(c[2], 0.f) };
     if (VectorNormalize(colour) <= 0.f || c[3] <= 0.f || c[5] <= 0.f || c[5] > 90.f)
         return;
@@ -4151,6 +4155,7 @@ static void q3_sun_stand_in(void)
     VectorScale(colour, c[3], q3_sky.sun_light);
     q3_sky.sun_degrees = c[4];
     q3_sky.sun_elevation = c[5];
+    Com_Printf("pt_q3_sun_stand_in: this sky's sun from %g, %g up\n", c[4], c[5]);
 }
 
 static void q3_dir_of(float degrees, float elevation, vec3_t out)
