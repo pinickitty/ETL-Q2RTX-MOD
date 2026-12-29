@@ -33,4 +33,16 @@ float wet_puddle_share(float metallic, float roughness)
 	return 1.0 - smoothstep(water, max(0.30, water + 0.05), roughness);
 }
 
+/* The share of the sun's glare left there (pt_wet_puddle_sun): the puddle,
+   all of its shore and the soaked rim round it (wet code 2 and as smooth as the rim),
+   or a white line of it stood along the water. 1 = in full. */
+float wet_puddle_sun_left(float metallic, float roughness)
+{
+	if (global_ubo.pt_wet <= 0.0 || global_ubo.pt_wet_puddle_sun == 1.0 || metallic >= 0.5)
+		return 1.0;
+	const uint code = uint(round(metallic * 255.0)) & 3u;
+	const float share = code == 3u ? 1.0 : code == 2u ? 1.0 - smoothstep(0.26, 0.36, roughness) : 0.0;
+	return mix(1.0, max(global_ubo.pt_wet_puddle_sun, 0.0), share);
+}
+
 #endif // _WET_PUDDLE_GLSL_

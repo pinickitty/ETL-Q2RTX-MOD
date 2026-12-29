@@ -7459,9 +7459,34 @@ static void fill_thin_tubes(const refdef_t *fd, QVKUniformBuffer_t *ubo)
    in the rain is wet from the start and the test pictures' cg_atmosphericEffects
    0 (at 3 s) leaves it dry. The UBO's pt_wet is the cvar x the level: 0, and the
    shaders do nothing, unless it rains. pt_wet_force 0..1 sets the level. */
-static cvar_t *cvar_pt_wet_ramp, *cvar_pt_wet_dry;
+static cvar_t *cvar_pt_wet_ramp, *cvar_pt_wet_dry, *cvar_pt_wet_puddle_strong;
 static float wet_level;
 static float wet_map_age = -1.f;    // seconds since the world was loaded; < 0: none yet
+
+/* THE FAINT PUDDLES of 9a2c2351 (2026-12-29): every value the stronger look
+   changed or added, as it was. Offline with pt_wet_puddle_strong 0, and ALWAYS
+   online (the stronger look is for offline only: water that mirrors better would
+   show a player round a corner). Written out here, not taken from the cvars'
+   defaults, so a new default never reaches a game online. */
+static void
+wet_puddles_faint(QVKUniformBuffer_t *ubo)
+{
+	ubo->pt_wet_puddles = 0.15f;
+	ubo->pt_wet_puddle_bed = 0.6f;
+	ubo->pt_wet_puddle_wave = 0.09f;
+	ubo->pt_wet_puddle_most = 0.014f;
+	ubo->pt_wet_puddle_sky = 0.1f;
+	ubo->pt_wet_puddle_sky_least = 0.f;
+	ubo->pt_wet_puddle_contrast = 1.f;
+	ubo->pt_wet_puddle_edge = 0.09f;
+	ubo->pt_wet_puddle_f0 = 0.02f;
+	ubo->pt_wet_puddle_depth = 0.f;
+	ubo->pt_wet_puddle_rim = 0.85f;
+	ubo->pt_wet_puddle_sun = 1.f;
+	ubo->pt_wet_puddle_rings = 0.f;
+	ubo->pt_wet_puddle_ring_light = 0.f;
+	ubo->pt_wet_puddle_chop = 0.f;
+}
 
 static void
 wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float frame_time, float wallclock_time)
@@ -7489,8 +7514,11 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 	}
 	const float level = ubo->pt_wet_force >= 0.f ? min(ubo->pt_wet_force, 1.f) : wet_level;
 	ubo->pt_wet = level > 0.f ? max(ubo->pt_wet, 0.f) * level : 0.f;
+	// (no raindrop rings on puddles that only dry)
+	if (fd->rain <= 0.f && ubo->pt_wet_force < 0.f)
+		ubo->pt_wet_puddle_rings = 0.f;
 	/* A puddle's look ONLINE, also over a map cfg's mapcvar (which the lock's hold
-	   lets through): water as offline, but a paler bed and a lower limit, so a
+	   lets through): the faint puddles, with a paler bed and a lower limit, so a
 	   player's reflection stands out from it no more than it did in the puddles
 	   before (review_day/fixes/puddles2, etl_bergen, one puddle: at most 0.006 gave
 	   10 levels of 255 against 12 in the upper part of the reflection but more
@@ -7504,15 +7532,18 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 	   reflection came out clearer, 9.2 against 7.2 (review_day/fixes/puddles3).
 	   With the sky held (pt_wet_puddle_sky) and the new shore it is as before or a
 	   little less in every part. */
-	if (Cmd_FairLocked())
+	const bool online = Cmd_FairLocked();
+	if (online || (cvar_pt_wet_puddle_strong && cvar_pt_wet_puddle_strong->value <= 0.f))
+		wet_puddles_faint(ubo);
+	if (online)
 	{
-		ubo->pt_wet_puddle_water = atof(cvar_pt_wet_puddle_water->default_string);
 		ubo->pt_wet_puddle_bed = 0.7f;
 		ubo->pt_wet_puddle_wave = 0.045f;
 		ubo->pt_wet_puddle_most = 0.004f;
-		ubo->pt_wet_puddle_sky = atof(cvar_pt_wet_puddle_sky->default_string);
-		ubo->pt_wet_puddle_shine = atof(cvar_pt_wet_puddle_shine->default_string);
-		ubo->pt_wet_puddle_rough = atof(cvar_pt_wet_puddle_rough->default_string);
+		ubo->pt_wet_puddle_water = 1.f;
+		ubo->pt_wet_puddle_shine = 1.75f;
+		ubo->pt_wet_puddle_rough = 0.05f;
+		ubo->pt_wet_puddle_scale = 0.00625f;
 		if (ubo->pt_wet > 0.f && ubo->pt_q3_shine_most <= 0.f)
 			ubo->pt_q3_shine_most = 0.1f;   // (maps/et.cfg's)
 	}
@@ -12871,6 +12902,7 @@ vkpt_init_frontend(void)
 	// WET SURFACES' ramp, seconds from dry to wet and back (wet_update)
 	cvar_pt_wet_ramp = Cvar_Get("pt_wet_ramp", "30", 0);
 	cvar_pt_wet_dry = Cvar_Get("pt_wet_dry", "120", 0);
+	cvar_pt_wet_puddle_strong = Cvar_Get("pt_wet_puddle_strong", "1", 0);   // (0: wet_puddles_faint)
 
 	// 1 = the same eye as everywhere else; the video menu's "eye adjustment vs
 	// bots" picks a faster one (prepare_ubo)

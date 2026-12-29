@@ -42,6 +42,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #include "restir_gi.h"
 #include "projection.glsl"
 #include "caustics.h"
+#include "wet_puddle.glsl"      // a rain puddle's share of a surface
 
 // 0 = no caustics, 1 = pt_caustics 1's shadow-ray factor, 2 = that and the photon
 // grid's light (pt_caustics 2, on frames its photon pass runs - path_tracer.c)
@@ -850,7 +851,7 @@ direct_lighting_restir(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq,
 			shadow_cull_mask);
 
 		high_freq += sun_diffuse;
-		o_specular += sun_specular;
+		o_specular += sun_specular * wet_puddle_sun_left(primary_metallic, primary_roughness);
 	}
 
 	// Spatial results are for this frame only. Feeding the spatially reused reservoir
@@ -1214,7 +1215,7 @@ direct_lighting(ivec2 ipos, bool is_odd_checkerboard, out vec3 high_freq, out ve
 			shadow_cull_mask);
 
 		high_freq += direct_sun_diffuse;
-		o_specular += direct_sun_specular;
+		o_specular += direct_sun_specular * wet_puddle_sun_left(primary_metallic, primary_roughness);
 	}
 
 	o_specular = demodulate_specular(primary_base_reflectivity, o_specular);

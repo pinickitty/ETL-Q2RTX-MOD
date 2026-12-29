@@ -194,10 +194,12 @@ bounce_texture_lod(Triangle triangle, uint tex_index, float cone_width, vec3 ray
    whole sky, so its clouds keep their contrast; a wall, a lamp or a player in the
    water is not touched. The average is taken of the sky as it is, cloud layers and
    time of day with it: eight fixed directions, 25 and 50 degrees up. */
-float puddle_sky_held(float shown)
+vec3 puddle_sky(vec3 direction, float shown)
 {
-	if (global_ubo.pt_wet_puddle_sky <= 0.0)
-		return 1.0;
+	const vec3 sky = env_map_seen(direction, true, 0.0) * shown;
+	const bool as_drawn = global_ubo.pt_wet_puddle_sky_least <= 0.0 && global_ubo.pt_wet_puddle_contrast == 1.0;
+	if (global_ubo.pt_wet_puddle_sky <= 0.0 && as_drawn)
+		return sky;
 	float sum = 0.0;
 	for (int i = 0; i < 8; i++)
 	{
@@ -205,7 +207,14 @@ float puddle_sky_held(float shown)
 		const vec2 up = (i & 1) == 0 ? vec2(0.906, 0.423) : vec2(0.643, 0.766);
 		sum += luminance(env_map_sky(vec3(cos(a) * up.x, sin(a) * up.x, up.y), true, vec4(0.0), false, 0.0));
 	}
-	return min(1.0, global_ubo.pt_wet_puddle_sky / max(sum * 0.125 * shown, 1e-6));
+	const float mean = max(sum * 0.125 * shown, 1e-6);
+	float held = global_ubo.pt_wet_puddle_sky > 0.0 ? min(1.0, global_ubo.pt_wet_puddle_sky / mean) : 1.0;
+	if (as_drawn)
+		return sky * held;
+	// (pt_wet_puddle_sky_least: a dark sky lifted; pt_wet_puddle_contrast: its contrast about the average)
+	if (mean < global_ubo.pt_wet_puddle_sky_least)
+		held = min(global_ubo.pt_wet_puddle_sky_least / mean, 8.0);
+	return sky * held * pow(clamp(luminance(sky) / mean, 0.05, 4.0), global_ubo.pt_wet_puddle_contrast - 1.0);
 }
 
 /* pt_bounce_transparent: A SEE-THROUGH SURFACE'S GLOW IN A GLOSSY REFLECTION.
@@ -984,7 +993,7 @@ indirect_lighting(
 				if (water > 0.0)
 				{
 					const float shown = global_ubo.pt_env_scale * min(global_ubo.pt_sky_brightness, 1.0);
-					env = mix(env, env_map_seen(bounce_direction, true, 0.0) * shown * puddle_sky_held(shown), water);
+					env = mix(env, puddle_sky(bounce_direction, shown), water);
 				}
 			}
 			
