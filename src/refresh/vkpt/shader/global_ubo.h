@@ -548,8 +548,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	UBO_CVAR_DO(pt_q3_caustics_speed, 1.0) /* pt_q3_caustics: how fast the ripples drift. Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_caustics_depth, 512) /* pt_q3_caustics: the deepest water (world units under its face) that throws them; the pattern also fades with depth (e^-depth/256). Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_caustics_sharp, 0.8) /* pt_q3_caustics: how far the ripples fold the light at pt_q3_caustics_focus and deeper (kappa, the bend over the ripples' size; 0-1.6). 0.3 = soft bright patches, 0.8 = a net of bright lines on a darker bed (seen through the water at about half: the pools of capuzzo, et_village, et_mor), 1+ = thinner, sparser lines. Its mean stays 1 (path_tracer_rgen.h q3_caustics). Live. APPENDED AT THE END. */ \
-	UBO_CVAR_DO(pt_q3_smoke_light, 0) /* VOLUMETRIC SMOKE, OFFLINE (2026-12-28, plan 11.3, review_day/fixes/smoke113; client etl.c VOLUMETRIC SMOKE, path_tracer_hit_shaders.h, q3_smoke_transmittance below). ET's smoke (smokepuff and every blended shader with smoke in its name: the smoke bomb, airstrike and artillery smoke, explosions, trails, chimneys) is flat grey cards, unlit, as stock GL1 draws it. 1: each puff takes the light grid's light where it is, its directed part dimmed by the smoke toward it and its ambient by the smoke round it (a cloud bright on its sun side, dark at its heart and underneath), in the game's numbers x that light / pt_q3_smoke_light_ref; the puffs (the black ones too) hide the sun from what is under them, the traced sun and the sun's share of the lightmap (pt_q3_smoke_shadow): a soft shadow; a gun's flash or an explosion lights them (pt_q3_smoke_flash). The cards' alpha - how much they hide - is never changed. Held at 0 online (fair lock: the pt_ rule, and the client tests Cmd_FairLocked): the stock look there. Live. APPENDED AT THE END. */ \
-	UBO_CVAR_DO(pt_q3_smoke_light_ref, 0.6) /* pt_q3_smoke_light: the light (a share of full light, as the game lights a model: ambient x 0.5 + directed) at which a puff shows exactly as stock; less = brighter smoke everywhere. Client, live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_light, 0) /* VOLUMETRIC SMOKE, OFFLINE (2026-12-28, plan 11.3, review_day/fixes/smoke113, smoke2; client etl.c VOLUMETRIC SMOKE, path_tracer_hit_shaders.h, path_tracer_transparency.glsl q3_smoke_relit, q3_smoke_transmittance below). ET's smoke (smokepuff and every blended shader with smoke in its name: the smoke bomb, airstrike and artillery smoke, explosions, trails, chimneys) is flat grey cards, unlit, as stock GL1 draws it. 1: each puff takes the light where it is - the game's own grey in full light, dimmer in shade and at night (pt_q3_smoke_light_ref) - and the cloud shades itself, lighter toward the light and darker on its far side (pt_q3_smoke_contrast), its mean kept; the puffs (the black ones too) hide the sun from what is under them, the traced sun and the sun's share of the lightmap (pt_q3_smoke_shadow): a soft shadow; a gun's flash or an explosion lights them (pt_q3_smoke_flash). The cards' alpha - how much they hide - is never changed. Held at 0 online (fair lock: the pt_ rule, and the client tests Cmd_FairLocked): the stock look there. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_light_ref, 0.6) /* pt_q3_smoke_light: the light (a share of full light, as the game lights a model: ambient x 0.5 + directed x 0.6) at or above which a puff has stock's brightness; below it its numbers x the root of its share, 0.42 at least. Smoke is never brighter than stock by its place (noon came out x1.5 before 2026-12-28 evening). Client, live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_smoke_density, 1) /* pt_q3_smoke_light: how much light the smoke stops, x the cards' own (each -ln(1 - alpha x 0.5) through its middle): its shade inside the cloud and its shadow. Not its cover (the cards are drawn as they are). Client, live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_smoke_shadow, 0.8) /* pt_q3_smoke_light: how much of a surface's baked sun the smoke above it takes away (its lightmap's light x 1 - this x the open sky's share x (1 - what the smoke lets through), where it faces the sun); the traced sun is dimmed in full. 0 = no shadow on lightmapped surfaces. Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_q3_smoke_flash, 1) /* pt_q3_smoke_light: a lit puff takes a gun's flash and an explosion's light (the GL1 dlights, q3_flash) as pt_q3_gl1_smoke does: its numbers x (1 + this x GL1's factor at the card). 0 = none. Live. APPENDED AT THE END. */ \
@@ -558,7 +558,9 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	UBO_CVAR_DO(pt_wet_puddle_water, 1) /* A RAIN PUDDLE AS WATER (2026-12-28, review_day/fixes/puddles2; wet.glsl, wet_puddle.glsl, indirect_lighting.rgen, q3_compose.glsl q3_shine_cap). Puddles read as pale sheets of the ground's own texture: they reflected the sky's light (one even colour under pt_q3_sky_even, on bremen some 5 x the sky drawn) at twice water's strength, held to pt_wet_puddle_shine x the light of the very texel under them, with a limit that jumped in one pixel at the shore. 1 = a dark bed (pt_wet_puddle_bed), water's Fresnel (2% head on), the sky as it is drawn, a limit without the ground's texture in it (pt_wet_puddle_most) reached in a curve, a soft and more ragged shore, a slight still unevenness (pt_wet_puddle_wave). 0 = as before, exactly. Online this and the three below are fixed whatever a map's cfg says, with pt_wet_puddle_bed 0.7 and pt_wet_puddle_most 0.006, so a player's reflection stands out no more than it did before (main.c wet_update). Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_wet_puddle_bed, 0.6) /* pt_wet_puddle_water: the ground under a puddle, x the wet ground's albedo (0.7 without it). Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_wet_puddle_wave, 0.045) /* pt_wet_puddle_water: how far a puddle's surface leans (a slope), in low waves ~60 and ~23 units long that do not move: a wall's reflected edge is not ruler-straight. Fades out where a pixel covers 2..8 units. 0 = level. Live. APPENDED AT THE END. */ \
-	UBO_CVAR_DO(pt_wet_puddle_most, 0.014) /* pt_wet_puddle_water: a puddle's reflection adds no more than pt_wet_puddle_shine x what a surface of this albedo shows in the light there. Live. APPENDED AT THE END. */
+	UBO_CVAR_DO(pt_wet_puddle_most, 0.014) /* pt_wet_puddle_water: a puddle's reflection adds no more than pt_wet_puddle_shine x what a surface of this albedo shows in the light there. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_contrast, 1.0) /* pt_q3_smoke_light: how strongly a cloud shades itself (path_tracer_hit_shaders.h): its side toward the light above the mean, its far side below, the cloud's mean kept. 0 = none, more = stronger (1.5 a strong sun, 2 hard). Offline only, with the rest. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_q3_smoke_puff, 0.6) /* pt_q3_smoke_light: how round each puff looks: its edge toward the light this much lighter, the other this much darker, its mean kept. 0 = none (a dense cloud then looks nearly flat). Offline only, with the rest. Live. APPENDED AT THE END. */
 
 /* FIELD LAYOUT of the path-tracer screen images (pt_fullres_fields / pt_field_offset).
  *
@@ -1246,15 +1248,16 @@ bool fog_march_discarded()
 
 /*
 =================
-q3_smoke_tau, q3_smoke_transmittance, q3_smoke_scattered
+q3_smoke_tau, q3_smoke_transmittance, q3_smoke_taus
 
 VOLUMETRIC SMOKE (plan 11.3, pt_q3_smoke_light; client etl.c). The optical depth of ET's
 smoke along the half line from p the way dir (unit): through the client's soft balls, each
 sigma x (1 - (d/R)^2). 0 where there are none - always online, where the client hands none.
 One test against the ball round them all first. What it lets through straight is
-exp(-tau) (the sun on a surface under it); what reaches a puff inside the cloud also comes
-scattered on through it, so a cloud's heart is not black: two octaves, the second at
-0.15 of the depth (as film renderers fake multiple scattering).
+exp(-tau) (the sun on a surface under it). q3_smoke_taus: the three depths a lit puff at p
+needs (path_tracer_hit_shaders.h), in one pass over the balls: toward the light (`way`), along
+the whole line of the light's way through p, and before p on the eye's ray (`view`, p being
+`eye` units along it).
 =================
 */
 float q3_smoke_tau(vec3 p, vec3 dir)
@@ -1291,10 +1294,31 @@ float q3_smoke_transmittance(vec3 p, vec3 dir)
 	return exp(-q3_smoke_tau(p, dir));
 }
 
-float q3_smoke_scattered(vec3 p, vec3 dir)
+void q3_smoke_taus(vec3 p, vec3 way, vec3 view, float eye, out float toward, out float whole, out float before)
 {
-	const float tau = q3_smoke_tau(p, dir);
-	return 0.5 * exp(-tau) + 0.5 * exp(-0.15 * tau);
+	toward = whole = before = 0.0;
+	const int n = min(int(global_ubo.q3_smoke_info.x), MAX_Q3_SMOKE);
+	for (int i = 0; i < n; i++)
+	{
+		const vec4 s = global_ubo.q3_smoke[i];
+		const vec3 c = s.xyz - p;
+		const float r2 = s.w * s.w, cc = dot(c, c);
+		const float bw = dot(c, way), bv = dot(c, view);
+		const float w2 = r2 - (cc - bw * bw), v2 = r2 - (cc - bv * bv);
+		const float k = global_ubo.q3_smoke_sigma[i >> 2][i & 3] / r2;
+		// the integral of 1 - (d^2 + s^2) / R^2, as q3_smoke_tau
+		if (w2 > 0.0)
+		{
+			const float h = sqrt(w2), s0 = clamp(-bw, -h, h);
+			whole += k * (4.0 / 3.0) * w2 * h;
+			toward += k * ((2.0 / 3.0) * w2 * h - w2 * s0 + s0 * s0 * s0 / 3.0);
+		}
+		if (v2 > 0.0)
+		{
+			const float h = sqrt(v2), s0 = clamp(-eye - bv, -h, h), s1 = clamp(-bv, -h, h);
+			before += k * (v2 * (s1 - s0) - (s1 * s1 * s1 - s0 * s0 * s0) / 3.0);
+		}
+	}
 }
 
 #endif

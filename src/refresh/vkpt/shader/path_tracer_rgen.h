@@ -738,6 +738,7 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 	ray_payload_effects.dominant_alpha = 0.0;
 	ray_payload_effects.decal_filter = 0xffffffffu;
 	ray_payload_effects.d3_glow = uvec2(0);
+	ray_payload_effects.smoke_light = uvec2(0);
 #ifndef KHR_RAY_QUERY
 	ray_payload_effects.rayTmax = ray.t_max;
 #endif
@@ -798,10 +799,13 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				break;
 
 			case SBTO_SPRITE: // sprites
-				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT);
+				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT, ray.direction, hitT);
 				// (plan 11.3, pt_q3_smoke_soft) a lit puff fading out in front of what is behind it
 				if (pt_sprite_soft > 0.0 && transparent.a > 0.0)
 					transparent *= clamp((ray.t_max - hitT) / pt_sprite_soft, 0.0, 1.0);
+				// (smoke2) ... and its light, gathered apart from its colour (q3_smoke_relit)
+				if (pt_sprite_light.w > 0.0 && transparent.a > 0.0)
+					update_payload_smoke_light(ray_payload_effects, pt_sprite_light * transparent.a);
 				// (gl1_19) an Enemy Territory soft add: summed as the game's screen stacks them
 				if (transparent.a < -2.5)
 				{

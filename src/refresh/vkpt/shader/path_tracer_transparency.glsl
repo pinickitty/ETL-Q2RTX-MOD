@@ -161,6 +161,34 @@ void update_payload_d3glow(inout RayPayloadEffects rp, vec3 shown)
 	rp.d3_glow = packHalf4x16(sum);
 }
 
+/* LIT SMOKE (pt_q3_smoke_light, offline; pt_logic_sprite, review_day/fixes/smoke2). A puff's
+   light is not put into its colour: the cards are laid over one another in GL1's drawing order,
+   the puffs of one shader all share one place in it, and cards of one place stack as the rays
+   happen to meet them - the same in stock's one grey, but with a light of its own on each card
+   the order flipped along the cards' triangle edges: straight 45 degree bands, far dark puffs
+   over near bright ones. So the cards are laid flat, as stock's, and their light is gathered
+   beside them as a weighted sum (.w the weights: each card's cover x its brightness x how much
+   of it the eye sees through the smoke before it), whose mean q3_smoke_relit puts on the
+   finished stack once. */
+void update_payload_smoke_light(inout RayPayloadEffects rp, vec4 light)
+{
+	rp.smoke_light = packHalf4x16(min(unpackHalf4x16(rp.smoke_light) + light, vec4(60000.0)));
+}
+
+// the stack of effects t (premultiplied light) with its numbers x the smoke's mean light; its cover stays
+vec4 q3_smoke_relit(in RayPayloadEffects rp, vec4 t)
+{
+	if ((rp.smoke_light.x | rp.smoke_light.y) == 0u || t.a <= 1.0 / 512.0 || global_ubo.pt_maxlight <= 0.0)
+		return t;
+	const vec4 sum = unpackHalf4x16(rp.smoke_light);
+	if (sum.w <= 0.0)
+		return t;
+	const float white = global_ubo.pt_maxlight * t.a;
+	const vec3 c = clamp(t.rgb / white, vec3(0.0), vec3(1.0));
+	const vec3 over = max(t.rgb - c * white, vec3(0.0));    // (what is brighter than full light stays)
+	return vec4(srgb_to_linear(min(linear_to_srgb(c) * (sum.rgb / sum.w), vec3(1.0))) * white + over, t.a);
+}
+
 /* (gl1_19) one more Enemy Territory soft add (pt_logic_sprite, etl_fx_soft_add): its
    -ln(1 - s) summed in the same place, .w 1 marking the sum as ET's (Doom 3's never
    share a map with it) */
@@ -289,7 +317,7 @@ vec4 et_soft_compose(in RayPayloadEffects rp, vec4 et, vec4 t)
 
 vec4 get_payload_transparency(in RayPayloadEffects rp)
 {
-	vec4 t = unpackHalf4x16(rp.transparency);
+	vec4 t = q3_smoke_relit(rp, unpackHalf4x16(rp.transparency));
 	t.rgb += d3_glow_radiance(rp);
 	vec4 et = et_soft_layer(rp);
 	if (et.a > 0.0)
@@ -308,7 +336,7 @@ vec4 get_payload_transparency_with_fog(in RayPayloadEffects rp, float t_max)
 	{
 		blend_fogs(rp, distances.y, t_max, accumulator);
 
-		vec4 ray_transparency = unpackHalf4x16(rp.transparency);
+		vec4 ray_transparency = q3_smoke_relit(rp, unpackHalf4x16(rp.transparency));
 		accumulator = alpha_blend_premultiplied(ray_transparency, accumulator);
 
 		current_dist = distances.x;

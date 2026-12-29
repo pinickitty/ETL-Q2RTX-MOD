@@ -384,6 +384,10 @@ struct RayPayloadEffects {
    // rgb), clipped and turned into light when read (d3_glow_radiance). Adding
    // does not care about the order the hits come in.
    uvec2 d3_glow;
+   // pt_q3_smoke_light: the light on Enemy Territory's smoke along the ray, a weighted sum
+   // (half4x16: rgb light x weight, w weight) read as its mean (q3_smoke_relit). Adding does
+   // not care about the order the hits come in. 0 = no lit smoke.
+   uvec2 smoke_light;
 #ifndef KHR_RAY_QUERY
    // Store TMax in the payload because gl_RayTmaxEXT changes while the ray is being traced.
    // See the GLSL_EXT_ray_tracing spec near "description for gl_RayTminEXT and gl_RayTmaxEXT"

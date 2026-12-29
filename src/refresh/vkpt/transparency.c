@@ -1615,6 +1615,19 @@ static int write_quad_geometry(vec3_t* vertex_positions, uint32_t* sprite_info, 
 				memcpy(&sprite_info[4], &side, sizeof(uint32_t));
 			}
 		}
+		/* (pt_q3_smoke_light, offline) a puff of Enemy Territory smoke while the client lights it: its
+		   middle and how far from it its round body reaches, in that texel (pt_logic_sprite) */
+		else if (fd->num_q3_smoke > 0 && q->blend == DECAL_BLEND && (q->flags & R_QUAD_COLOR) && !(q->flags & R_QUAD_ST))
+		{
+			vec3_t e1, e2;
+			float ball[4];
+			VectorSubtract(q->corner[1], q->corner[0], e1);
+			VectorSubtract(q->corner[3], q->corner[0], e2);
+			for (int c = 0; c < 3; c++)
+				ball[c] = 0.5f * (q->corner[0][c] + q->corner[2][c]);
+			ball[3] = 0.225f * (VectorLength(e1) + VectorLength(e2));
+			memcpy(&sprite_info[4], ball, sizeof(ball));
+		}
 		/* an effect picture's (EFFECT MATERIALS): added as Doom 3 added it, in
 		   the display's values (pt_d3_glow); the alpha slot its brightness,
 		   its tint folded into the colour - scaled to its brightest channel,

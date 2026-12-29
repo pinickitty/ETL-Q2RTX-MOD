@@ -185,10 +185,15 @@ vec3 q3_gl1_point_light(vec3 at)
    a lit puff of ET smoke, which would otherwise show its straight cut where it meets a floor or
    a stair; 0 = none. Its callers (path_tracer_sprite.rahit, trace_effects_ray's ray query) do it. */
 float pt_sprite_soft = 0.0;
+/* (smoke2, pt_q3_smoke_light) ... and that card's light for the payload's sum: rgb its light x its
+   weight, w the weight, before the card's own cover (update_payload_smoke_light); 0 = none */
+vec4 pt_sprite_light = vec4(0.0);
 
-vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
+// `ray_dir`, `hit_t`: the ray's way (unit) and how far along it the card is, for the smoke before it
+vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at, vec3 ray_dir, float hit_t)
 {
 	pt_sprite_soft = 0.0;
+	pt_sprite_light = vec4(0.0);
 	const vec3 barycentric = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 	
 	vec2 uv;
@@ -341,27 +346,60 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at)
 			vec3 tint = (info.z != 0u) ? vec3(float((info.z >> 24) & 0xffu), float((info.z >> 16) & 0xffu),
 			                                  float((info.z >> 8) & 0xffu)) / 255.0 : vec3(1.0);
 			vec3 shown = clamp(linear_to_srgb(clamp(picture, vec3(0.0), vec3(1.0))) * tint, vec3(0.0), vec3(1.0));
-			/* (plan 11.3, pt_q3_smoke_light; client etl.c VOLUMETRIC SMOKE) a puff of smoke in the
-			   light where it is: its numbers x the light the client found for it, in the tint's low
-			   byte (255 = unlit, every other card): the whole, 2^((n - 16) / 6) from its top 5 bits,
-			   and the directed share of it, n / 7 from the low 3, which is dimmed here, point by point,
-			   by the smoke between the card and the way that light comes (straight and scattered on:
-			   global_ubo.h q3_smoke_scattered) - and the flashes' light */
+			/* (plan 11.3, smoke2: pt_q3_smoke_light; client etl.c VOLUMETRIC SMOKE) a puff of smoke in
+			   the light where it is. Its colour stays stock's; its light goes to the payload's
+			   weighted sum (pt_sprite_light, path_tracer_transparency.glsl q3_smoke_relit), which
+			   takes every blended card's (1 for one that is not lit), so what is mixed with the
+			   smoke keeps its part. From the tint's low byte (255 = unlit): the place's light,
+			   2^((n - 30) / 24) from its top 5 bits, at most 1 (stock's own grey), and the directed
+			   share of it, n / 7 from the low 3 bits. */
 			const uint smoke_byte = info.z & 0xffu;
-			const bool smoke_lit = global_ubo.pt_q3_smoke_light > 0.0 && info.z != 0u && smoke_byte != 255u && smoke_byte != 0u;
+			const bool smoke_on = global_ubo.q3_smoke_info.x > 0.0 && global_ubo.pt_q3_smoke_light > 0.0;
+			const bool smoke_lit = smoke_on && info.z != 0u && smoke_byte != 255u && smoke_byte != 0u;
 			if (smoke_lit)
-			{
-				const float smoke_k = float(smoke_byte & 7u) / 7.0;
-				// (the sun's way where the map has one: the light the grid has from about there is mostly its)
-				const vec3 smoke_way = (global_ubo.sun_visible != 0) ? global_ubo.sun_direction : global_ubo.q3_smoke_way.xyz;
-				const float smoke_t = (smoke_k > 0.0) ? q3_smoke_scattered(at, smoke_way) : 1.0;
-				shown = min(shown * (exp2((float(smoke_byte >> 3) - 16.0) / 6.0) * (1.0 - smoke_k + smoke_k * smoke_t)), vec3(1.0));
 				pt_sprite_soft = max(global_ubo.pt_q3_smoke_soft, 0.0);
-			}
 			// (light17) lit by a gun's flash or an explosion as a surface is (pt_q3_gl1_smoke)
-			const float flash_k = max(global_ubo.pt_q3_gl1_smoke, smoke_lit ? global_ubo.pt_q3_smoke_flash : 0.0);
-			if (flash_k > 0.0 && global_ubo.q3_flash[1].w < 0.0)
-				shown = min(shown * (vec3(1.0) + flash_k * q3_gl1_point_light(at)), vec3(1.0));
+			const bool flashes = global_ubo.q3_flash[1].w < 0.0;
+			if (global_ubo.pt_q3_gl1_smoke > 0.0 && flashes && !smoke_lit)
+				shown = min(shown * (vec3(1.0) + global_ubo.pt_q3_gl1_smoke * q3_gl1_point_light(at)), vec3(1.0));
+			if (smoke_on && color.a > 0.0)
+			{
+				// (the light's way: the sun's where the map has one - the light the grid has from about there is mostly its)
+				const vec3 way = (global_ubo.sun_visible != 0) ? global_ubo.sun_direction : global_ubo.q3_smoke_way.xyz;
+				float toward, whole, before;
+				q3_smoke_taus(at, way, ray_dir, hit_t, toward, whole, before);
+				vec3 light = vec3(1.0);
+				if (smoke_lit)
+				{
+					/* what comes through a thick scattering cloud falls as 1 / (1 + K tau), not as
+					   e^-tau: its heart is dim, not black. Over its mean along the light's way through
+					   the cloud - log(1 + K whole) / (K whole) - so the cloud as a whole keeps the
+					   place's light, its sun side above it and its far side below. Three fifths at the
+					   directed share, the ambient (mostly from above as well) the other two. */
+					const float K = 0.3;
+					const float x = K * whole;
+					const float mean = x > 1e-3 ? log(1.0 + x) / x : 1.0;
+					const float turn = global_ubo.pt_q3_smoke_contrast * (0.4 + 0.6 * float(smoke_byte & 7u) / 7.0);
+					light = vec3(exp2((float(smoke_byte >> 3) - 30.0) / 24.0)
+					             * max(1.0 + turn * (1.0 / ((1.0 + K * toward) * mean) - 1.0), 0.0));
+					/* ... and each puff is a ball of its own: its edge toward the light lighter, the other
+					   darker, nothing on the whole (its middle and half its side: transparency.c, a
+					   square sprite's; a trail's strip has none) */
+					if ((info.w & 8196u) == 0u && global_ubo.pt_q3_smoke_puff > 0.0)
+					{
+						const vec4 ball = uintBitsToFloat(texelFetch(sprite_texure_buffer, sprite_index * 2 + 1));
+						if (ball.w > 0.0)
+							light *= max(1.0 + global_ubo.pt_q3_smoke_puff * clamp(dot(at - ball.xyz, way) / ball.w, -1.0, 1.0), 0.0);
+					}
+					// ... and the flashes' and explosions' (GL1's dlight factor, as on a surface)
+					const float flash_k = max(global_ubo.pt_q3_gl1_smoke, global_ubo.pt_q3_smoke_flash);
+					if (flash_k > 0.0 && flashes)
+						light *= vec3(1.0) + flash_k * q3_gl1_point_light(at);
+				}
+				// as the eye sees it through the smoke before it; a black card adds no light: no weight
+				const float weight = exp(-before) * max(shown.r, max(shown.g, shown.b));
+				pt_sprite_light = vec4(light, 1.0) * weight;
+			}
 			color.rgb = srgb_to_linear(shown) * global_ubo.pt_maxlight * color.a;
 			return color;
 		}

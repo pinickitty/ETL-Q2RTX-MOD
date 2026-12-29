@@ -37,7 +37,7 @@ hitAttributeEXT vec2 hit_attribs;
 
 void main()
 {
-	vec4 transparency = pt_logic_sprite(gl_PrimitiveID, hit_attribs.xy, gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT);
+	vec4 transparency = pt_logic_sprite(gl_PrimitiveID, hit_attribs.xy, gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT, gl_WorldRayDirectionEXT, gl_HitTEXT);
 	
 	// a darkening decal: a multiply of what is behind (pt_decal_filter)
 	// a Doom 3 added particle: summed in the display's values (pt_d3_glow)
@@ -74,6 +74,9 @@ void main()
 		// commits here, so the ray's t max is still what the geometry ray hit
 		if (pt_sprite_soft > 0.0)
 			transparency *= clamp((gl_RayTmaxEXT - gl_HitTEXT) / pt_sprite_soft, 0.0, 1.0);
+		// (smoke2) ... and its light, gathered apart from its colour (q3_smoke_relit)
+		if (pt_sprite_light.w > 0.0)
+			update_payload_smoke_light(ray_payload, pt_sprite_light * transparency.a);
 		update_payload_transparency(ray_payload, transparency, sprite_order_t(gl_PrimitiveID, gl_HitTEXT));
 		update_payload_dominant(ray_payload, transparency.a, gl_HitTEXT, sprite_dominant_flags(gl_PrimitiveID));
 	}
