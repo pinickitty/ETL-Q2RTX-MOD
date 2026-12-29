@@ -107,6 +107,7 @@ typedef struct
 static qboolean ETE_Near(const float *a, const float *b);
 static int      ETE_Weather(void);
 static int      ETE_RainChoice(void);
+static int      ETE_SmokeChoice(void);
 static qboolean ETE_RainHidden(void);
 static qboolean ETE_RainDrop(qhandle_t shader);
 
@@ -217,6 +218,7 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->dropped_draw2d   = f->dropped_draw2d;
 	s->weather          = ETE_Weather();
 	s->rain_choice      = ETE_RainChoice();
+	s->smoke_choice     = ETE_SmokeChoice();
 	{
 		int ref[6];
 
@@ -913,6 +915,24 @@ static int ETE_RainChoice(void)
 		return -1;
 	}
 	return rain->integer ? 1 : 0;
+}
+
+/* THE LIT SMOKE'S SWITCH (2026-12-29, sys/etl_menu.c: "Lit smoke (RTX):" in ET's
+   options menu): pt_q3_smoke_light, the host's, only handed back to it - 0 or 1,
+   -1 if the host gave none (ete_scene_t.smoke_choice) */
+static int ETE_SmokeChoice(void)
+{
+	static cvar_t *smoke;
+
+	if (!smoke && ete_ri.Cvar_Get)
+	{
+		smoke = ete_ri.Cvar_Get("pt_q3_smoke_light", "", 0);
+	}
+	if (!smoke || !smoke->string[0])
+	{
+		return -1;
+	}
+	return smoke->value > 0.f ? 1 : 0;
 }
 
 /* the weather the client game draws now: the map's, unless cg_atmosphericEffects

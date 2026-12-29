@@ -115,6 +115,7 @@ static cvar_t *etl_model_bodies;    // 1: the bodies made all at once behind the
 static cvar_t *etl_effects;         // 1: its sprites and polys (smoke, flames, marks) as quads
 static cvar_t *etl_rain_width;      // a raindrop's least width on screen, pixels (etl_widen_drop)
 static cvar_t *etl_rain;            // 1: rain on the maps with no weather of their own, 0 none (at once; ET's menu too) - see RAIN
+static cvar_t *etl_smoke_cv;        // pt_q3_smoke_light, the renderer's: smoke in the light, offline only - see VOLUMETRIC SMOKE, THE SMOKE'S SWITCH
 static cvar_t *etl_rain_skip;       // ... but never on these maps (the snow and desert ones), names with spaces between
 static cvar_t *etl_rain_atmosphere; // the rain's drops, wind and gusts, as a map's "atmosphere" key - see RAIN
 static cvar_t *etl_rain_alpha;      // a raindrop's opacity, times the game's at its base; 0 its tip's (etl_widen_drop)
@@ -2059,6 +2060,79 @@ static void etl_rain_choice_frame(void)
     seen = scene->rain_choice;
 }
 
+/* THE SMOKE'S SWITCH (2026-12-29): "Lit smoke (RTX):" on the same page, under
+   GEOLOCATION, bound to the engine's pt_q3_smoke_light - the name of ours, the
+   renderer's (VOLUMETRIC SMOKE), so ET's console switches it too. Unlike the
+   rain's it is for offline only, so ET's is told what ours is worth NOW, looked
+   at every frame: ours offline (whoever set it: the console, the config), 0
+   under the fair lock, ours again when the lock ends (CL_ETL_Disconnect, the
+   next start; a server left in ET's console alone does not end it: etl_net_open).
+   (No ->changed callback: the lock's own sets, FROM_CODE, make none.)
+   A change made in ET (not one told by us) is the player's click. Offline it
+   becomes ours as a set from a menu: the player's own value, which the lock
+   knows as theirs, puts to 0 when they go online and gives back after; archived,
+   the config written at once. Online ours is not even asked (Cvar_SetByVar would
+   refuse each click with a line in the console): ET's goes back to 0, the menu
+   says No again, one line a game says why, and the choice made offline stays
+   where the lock keeps it (Cmd_GetFairLockSaved) and in the config. */
+#define ETL_SMOKE_LATE  30      // frames ET's may differ from what it was told before it is told again
+
+static struct {
+    int     told;       // what ET's has from us, or had from the click we took; -1: tell it
+    int     seen;       // ET's in the last scene, -1 none
+    int     late;
+    bool    said;       // (online) the line in the console
+} etl_smoke_menu;
+
+static void etl_smoke_choice_reset(void)
+{
+    memset(&etl_smoke_menu, 0, sizeof(etl_smoke_menu));
+    etl_smoke_menu.told = etl_smoke_menu.seen = -1;
+}
+
+static void etl_smoke_choice_frame(void)
+{
+    const ete_scene_t *scene = etl.api->scene();
+    const int theirs = scene ? scene->smoke_choice : -1;
+    // under the lock, or it is to start (a frame after ET's network opened, at the first map); not in a
+    // build without it with etl_fair_lock 0: there the console switches ours online too, so the menu does
+    const bool online = Cmd_FairLockOnline();
+
+    if (!online)
+        etl_smoke_menu.said = false;
+    if (theirs < 0) {
+        if (etl_smoke_menu.seen >= 0)
+            etl_smoke_menu.told = -1;   // it lost its cvars (cvar_restart)
+    } else if (etl_smoke_menu.seen >= 0 && theirs != etl_smoke_menu.seen && theirs != etl_smoke_menu.told) {
+        etl_smoke_menu.told = theirs;
+        if (online) {
+            if (!etl_smoke_menu.said)
+                Com_Printf("ET: \"Lit smoke (RTX):\" is for offline play: not changed online, your own choice is kept\n");
+            etl_smoke_menu.said = true;
+        } else if (theirs != (etl_smoke_cv->value > 0.f)) {
+            Cvar_SetByVar(etl_smoke_cv, theirs ? "1" : "0", FROM_MENU);
+            if (theirs == (etl_smoke_cv->value > 0.f)) {    // (a map's cfg may hold it)
+                Com_Printf("ET: \"Lit smoke (RTX):\" %s in its menu: pt_q3_smoke_light %d, saved\n",
+                           theirs ? "on" : "off", theirs);
+                CL_WriteConfig();
+            }
+        }
+    }
+    // told, but ET's is another still (a click in the very frame that took it, a start that dropped it): again
+    if (theirs == etl_smoke_menu.told)
+        etl_smoke_menu.late = 0;
+    else if (++etl_smoke_menu.late > ETL_SMOKE_LATE)
+        etl_smoke_menu.told = -1;
+    etl_smoke_menu.seen = theirs;
+
+    const int ours = !online && etl_smoke_cv->value > 0.f;
+    if (ours != etl_smoke_menu.told) {
+        etl.api->command(va("set pt_q3_smoke_light %d", ours));
+        etl_smoke_menu.told = ours;
+        etl_smoke_menu.late = 0;
+    }
+}
+
 /* ONLINE, ET STARTS IN LEGACY (online47 + online49; vps45 fix 1, online47 review N1).
    A player's first ever online start, with an empty ET home: ET in etl_fs_game
    (legacy_eg) finds no pk3 of that mod to take its ui from ("FS_CL_ExtractFromPakFile:
@@ -2231,6 +2305,7 @@ static bool etl_start(const char *map)
 
     etl.state = ETL_RUNNING;
     etl_fav_sent = false;   // (the new engine: etl_favorites_frame tells it)
+    etl_smoke_choice_reset();   // (... and etl_smoke_choice_frame)
     return true;
 }
 
@@ -2651,6 +2726,7 @@ void CL_ETL_Frame(void)
     }
     etl_paks_poll();
     etl_rain_choice_frame();
+    etl_smoke_choice_frame();
     etl_follow_world();
     etl_own_watch_join();
     if (etl.draw_models && etl_show->integer)
@@ -7715,7 +7791,7 @@ typedef struct {
     float   mass, pos[3], spread;   // optical mass; mass x place, mass x (place^2 + puff radius^2), places from the cell's middle
 } etl_smoke_cell_t;
 
-static cvar_t *etl_smoke_cv, *etl_smoke_ref_cv, *etl_smoke_density_cv;
+static cvar_t *etl_smoke_ref_cv, *etl_smoke_density_cv;
 
 static inline float etl_clampf(float v, float lo, float hi)
 {
@@ -7754,13 +7830,11 @@ static void etl_smoke_light(void)
     static unsigned shown;
 
     fd->num_q3_smoke = 0;
-    if (!etl_smoke_cv)
-        etl_smoke_cv = Cvar_FindVar("pt_q3_smoke_light");
     if (!etl_smoke_ref_cv)
         etl_smoke_ref_cv = Cvar_FindVar("pt_q3_smoke_light_ref");
     if (!etl_smoke_density_cv)
         etl_smoke_density_cv = Cvar_FindVar("pt_q3_smoke_density");
-    if (!etl_smoke_cv || etl_smoke_cv->value <= 0.f || Cmd_FairLocked() || !etl.num_quads)
+    if (etl_smoke_cv->value <= 0.f || Cmd_FairLocked() || !etl.num_quads)
         return;
     const uint64_t t0 = Sys_Microseconds();
     const float density = etl_smoke_density_cv ? max(etl_smoke_density_cv->value, 0.f) : 1.f;
@@ -8086,6 +8160,9 @@ void CL_ETL_Init(void)
     etl_rain_width = Cvar_Get("etl_rain_width", "2", 0);
     etl_rain = Cvar_Get("etl_rain", "1", CVAR_ARCHIVE);
     etl_rain->changed = etl_rain_push;
+    // the renderer's (global_ubo.h, the same default; it registered it before this), made archived here:
+    // ET's menu has it, and a value typed in the console is kept as one clicked there is
+    etl_smoke_cv = Cvar_Get("pt_q3_smoke_light", "0", CVAR_ARCHIVE);
     etl_rain_skip = Cvar_Get("etl_rain_skip", ETL_RAIN_SKIP_DEFAULT, 0);
     etl_rain_skip->changed = etl_rain_push;
     etl_rain_atmosphere = Cvar_Get("etl_rain_atmosphere", ETE_RAIN_ATMOSPHERE, 0);

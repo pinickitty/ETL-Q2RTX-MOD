@@ -32,7 +32,8 @@ extern "C" {
 // version 5 (4b, 2026-12-11): the stock renderer's own counts (ete_scene_t.ref)
 // version 6: the 2D calls. version 7 (2026-12-26): the weather (ete_scene_t.weather)
 // version 8 (2026-12-27): the rain's switch as ET has it (ete_scene_t.rain_choice)
-#define ETE_API_VERSION     8
+// version 9 (2026-12-29): the lit smoke's (ete_scene_t.smoke_choice)
+#define ETE_API_VERSION     9
 
 // ete_scene_t.weather (version 7)
 #define ETE_WEATHER_NONE    0
@@ -408,6 +409,14 @@ typedef struct ete_scene_s {
     // takes it as its own (saved) etl_rain. 0 hides the rain the engine added
     // to this map at once, drops and weather; 1 shows it.
     int         rain_choice;
+
+    // version 9: the engine's pt_q3_smoke_light now - 0 or 1 (anything above 0),
+    // or -1 if the host gave none. The player switches it in ET's own options
+    // menu (OPTIONS -> VIEW, "Lit smoke (RTX):", which the engine adds:
+    // src/etl/sys/etl_menu.c). The engine does nothing with it: the lit smoke is
+    // the host's, offline only; the host takes a change as its own (saved)
+    // pt_q3_smoke_light, and online sets the engine's back to 0.
+    int         smoke_choice;
 } ete_scene_t;
 
 // version 6: a 2D call of the frame (the client's console, cgame's HUD, the

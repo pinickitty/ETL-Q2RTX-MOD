@@ -1,10 +1,12 @@
 /*
- * etl_menu.c - the rain's line in ET's own options menu (2026-12-27).
+ * etl_menu.c - our lines in ET's own options menu: the rain's (2026-12-27) and
+ * the lit smoke's (2026-12-29).
  *
  * Written for Q2RTX; compiled only into etlengine.dll. The rain the engine adds
- * (etl_capture.c RAIN) is switched by the cvar etl_rain. Players see ET's
- * menus only, the legacy mod's offline and eG's online, and a pk3 of ours with
- * a changed menu would be left out on a pure server. So the line is added here,
+ * (etl_capture.c RAIN) is switched by the cvar etl_rain, q2rtx's lit smoke by its
+ * pt_q3_smoke_light. Players see ET's menus only, the legacy mod's offline and
+ * eG's online, and a pk3 of ours with a changed menu would be left out on a pure
+ * server. So the lines are added here,
  * in memory, as the engine reads the menu file for the ui: every .menu file is
  * read through trap_PC_LoadSource -> botlib PC_LoadSourceHandle -> l_precomp.c
  * LoadSourceFile -> LoadScriptFile. etlengine_targets.cmake compiles l_precomp.c
@@ -27,8 +29,22 @@
  * whenever its own changes, and reads it back from the scene (rain_choice,
  * etlengine.h version 8) to keep and save it.
  *
- * A menu that does not have all of this (another version) is left as it is,
- * with one line in the console.
+ * And in its "GEOLOCATION" box, the last of the left column, under ET's
+ * "Share Location:" (cg_allowGeoIP), in the one row still free above the
+ * buttons:
+ *
+ *     Lit smoke (RTX):  Yes / No      pt_q3_smoke_light
+ *
+ * the same way: the box one row taller, the line its last row. That cvar is
+ * q2rtx's too (smoke_choice, version 9): offline only, and online q2rtx keeps
+ * it at 0 here whatever is clicked (src/client/etl.c etl_smoke_choice_frame).
+ * cg_allowGeoIP stands twice in that file (FIRETEAM's "Name Align:" has it by
+ * ET's mistake), so the line is looked for in its own box; and as the column is
+ * full with it, the line is added only where it fits (ETE_MenuFits).
+ *
+ * Each line is added by itself: a menu that does not have what one of them needs
+ * (another version) gets the other one still, and is left as it is where
+ * neither fits, with one line in the console.
  */
 
 #include <stdio.h>
@@ -42,12 +58,28 @@
 script_t *ETE_LoadScriptFile(const char *filename);
 
 #define ETE_MENU_FILE   "ui/options_customise_hud.menu"
-#define ETE_MENU_CVAR   "\"cg_atmosphericEffects\""
 #define ETE_MENU_ROW    "SUBWINDOW_OPTION_COMPUTE_Y("
 #define ETE_MENU_BOX    "SUBWINDOW_OPTION_COMPUTE_H("
-#define ETE_MENU_LABEL  "_(\"Rain (RTX):\")"
-#define ETE_MENU_HELP   "_(\"Ray-traced rain and wet ground on maps with no weather of their own\")"
+#define ETE_MENU_START  "SUBWINDOW_OPTION_Y_START"
+#define ETE_MENU_PAD    "SUBWINDOW_OPTION_Y_PADDING"
 #define ETE_MENU_EDITS  64
+
+/* a line of ours: a YESNO in the row under ET's own YESNO of the cvar <under> */
+typedef struct
+{
+	const char *under;      /* ET's cvar, in quotes */
+	const char *box;        /* its box's <BOX>_Y; NULL: any, but the cvar only once in the file */
+	const char *label, *cvar, *help;
+} ete_menu_line_t;
+
+static const ete_menu_line_t ete_menu_lines[] =
+{
+	{ "\"cg_atmosphericEffects\"", NULL, "Rain (RTX):", "etl_rain",
+	  "Ray-traced rain and wet ground on maps with no weather of their own" },
+	{ "\"cg_allowGeoIP\"", "GEOLOCATION_Y", "Lit smoke (RTX):", "pt_q3_smoke_light",
+	  "Smoke takes the light around it. Offline play only, always off online" },
+};
+#define ETE_MENU_LINES  ((int)(sizeof(ete_menu_lines) / sizeof(ete_menu_lines[0])))
 
 typedef struct
 {
@@ -116,23 +148,185 @@ static qboolean ETE_MenuRow(const char *s, const char **name, int *name_len, con
 	return *num_digits > 0 && *num_digits < 4 && *s == ')';
 }
 
-/* the patched text (malloc'd, its length in *out_len), or NULL to leave the menu as it is */
-static char *ETE_MenuPatch(const char *src, int len, int *out_len)
+/* the next "#define" from <s> on that starts its line (the text is the file's own,
+   comments and all: one behind a // is none), or NULL */
+static const char *ETE_MenuNextDefine(const char *src, const char *s)
 {
-	const char *cvar, *line, *end, *row, *name, *digits, *label, *label_end, *s;
+	const char *p;
+
+	for (s = strstr(s, "#define"); s; s = strstr(s + 1, "#define"))
+	{
+		for (p = s; p > src && (p[-1] == ' ' || p[-1] == '\t'); p--)
+		{
+		}
+		if (p == src || p[-1] == '\n')
+		{
+			return s;
+		}
+	}
+	return NULL;
+}
+
+/* the value of "#define <name> ...", or NULL: none, or more than one (which holds?) */
+static const char *ETE_MenuDefine(const char *src, const char *name, int name_len)
+{
+	const char *s, *p, *value = NULL;
+
+	for (s = ETE_MenuNextDefine(src, src); s; s = ETE_MenuNextDefine(src, s + 1))
+	{
+		p = ETE_MenuSpaces(s + 7);
+		if (!strncmp(p, name, name_len) && !ETE_MenuIsName(p[name_len]))
+		{
+			if (value)
+			{
+				return NULL;
+			}
+			value = ETE_MenuSpaces(p + name_len);
+		}
+	}
+	return value;
+}
+
+/* at *s, after spaces: the word <w> (skipped), and no more letters after it */
+static qboolean ETE_MenuWord(const char **s, const char *w, int len)
+{
+	const char *p = ETE_MenuSpaces(*s);
+
+	if (strncmp(p, w, len) || (ETE_MenuIsName(w[len - 1]) && ETE_MenuIsName(p[len])))
+	{
+		return qfalse;
+	}
+	*s = p + len;
+	return qtrue;
+}
+
+/* A LINE IN A BOX OF ITS OWN PLACE (ete_menu_line_t.box): the box <name> (its _Y)
+   is the last of its column, and with <rows> rows it ends above the buttons
+   (WINDOW_HEIGHT - 22). The column from its top: boxes placed one under the other,
+   #define <BOX>_Y (<ABOVE>_Y + <ABOVE>_H + SUBWINDOW_OPTION_Y_PADDING), the first
+   at SUBWINDOW_OPTION_Y_START; the numbers are ui/menudef.h's (start 32, padding
+   4, SUBWINDOW_OPTION_COMPUTE_H(k) = 4 + 12 * (k + 1)). A column built another way
+   is not one we know: no. */
+static qboolean ETE_MenuFits(const char *src, const char *name, int name_len, int rows)
+{
+	const char *s, *v, *eol, *above;
+	char       box[MAX_QPATH];
+	int        bottom = 4 + 12 * (rows + 1), len, i;
+
+	/* no box placed under it */
+	Q_strncpyz(box, name, name_len + 1);
+	box[name_len - 1] = 'H';
+	for (s = ETE_MenuNextDefine(src, src); s; s = ETE_MenuNextDefine(src, s + 1))
+	{
+		eol = strchr(s, '\n');
+		v   = ETE_MenuSpaces(s + 7);
+		while (ETE_MenuIsName(*v))
+		{
+			v++;    /* (its own name) */
+		}
+		v = strstr(v, box);
+		if (v && (!eol || v < eol) && !ETE_MenuIsName(v[-1]) && !ETE_MenuIsName(v[name_len]))
+		{
+			return qfalse;
+		}
+	}
+
+	v = ETE_MenuDefine(src, "WINDOW_HEIGHT", 13);
+	if (!v || atoi(v) != 448)
+	{
+		return qfalse;
+	}
+	for (i = 0; i < 16; i++)
+	{
+		v = ETE_MenuDefine(src, name, name_len);
+		if (!v)
+		{
+			return qfalse;
+		}
+		if (ETE_MenuWord(&v, ETE_MENU_START, (int)strlen(ETE_MENU_START)))
+		{
+			return (qboolean)(32 + bottom <= 448 - 22);
+		}
+		if (!ETE_MenuWord(&v, "(", 1))
+		{
+			return qfalse;
+		}
+		above = ETE_MenuSpaces(v);
+		for (len = 0; ETE_MenuIsName(above[len]); len++)
+		{
+		}
+		if (len < 3 || len >= (int)sizeof(box) || strncmp(above + len - 2, "_Y", 2))
+		{
+			return qfalse;
+		}
+		Q_strncpyz(box, above, len + 1);
+		box[len - 1] = 'H';
+		v            = above + len;
+		if (!ETE_MenuWord(&v, "+", 1) || !ETE_MenuWord(&v, box, len) || !ETE_MenuWord(&v, "+", 1)
+		    || !ETE_MenuWord(&v, ETE_MENU_PAD, (int)strlen(ETE_MENU_PAD)) || !ETE_MenuWord(&v, ")", 1))
+		{
+			return qfalse;
+		}
+		v = ETE_MenuDefine(src, box, len);
+		if (!v || strncmp(v, ETE_MENU_BOX, strlen(ETE_MENU_BOX)))
+		{
+			return qfalse;
+		}
+		v += strlen(ETE_MENU_BOX);
+		if (*v < '0' || *v > '9')
+		{
+			return qfalse;
+		}
+		bottom  += 4 + 12 * (atoi(v) + 1) + 4;
+		name     = above;
+		name_len = len;
+	}
+	return qfalse;
+}
+
+/* is our line in the text already */
+static qboolean ETE_MenuHas(const char *src, const ete_menu_line_t *ours)
+{
+	return (qboolean)(strstr(src, va("\"%s\"", ours->cvar)) != NULL);
+}
+
+/* the text with that line of ours (malloc'd, its length in *out_len), or NULL to leave it as it is */
+static char *ETE_MenuPatch(const char *src, int len, const ete_menu_line_t *ours, int *out_len)
+{
+	const char *cvar = NULL, *line, *end, *row, *name, *digits, *label, *label_end, *s;
 	char       box[MAX_QPATH], num[16], insert[512], eol[3];
 	int        name_len, num_digits, n, k = -1, moved = 0, size, i, o, from;
 	char       *out;
 
 	ete_menu_num_edits = 0;
-	if (strstr(src, "\"etl_rain\""))
+	if (ETE_MenuHas(src, ours))
 	{
 		return NULL;    /* (a menu with its own line already) */
 	}
 
-	/* ET's own line: YESNO(..., SUBWINDOW_OPTION_COMPUTE_Y(<BOX>_Y, n), ..., _("Atmospheric Effects:"), ..., "cg_atmosphericEffects", _("...")) */
-	cvar = strstr(src, ETE_MENU_CVAR);
-	if (!cvar || strstr(cvar + 1, ETE_MENU_CVAR))
+	/* ET's own line, one only (in that box, if one is named):
+	   YESNO(..., SUBWINDOW_OPTION_COMPUTE_Y(<BOX>_Y, n), ..., _("Atmospheric Effects:"), ..., "cg_atmosphericEffects", _("...")) */
+	for (s = strstr(src, ours->under); s; s = strstr(s + 1, ours->under))
+	{
+		if (ours->box)
+		{
+			for (line = s; line > src && line[-1] != '\n'; line--)
+			{
+			}
+			row = strstr(line, ETE_MENU_ROW);
+			if (!row || row > s || !ETE_MenuRow(row + strlen(ETE_MENU_ROW), &name, &name_len, &digits, &num_digits)
+			    || name_len != (int)strlen(ours->box) || strncmp(name, ours->box, name_len))
+			{
+				continue;
+			}
+		}
+		if (cvar)
+		{
+			return NULL;
+		}
+		cvar = s;
+	}
+	if (!cvar)
 	{
 		return NULL;
 	}
@@ -167,7 +361,7 @@ static char *ETE_MenuPatch(const char *src, int len, int *out_len)
 	/* the box: #define <BOX>_H SUBWINDOW_OPTION_COMPUTE_H(k), one row more */
 	Q_strncpyz(box, name, name_len + 1);
 	box[name_len - 1] = 'H';
-	for (s = strstr(src, "#define"); s; s = strstr(s + 1, "#define"))
+	for (s = ETE_MenuNextDefine(src, src); s; s = ETE_MenuNextDefine(src, s + 1))
 	{
 		const char *p = ETE_MenuSpaces(s + 7);
 
@@ -200,7 +394,7 @@ static char *ETE_MenuPatch(const char *src, int len, int *out_len)
 			}
 		}
 	}
-	if (k < n)
+	if (k < n || (ours->box && !ETE_MenuFits(src, name, name_len, k + 1)))
 	{
 		return NULL;
 	}
@@ -235,13 +429,14 @@ static char *ETE_MenuPatch(const char *src, int len, int *out_len)
 		return NULL;    /* (the file's last line: not where it is) */
 	}
 	Q_strncpyz(eol, end - 2 >= line && end[-2] == '\r' ? "\r\n" : "\n", sizeof(eol));
-	if ((label - line) + (cvar - label_end) + 200 >= (int)sizeof(insert))
+	if ((label - line) + (cvar - label_end)
+	    + (int)(strlen(ours->label) + strlen(ours->cvar) + strlen(ours->help)) + 40 >= (int)sizeof(insert))
 	{
 		return NULL;
 	}
-	Com_sprintf(insert, sizeof(insert), "%.*s%d%.*s" ETE_MENU_LABEL "%.*s\"etl_rain\", " ETE_MENU_HELP ")%s",
+	Com_sprintf(insert, sizeof(insert), "%.*s%d%.*s_(\"%s\")%.*s\"%s\", _(\"%s\"))%s",
 	            (int)(digits - line), line, n + 1, (int)(label - (digits + num_digits)), digits + num_digits,
-	            (int)(cvar - label_end), label_end, eol);
+	            ours->label, (int)(cvar - label_end), label_end, ours->cvar, ours->help, eol);
 	if (!ETE_MenuEdit((int)(end - src), 0, insert))
 	{
 		return NULL;
@@ -279,7 +474,8 @@ static char *ETE_MenuPatch(const char *src, int len, int *out_len)
 	o       += len - from;
 	out[o]   = '\0';
 	*out_len = o;
-	Com_DPrintf("etl_menu: %s: \"Rain (RTX):\" (etl_rain) under row %d, %d rows moved down\n", ETE_MENU_FILE, n, moved);
+	Com_DPrintf("etl_menu: %s: \"%s\" (%s) under row %d, %d rows moved down\n", ETE_MENU_FILE, ours->label,
+	            ours->cvar, n, moved);
 	return out;
 }
 
@@ -287,8 +483,9 @@ script_t *ETE_LoadScriptFile(const char *filename)
 {
 	script_t   *script = LoadScriptFile(filename);
 	const int  want    = (int)strlen(ETE_MENU_FILE);
-	int        have, len;
-	char       *patched;
+	int        have, len, i;
+	char       *text = NULL, *next, left[128];
+	qboolean   known = qfalse;
 	script_t   *again;
 
 	if (!script || !filename)
@@ -301,23 +498,52 @@ script_t *ETE_LoadScriptFile(const char *filename)
 	{
 		return script;
 	}
-	patched = ETE_MenuPatch(script->buffer, script->length, &len);
-	if (!patched)
+
+	/* each line by itself, on the text as the one before left it */
+	len     = script->length;
+	left[0] = '\0';
+	for (i = 0; i < ETE_MENU_LINES; i++)
 	{
-		/* (stock ET 2.60's own menu, etmain/pak0.pk3, has no "Atmospheric Effects:"
-		   line: a pure server's connection reads it before the mod's pk3 is in the path) */
-		if (strstr(script->buffer, ETE_MENU_CVAR) && !strstr(script->buffer, "\"etl_rain\""))
+		const ete_menu_line_t *ours = &ete_menu_lines[i];
+		const char            *src  = text ? text : script->buffer;
+
+		if (strstr(src, ours->under))
 		{
-			Com_Printf("etl_menu: %s left as it is\n", ETE_MENU_FILE);
+			known = qtrue;
+		}
+		if (ETE_MenuHas(src, ours))
+		{
+			continue;
+		}
+		next = ETE_MenuPatch(src, len, ours, &len);
+		if (next)
+		{
+			free(text);
+			text = next;
+			continue;
+		}
+		Q_strcat(left, sizeof(left), va("%s\"%s\"", left[0] ? " and " : "", ours->label));
+	}
+	if (left[0])
+	{
+		/* (stock ET 2.60's own menu, etmain/pak0.pk3, has neither of ET's lines:
+		   a pure server's connection reads it before the mod's pk3 is in the path) */
+		if (known)
+		{
+			Com_Printf("etl_menu: %s %swithout %s: not the menu it is made for\n", ETE_MENU_FILE,
+			           text ? "" : "left as it is, ", left);
 		}
 		else
 		{
-			Com_DPrintf("etl_menu: %s left as it is (no \"Atmospheric Effects:\" line)\n", ETE_MENU_FILE);
+			Com_DPrintf("etl_menu: %s left as it is (none of the lines ours go under)\n", ETE_MENU_FILE);
 		}
+	}
+	if (!text)
+	{
 		return script;
 	}
-	again = LoadScriptMemory(patched, len, script->filename);
-	free(patched);
+	again = LoadScriptMemory(text, len, script->filename);
+	free(text);
 	if (!again)
 	{
 		return script;
