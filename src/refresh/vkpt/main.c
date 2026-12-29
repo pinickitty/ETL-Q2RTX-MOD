@@ -7492,14 +7492,24 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 	/* A puddle's look ONLINE, also over a map cfg's mapcvar (which the lock's hold
 	   lets through): water as offline, but a paler bed and a lower limit, so a
 	   player's reflection stands out from it no more than it did in the puddles
-	   before (review_day/fixes/puddles2, etl_bergen: 10 levels of 255 against 12;
-	   at the offline defaults 22). */
+	   before (review_day/fixes/puddles2, etl_bergen, one puddle: at most 0.006 gave
+	   10 levels of 255 against 12 in the upper part of the reflection but more
+	   than before lower down, on water half as grainy as the old; at 0.004 it is
+	   6-9 against 10-13, and no clearer against the water's grain than it was
+	   (shots/rv_player); at the offline defaults 22). The limit's other factor
+	   (pt_wet_puddle_shine), a puddle's roughness and the map's shine limit being
+	   on at all (pt_q3_shine_most above 0: q3_shine_cap) are held with it, or a
+	   map's cfg could raise the limit by them. */
 	if (Cmd_FairLocked())
 	{
 		ubo->pt_wet_puddle_water = atof(cvar_pt_wet_puddle_water->default_string);
 		ubo->pt_wet_puddle_bed = 0.7f;
 		ubo->pt_wet_puddle_wave = atof(cvar_pt_wet_puddle_wave->default_string);
-		ubo->pt_wet_puddle_most = 0.006f;
+		ubo->pt_wet_puddle_most = 0.004f;
+		ubo->pt_wet_puddle_shine = atof(cvar_pt_wet_puddle_shine->default_string);
+		ubo->pt_wet_puddle_rough = atof(cvar_pt_wet_puddle_rough->default_string);
+		if (ubo->pt_wet > 0.f && ubo->pt_q3_shine_most <= 0.f)
+			ubo->pt_q3_shine_most = 0.1f;   // (maps/et.cfg's)
 	}
 }
 
