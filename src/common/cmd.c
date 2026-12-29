@@ -1975,9 +1975,16 @@ menu or the console is refused - so no one turns the map's fog off or lifts
 its dark rooms against other players. ET's own sv_cvar rules are kept inside
 its engine (cgame); these are the renderer's, which no ET server can see.
 client/etl.c says when (etl_fair_play).
+
+Under the online lock (Cmd_FairLock below) they are held always, whatever
+etl.c said last: the lock starts with the map's registration, etl.c speaks at
+ET's first frame after the load, and a default typed or bound in between ("set
+pt_q3_light_curve 0") was taken - the lock lets defaults through - and stayed
+for the game (2026-12-29, fixes/fairlock_late).
 =================
 */
 static bool map_cvars_held;
+static bool fair_locked;    // (Cmd_FairLock below)
 
 void Cmd_HoldMapCvars(bool hold)
 {
@@ -1986,7 +1993,7 @@ void Cmd_HoldMapCvars(bool hold)
 
 bool Cmd_MapCvarHeld(const char *name)
 {
-    if (!map_cvars_held)
+    if (!map_cvars_held && !fair_locked)
         return false;
     // (and the switch itself, until the game is left)
     if (!Q_stricmp(name, "etl_fair_play"))
@@ -2310,7 +2317,6 @@ static const char *fair_lock_target(const fair_lock_rule_t *r, const cvar_t *var
 
 #define MAX_LOCK_SAVED  1024
 
-static bool         fair_locked;
 static bool         fair_lock_map_locked;   // this map's registration ran under the lock
 static bool         (*fair_lock_wanted)(void);  // client/etl.c: online (and the lock on)
 static cvar_t       **lock_cvars;

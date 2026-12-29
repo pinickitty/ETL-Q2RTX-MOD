@@ -2580,9 +2580,12 @@ void CL_ETL_Frame(void)
     /* FAIR PLAY (common/cmd.c Cmd_HoldMapCvars; Step 7): a game without cheats -
        "map", and every online game - holds the render cvars maps/et.cfg sets,
        as a server holds the game's own by sv_cvar. devmap is for testing.
-       ET's network is off today (net_enabled 0); when a remote server can be
-       joined, that must hold whatever etl_fair_play says. */
-    Cmd_HoldMapCvars(CL_ETL_Active() && (etl_connect->string[0] || etl_fair_play->integer >= 2
+       Online whatever etl_fair_play and etl_devmap say: CL_ETL_Online, as the
+       lock below - a server joined from ET's own console (etl_local_server 1:
+       its network is on) sets no etl_connect, and that alone was asked here
+       until 2026-12-29 (fixes/fairlock_late). While the lock is on
+       Cmd_MapCvarHeld holds them by itself, from the map's load on. */
+    Cmd_HoldMapCvars(CL_ETL_Active() && (CL_ETL_Online() || etl_fair_play->integer >= 2
         || (etl_fair_play->integer == 1 && !etl_devmap->integer)));
     /* and online only, the rest of the picture (common/cmd.c Cmd_FairLock): every
        picture cvar not named free held at its default; the player's own values back
