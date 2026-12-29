@@ -212,7 +212,8 @@ float apply_wet(
 		if (puddle > 0.0)
 		{
 			roughness = mix(roughness, max(global_ubo.pt_wet_puddle_rough, 0.03), puddle);
-			normal = normalize(mix(normal, geo_normal, puddle));
+			// (water: level well before it is all smooth, or the shore's gravel glints stone by stone)
+			normal = normalize(mix(normal, geo_normal, water ? smoothstep(0.0, 0.35, puddle) : puddle));
 			metallic = mix(metallic, 0.0, puddle);
 			base_color *= mix(1.0, water ? clamp(global_ubo.pt_wet_puddle_bed, 0.0, 1.0) : 0.7, puddle);
 			if (water)

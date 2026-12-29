@@ -183,6 +183,31 @@ bounce_texture_lod(Triangle triangle, uint tex_index, float cone_width, vec3 ray
 	return max(0, lod + global_ubo.pt_bounce_lod_bias);
 }
 
+/* HOW MUCH OF THE DRAWN SKY A PUDDLE SHOWS (pt_wet_puddle_sky, 2026-12-29,
+   review_day/fixes/puddles3). A game's sky is a picture, painted as bright as the
+   mapper liked, over ground whose light is held to full light: bremen's overcast is
+   0.31 on average over paving of 0.02, and even the 3% that water reflects looking
+   down made the puddle a pale sheet, brighter than the wet stones round it, cut off
+   along the roof beside it (the limit on what a reflection adds, q3_compose.glsl
+   q3_shine_cap, does not reach that low). So the sky is dimmed in puddles until its
+   AVERAGE is pt_wet_puddle_sky; a sky below it stays as drawn. One share for the
+   whole sky, so its clouds keep their contrast; a wall, a lamp or a player in the
+   water is not touched. The average is taken of the sky as it is, cloud layers and
+   time of day with it: eight fixed directions, 25 and 50 degrees up. */
+float puddle_sky_held(float shown)
+{
+	if (global_ubo.pt_wet_puddle_sky <= 0.0)
+		return 1.0;
+	float sum = 0.0;
+	for (int i = 0; i < 8; i++)
+	{
+		const float a = (float(i) + 0.5) * (M_PI / 4.0);
+		const vec2 up = (i & 1) == 0 ? vec2(0.906, 0.423) : vec2(0.643, 0.766);
+		sum += luminance(env_map_sky(vec3(cos(a) * up.x, sin(a) * up.x, up.y), true, vec4(0.0), false, 0.0));
+	}
+	return min(1.0, global_ubo.pt_wet_puddle_sky / max(sum * 0.125 * shown, 1e-6));
+}
+
 /* pt_bounce_transparent: A SEE-THROUGH SURFACE'S GLOW IN A GLOSSY REFLECTION.
 
    The bounce mask (BOUNCE_RAY_CULL_MASK) has no AS_FLAG_TRANSPARENT, so a surface of
@@ -957,8 +982,10 @@ indirect_lighting(
 			{
 				const float water = min(wet_puddle_share(primary_metallic, primary_roughness) * 3.0, 1.0);
 				if (water > 0.0)
-					env = mix(env, env_map_seen(bounce_direction, true, 0.0) * global_ubo.pt_env_scale
-						* min(global_ubo.pt_sky_brightness, 1.0), water);
+				{
+					const float shown = global_ubo.pt_env_scale * min(global_ubo.pt_sky_brightness, 1.0);
+					env = mix(env, env_map_seen(bounce_direction, true, 0.0) * shown * puddle_sky_held(shown), water);
+				}
 			}
 			
 			if(!is_analytic_light)

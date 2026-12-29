@@ -7499,13 +7499,18 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 	   (shots/rv_player); at the offline defaults 22). The limit's other factor
 	   (pt_wet_puddle_shine), a puddle's roughness and the map's shine limit being
 	   on at all (pt_q3_shine_most above 0: q3_shine_cap) are held with it, or a
-	   map's cfg could raise the limit by them. */
+	   map's cfg could raise the limit by them. The waves stay as low as they were
+	   (0.045; offline 0.09): on the higher ones the lower half of a player's
+	   reflection came out clearer, 9.2 against 7.2 (review_day/fixes/puddles3).
+	   With the sky held (pt_wet_puddle_sky) and the new shore it is as before or a
+	   little less in every part. */
 	if (Cmd_FairLocked())
 	{
 		ubo->pt_wet_puddle_water = atof(cvar_pt_wet_puddle_water->default_string);
 		ubo->pt_wet_puddle_bed = 0.7f;
-		ubo->pt_wet_puddle_wave = atof(cvar_pt_wet_puddle_wave->default_string);
+		ubo->pt_wet_puddle_wave = 0.045f;
 		ubo->pt_wet_puddle_most = 0.004f;
+		ubo->pt_wet_puddle_sky = atof(cvar_pt_wet_puddle_sky->default_string);
 		ubo->pt_wet_puddle_shine = atof(cvar_pt_wet_puddle_shine->default_string);
 		ubo->pt_wet_puddle_rough = atof(cvar_pt_wet_puddle_rough->default_string);
 		if (ubo->pt_wet > 0.f && ubo->pt_q3_shine_most <= 0.f)
