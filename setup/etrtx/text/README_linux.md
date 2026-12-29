@@ -20,8 +20,9 @@ an NVIDIA RTX graphics card and its driver; `curl` or `wget`, `sha256sum`, `tar`
     ./play.sh pirates            # another map; BOTS=12 ./play.sh etl_supply; WALK=1 ./play.sh venice (no bots)
     ./play_online.sh 185.250.36.194:28001          # a server (here: the project's test server ETRTX TEST 1)
 
-The first start takes several minutes before the map appears (NVIDIA's driver compiles the path tracer's shaders; the
-screen holds still meanwhile). Later starts take seconds.
+The very first start takes about 5 to 15 minutes before the map appears, depending on your PC: NVIDIA's driver prepares
+the path tracer's shaders for your card. The screen stands still meanwhile. That is normal: let it run, do not close it.
+Later starts are quick. After an update of this game or of the NVIDIA driver, the long wait can come once more.
 
 Settings: `FULLSCREEN=0 GEO=1920x1080` for a window, `DLSS=2` (Balanced) for more speed, `REFLEX=1` for NVIDIA Reflex.
 The path tracer's settings and shader cache go to `~/.local/share/etl-rtx`; ET's own settings, logs and your GUID

@@ -23,9 +23,12 @@ Start menu "ETL-RTX", or in this folder:
     set DLSS=2 & play.bat        DLSS Balanced (more speed); DLSS=3 Quality is the default
     play_online.bat 185.250.36.194:28001      join a server (here: the project's test server ETRTX TEST 1)
 
-The FIRST start takes several minutes before the map appears: NVIDIA's driver compiles the path tracer's shaders and
-the window holds still meanwhile. Later starts take seconds. Allow q2rtx.exe in the Windows firewall when asked
-(online play; ET's client uses UDP port 27985 here, set NETPORT=... to change).
+The very FIRST start takes about 5 to 15 minutes before the map appears, depending on your PC: NVIDIA's driver prepares
+the path tracer's shaders for your card. The window stands still meanwhile. That is normal: let it run, do not close it.
+Later starts are quick. After an update of this game or of the NVIDIA driver, the long wait can come once more.
+
+Allow q2rtx.exe in the Windows firewall when asked (online play; ET's client uses UDP port 27985 here, set NETPORT=...
+to change).
 
 Your identity on servers is ET's key etlengine\etlhome\etmain\etkey (made on the first start). To keep the GUID of
 your usual ET: Legacy, copy its etmain\etkey there before the first join.

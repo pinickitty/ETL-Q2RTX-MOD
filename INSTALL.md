@@ -126,10 +126,11 @@ from their own pictures. A picture they share with the 19 maps here or with ET i
 
 ## Troubleshooting
 
-- **The first start sits still for minutes.** That is normal. With an empty shader cache, NVIDIA's driver compiles
-  the path tracer's shaders before the map appears. This took 11 minutes on a busy test machine and usually takes
-  less. The window shows the console and does not move meanwhile. Later starts take seconds. Do not delete the
-  shader cache (`~/.local/share/etl-rtx/shadercache`, or `%LOCALAPPDATA%\ETL-RTX` on Windows).
+- **The first start stands still for about 5 to 15 minutes.** That is normal: NVIDIA's driver prepares the path
+  tracer's shaders for your card before the map appears. How long depends on your PC. The window shows the console and
+  does not move meanwhile: let it run, do not close it. Later starts are quick. After an update of this game or of the
+  NVIDIA driver, the long wait can come once more. Do not delete the shader cache
+  (`~/.local/share/etl-rtx/shadercache`, or `%LOCALAPPDATA%\ETL-RTX` on Windows).
 - **pak0-2 missing**: the installer did not find ET's data and could not download it. Run it again, or point it at
   your ET install (`--et-dir` / `/ETDIR=`), or copy `pak0.pk3`, `pak1.pk3` and `pak2.pk3` from any ET or ET: Legacy
   `etmain` folder into `etmain/`. Their MD5: pak0 `9558347f477bfbdc65b06768ce2e31d1`, pak1
