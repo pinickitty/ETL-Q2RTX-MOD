@@ -777,6 +777,14 @@ bool q3_program_material(
 				+ linear_to_srgb(max(c10_before.rgb, vec3(0))) * (1.0 - s1.a));
 			c11.rgb = c10.rgb;
 		}
+		// a picture that brightens what is under it, x (1 + its own numbers x its colour), in
+		// the picture's numbers as the framebuffer does it and keeps it within them
+		// (pt_q3_brighten_in_numbers, global_ubo.h; q3stages.c Q3P_PROG_BRIGHTEN_IN_NUMBERS:
+		// the light is multiplied in after it, as with pt_q3_blend_in_numbers above)
+		if (global_ubo.pt_q3_brighten_in_numbers > 0.0 && (header & Q3P_PROG_BRIGHTEN_IN_NUMBERS) != 0u
+			&& src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_ONE)
+			c10.rgb = srgb_to_linear(min(linear_to_srgb(max(c10_before.rgb, vec3(0)))
+				* (1.0 + linear_to_srgb(max(tex.rgb, vec3(0))) * max(color.rgb, vec3(0))), vec3(1)));
 		// a stage that doubles what is under it, as the game showed it (pt_q3_blend_2x, global_ubo.h)
 		if (global_ubo.pt_q3_blend_2x > 0.0 && src_f == Q3P_BF_DST_COLOR && dst_f == Q3P_BF_SRC_COLOR)
 		{

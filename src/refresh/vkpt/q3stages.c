@@ -923,6 +923,48 @@ static bool cover_in_numbers_fits(const q3program_t *p)
     return layers_before_filter(p);
 }
 
+/* A PICTURE THAT BRIGHTENS WHAT IS UNDER IT, IN THE PICTURE'S NUMBERS
+   (pt_q3_brighten_in_numbers, global_ubo.h; 2026-12-29). blendFunc GL_DST_COLOR
+   GL_ONE gives what is there x (1 + the picture), in the framebuffer's numbers.
+   venice's bridges (textures/venice_wall_c1/caustics) lay two drifting pictures of
+   the water's light over their bricks that way, x a wave of 0.3 to 0.5, and filter
+   the lightmap over: a bright line of 0.5 x 0.4 is 1.2 x the bricks' numbers, 1.5 x
+   their light. Put together as light the same line was 1.08 x their light, and the
+   moving light under the bridges could not be seen
+   (review_day/fixes/caustics2). Such a program: opaque, no glow of any kind, no
+   reflection map, and every such stage lit by nothing itself and before a
+   $lightmap filter, so the light multiplies the brightened picture as the game's
+   does and C10 is all of it. Of the 28 maps' world only venice's bridges have one:
+   caen2's canal is a covered glow (below), etl_braundorf's freeze_glass is
+   see-through. Enemy Territory maps only. */
+static bool brighten_in_numbers_fits(const q3program_t *p)
+{
+    if (!BSP_Q3_IsEnemyTerritory() ||
+        (p->flags & (Q3P_PROG_TRANSLUCENT | Q3P_PROG_SELF_LIT | Q3P_PROG_GLOW | Q3P_PROG_STAGE_EMIT)))
+        return false;
+
+    int last_filter = -1, last_brighten = -1;
+    for (int s = 0; s < p->num_stages; s++) {
+        const q3pstage_t *ps = &p->stages[s];
+        if (ps->flags & Q3P_STAGE_ENV)
+            return false;
+        if (ps->flags & (Q3P_STAGE_NO_IMAGE | Q3P_STAGE_HIGHLIGHT))
+            continue;
+        if (ps->flags & Q3P_STAGE_LIGHTMAP) {
+            if ((ps->src_blend == Q3BF_DST_COLOR && ps->dst_blend == Q3BF_ZERO) ||
+                (ps->src_blend == Q3BF_ZERO && ps->dst_blend == Q3BF_SRC_COLOR))
+                last_filter = s;
+            continue;
+        }
+        if (ps->src_blend == Q3BF_DST_COLOR && ps->dst_blend == Q3BF_ONE) {
+            if (ps->flags & (Q3P_STAGE_LIT | Q3P_STAGE_ONE_MINUS_LIT | Q3P_STAGE_CORNER_LIGHT))
+                return false;
+            last_brighten = s;
+        }
+    }
+    return last_brighten >= 0 && last_filter > last_brighten;
+}
+
 /* THE GLOW PUT TOGETHER IN THE PICTURE'S NUMBERS (pt_q3_glow_in_numbers,
    global_ubo.h; 2026-12-19). A see-through program that lights none of its
    stages is all glow, C00, which q3_stages.glsl puts together from its
@@ -1434,6 +1476,8 @@ void vkpt_q3_build_program(pbr_material_t *mat, const q3shader_t *q3, imagetype_
 
     if (blend_in_numbers_fits(p))
         p->flags |= Q3P_PROG_BLEND_IN_NUMBERS;
+    if (brighten_in_numbers_fits(p))
+        p->flags |= Q3P_PROG_BRIGHTEN_IN_NUMBERS;
     if (cover_in_numbers_fits(p))
         p->flags |= Q3P_PROG_COVER_IN_NUMBERS;
     if (glow_in_numbers_fits(p))
@@ -2243,7 +2287,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
     }
 
     const q3program_t *p = &programs[mat->q3_program - 1];
-    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
+    Com_Printf("    q3 program: %d stages%s%s%s%s%s%s%s%s%s%s%s%s, %s\n", p->num_stages,
                (p->flags & Q3P_PROG_TRANSLUCENT) ? ", translucent" : "",
                (p->flags & Q3P_PROG_IMPLICIT_LIT) ? ", implicit lit" : "",
                (p->flags & Q3P_PROG_SELF_LIT) ? ", self lit" : "",
@@ -2251,6 +2295,7 @@ void vkpt_q3_print_program(const pbr_material_t *mat)
                (p->flags & Q3P_PROG_STAGE_EMIT) ? ", stage glow" : "",
                (p->flags & Q3P_PROG_ADDED_ENV) ? ", added reflection map (whole under pt_q3_env_added_whole)" : "",
                (p->flags & Q3P_PROG_BLEND_IN_NUMBERS) ? ", layers by alpha (in numbers under pt_q3_blend_in_numbers)" : "",
+               (p->flags & Q3P_PROG_BRIGHTEN_IN_NUMBERS) ? ", brightened by a picture (in numbers under pt_q3_brighten_in_numbers)" : "",
                (p->flags & Q3P_PROG_COVER_IN_NUMBERS) ? ", layers by alpha where they cover (in numbers under pt_q3_cover_in_numbers)" : "",
                (p->flags & Q3P_PROG_SEE_THROUGH) ? ", see-through sort (the game's fog pass over it under pt_fog_q3_see_through)" : "",
                (p->flags & Q3P_PROG_GLOW_IN_NUMBERS) ? ", glow in numbers (under pt_q3_glow_in_numbers)" : "",

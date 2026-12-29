@@ -126,6 +126,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 #define Q3P_PROG_GLOW_IN_NUMBERS 0x80000 // see-through, no stage lit, a picture added over its layers: its glow put together in numbers under pt_q3_glow_in_numbers (q3stages.c)
 #define Q3P_PROG_COVER_IN_NUMBERS 0x100000 // see-through, no glow, no reflection map, a picture blended by its alpha before a $lightmap filter: blended in numbers where the layers before it hide what is behind, under pt_q3_cover_in_numbers
 #define Q3P_PROG_COVERED_GLOW   0x200000 // see-through by its shader, but a stage covers all before it and the stages from there on light nothing: its glow put together in numbers, whole, under pt_q3_covered_glow_in_numbers (q3stages.c)
+#define Q3P_PROG_BRIGHTEN_IN_NUMBERS 0x400000 // opaque, no glow, no reflection map, a picture that brightens what is under it (GL_DST_COLOR GL_ONE) before a $lightmap filter: put together in numbers under pt_q3_brighten_in_numbers
 
 /* A stage's own surface (q3stages.h STAGE SETTINGS, q3_stages.glsl): two vec4s
    per stage after all the stages - .x roughness | metallic map << 16 and .y
