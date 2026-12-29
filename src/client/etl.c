@@ -2043,14 +2043,21 @@ static void etl_rain_push(cvar_t *self)
    becomes ours, which is archived: the config is written at once, so the
    choice is kept for the next start (offline and online alike) even if the
    game is killed. Only a change of the engine's value is taken - the frames
-   before our own change (console, etl_rain_push) reached it are not one. */
+   before our own change (console, etl_rain_push) reached it are not one. An
+   engine that lost its value (ET's cvar_restart) is told ours again. */
 static void etl_rain_choice_frame(void)
 {
     static int seen = -1;
     const ete_scene_t *scene = etl.api->scene();
 
-    if (!scene || scene->rain_choice < 0)
+    if (!scene)
         return;
+    if (scene->rain_choice < 0) {
+        if (seen >= 0)
+            etl_rain_push(etl_rain);
+        seen = -1;
+        return;
+    }
     if (seen >= 0 && scene->rain_choice != seen && scene->rain_choice != etl_rain->integer) {
         Com_Printf("ET: \"Rain (RTX):\" %s in its menu: etl_rain %d, saved\n",
                    scene->rain_choice ? "on" : "off", scene->rain_choice);
