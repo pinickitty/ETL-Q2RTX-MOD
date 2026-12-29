@@ -188,6 +188,8 @@ float pt_sprite_soft = 0.0;
 /* (smoke2, pt_q3_smoke_light) ... and that card's light for the payload's sum: rgb its light x its
    weight, w the weight, before the card's own cover (update_payload_smoke_light); 0 = none */
 vec4 pt_sprite_light = vec4(0.0);
+/* (smoke3) set by those callers before it: the ray runs under a liquid's surface (reflect_refract.rgen) */
+bool pt_sprite_in_liquid = false;
 
 // `ray_dir`, `hit_t`: the ray's way (unit) and how far along it the card is, for the smoke before it
 vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at, vec3 ray_dir, float hit_t)
@@ -357,7 +359,14 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at, vec3 ray_dir, float hi
 			const bool smoke_on = global_ubo.q3_smoke_info.x > 0.0 && global_ubo.pt_q3_smoke_light > 0.0;
 			const bool smoke_lit = smoke_on && info.z != 0u && smoke_byte != 255u && smoke_byte != 0u;
 			if (smoke_lit)
+			{
+				/* (smoke3) no smoke under water: a puff ends at the water it hangs into, fading out in
+				   front of it as before a floor. Its lower half, seen through the surface, began in full
+				   right under that fade: a dark straight line of bare water between the two. */
+				if (pt_sprite_in_liquid)
+					return vec4(0.0);
 				pt_sprite_soft = max(global_ubo.pt_q3_smoke_soft, 0.0);
+			}
 			// (light17) lit by a gun's flash or an explosion as a surface is (pt_q3_gl1_smoke)
 			const bool flashes = global_ubo.q3_flash[1].w < 0.0;
 			if (global_ubo.pt_q3_gl1_smoke > 0.0 && flashes && !smoke_lit)
@@ -380,17 +389,21 @@ vec4 pt_logic_sprite(int primitiveID, vec2 bary, vec3 at, vec3 ray_dir, float hi
 					const float x = K * whole;
 					const float mean = x > 1e-3 ? log(1.0 + x) / x : 1.0;
 					const float turn = global_ubo.pt_q3_smoke_contrast * (0.4 + 0.6 * float(smoke_byte & 7u) / 7.0);
-					light = vec3(exp2((float(smoke_byte >> 3) - 30.0) / 24.0)
-					             * max(1.0 + turn * (1.0 / ((1.0 + K * toward) * mean) - 1.0), 0.0));
+					float shade = max(1.0 + turn * (1.0 / ((1.0 + K * toward) * mean) - 1.0), 0.0);
 					/* ... and each puff is a ball of its own: its edge toward the light lighter, the other
-					   darker, nothing on the whole (its middle and half its side: transparency.c, a
+					   darker (its middle and half its side: transparency.c, a
 					   square sprite's; a trail's strip has none) */
 					if ((info.w & 8196u) == 0u && global_ubo.pt_q3_smoke_puff > 0.0)
 					{
 						const vec4 ball = uintBitsToFloat(texelFetch(sprite_texure_buffer, sprite_index * 2 + 1));
 						if (ball.w > 0.0)
-							light *= max(1.0 + global_ubo.pt_q3_smoke_puff * clamp(dot(at - ball.xyz, way) / ball.w, -1.0, 1.0), 0.0);
+							shade *= max(1.0 + global_ubo.pt_q3_smoke_puff * clamp(dot(at - ball.xyz, way) / ball.w, -1.0, 1.0), 0.0);
 					}
+					/* (smoke3) the side above the mean is held near stock's brightness: this much of what it
+					   has over it (the eye on the lit side sees little else: 12-19% over stock before) */
+					if (shade > 1.0)
+						shade = 1.0 + (shade - 1.0) * global_ubo.pt_q3_smoke_bright;
+					light = vec3(exp2((float(smoke_byte >> 3) - 30.0) / 24.0) * shade);
 					// ... and the flashes' and explosions' (GL1's dlight factor, as on a surface)
 					const float flash_k = max(global_ubo.pt_q3_gl1_smoke, global_ubo.pt_q3_smoke_flash);
 					if (flash_k > 0.0 && flashes)

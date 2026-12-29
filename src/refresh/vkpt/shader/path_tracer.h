@@ -364,7 +364,8 @@ struct RayPayloadEffects {
    // [Q2RTX] non-zero when this is a reflection ray, so the explosion any-hit
    // shader can drop first-person-only effects. The ray-query path passes the
    // same thing as a plain argument; this field exists for the pipeline path,
-   // where the any-hit shader has no other way to know.
+   // where the any-hit shader has no other way to know. Bit 0 that; bit 1: the ray runs
+   // under a liquid's surface (the lit smoke's puffs are left out there, pt_logic_sprite).
    uint reflection_ray;
    uvec2 transparency; // half4x16
    uint distances; // half2x16 - min and max

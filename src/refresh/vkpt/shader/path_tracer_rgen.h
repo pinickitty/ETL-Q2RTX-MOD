@@ -719,6 +719,9 @@ void find_fog_volumes(inout RayPayloadEffects rp, Ray ray)
 	}
 }
 
+// (smoke3) the leg is under a liquid's surface: set before trace_effects_ray (reflect_refract.rgen)
+bool effects_ray_in_liquid = false;
+
 vec4
 trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 {
@@ -728,7 +731,7 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 
 	uint instance_mask = AS_FLAG_EFFECTS;
 
-	ray_payload_effects.reflection_ray = reflection_ray ? 1 : 0;
+	ray_payload_effects.reflection_ray = (reflection_ray ? 1 : 0) | (effects_ray_in_liquid ? 2 : 0);
 	ray_payload_effects.transparency = uvec2(0);
 	ray_payload_effects.distances = 0;
 	ray_payload_effects.fog1 = uvec4(0);
@@ -799,6 +802,7 @@ trace_effects_ray(Ray ray, bool skip_procedural, bool reflection_ray)
 				break;
 
 			case SBTO_SPRITE: // sprites
+				pt_sprite_in_liquid = effects_ray_in_liquid;
 				transparent = pt_logic_sprite(primitiveID, bary, ray.origin + ray.direction * hitT, ray.direction, hitT);
 				// (plan 11.3, pt_q3_smoke_soft) a lit puff fading out in front of what is behind it
 				if (pt_sprite_soft > 0.0 && transparent.a > 0.0)

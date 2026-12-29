@@ -322,6 +322,13 @@ main()
 	const bool caustics_through = global_ubo.pt_q3_caustics > 0.0
 		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0 && q3_et_water(material_id);
 
+	/* LIT SMOKE (pt_q3_smoke_light, offline; pt_logic_sprite): this leg goes down through
+	   an Enemy Territory water that only lets the ray through (battery's sea: kind
+	   TRANSPARENT, so no liquid's medium is kept): the smoke has none of its puffs there */
+	const bool into_et_water = global_ubo.q3_smoke_info.x > 0.0 && primary_is_transparent
+		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0 && direction.z < 0.0 && abs(geo_normal.z) > 0.7
+		&& q3_et_water(material_id);
+
 	float lightfilter_through = 1.0;
 	if (primary_is_transparent && global_ubo.pt_q3_lightfilter > 0.0 && global_ubo.pt_q3_lightfilter <= 1.5
 		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0)
@@ -1281,6 +1288,7 @@ main()
 
 	if (view_weapon_hides_effects)
 		reflection_ray.t_max = reflection_ray.t_min;
+	effects_ray_in_liquid = into_et_water || q3_fog_medium_is_liquid(primary_medium);
 	vec4 effects = trace_effects_ray(reflection_ray, /* skip_procedural = */ false, /* reflection_ray = */ true);
 	// fire and smoke seen in a mirror or through glass (flow.glsl) - and your
 	// own plasma beam as the mirror shows it where the mirror shows your body

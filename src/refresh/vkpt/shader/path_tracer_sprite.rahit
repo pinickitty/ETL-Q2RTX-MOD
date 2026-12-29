@@ -37,6 +37,7 @@ hitAttributeEXT vec2 hit_attribs;
 
 void main()
 {
+	pt_sprite_in_liquid = (ray_payload.reflection_ray & 2u) != 0u;
 	vec4 transparency = pt_logic_sprite(gl_PrimitiveID, hit_attribs.xy, gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT, gl_WorldRayDirectionEXT, gl_HitTEXT);
 	
 	// a darkening decal: a multiply of what is behind (pt_decal_filter)
