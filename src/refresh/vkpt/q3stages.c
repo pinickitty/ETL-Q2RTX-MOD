@@ -4170,12 +4170,12 @@ static void q3_daytime_cvars(void)
 static void q3_sun_stand_in(void)
 {
     static unsigned seen_sets = ~0u;
-    static char seen[MAX_QPATH];
+    static char seen[MAX_QPATH];    // (as much of it as six numbers need; compared as cut)
     static bool seen_lock;
     const bool lock = Cmd_FairLocked();
 
     q3_daytime_cvars();
-    if (seen_sets == q3_sky_sets && !strcmp(seen, cvar_pt_q3_sun_stand_in->string) && seen_lock == lock)
+    if (seen_sets == q3_sky_sets && !strncmp(seen, cvar_pt_q3_sun_stand_in->string, sizeof(seen) - 1) && seen_lock == lock)
         return;
     seen_sets = q3_sky_sets;
     Q_strlcpy(seen, cvar_pt_q3_sun_stand_in->string, sizeof(seen));
