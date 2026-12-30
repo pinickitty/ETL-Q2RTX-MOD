@@ -209,8 +209,10 @@ env_map(vec3 direction, bool remove_sun)
 	   (its bake has 50 of the sky's 54 at head height there), was 0.70 of the
 	   game's. So the same light from every direction: the picture's average
 	   in the tint's colour. The sky as drawn is untouched (env_map_seen). */
+	// (the time of day with it, as the picture has it: env_map_sky)
 	if (global_ubo.q3_sky_even.a > 0.0)
-		light = mix(light, global_ubo.q3_sky_even.rgb, min(global_ubo.q3_sky_even.a, 1.0));
+		light = mix(light, global_ubo.q3_sky_even.rgb * (global_ubo.q3_daytime_sky.w > 0.0 ? global_ubo.q3_daytime_sky.rgb : vec3(1.0)),
+			min(global_ubo.q3_sky_even.a, 1.0));
 	return light;
 }
 

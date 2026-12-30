@@ -212,8 +212,11 @@ vec3 puddle_sky(vec3 direction, float shown)
 	if (as_drawn)
 		return sky * held;
 	// (pt_wet_puddle_sky_least: a dark sky lifted; pt_wet_puddle_contrast: its contrast about the average)
-	if (mean < global_ubo.pt_wet_puddle_sky_least)
-		held = min(global_ubo.pt_wet_puddle_sky_least / mean, 8.0);
+	// (... as a share of the sky's own light: a night of pt_q3_daytime's making is not lifted back into day)
+	const float least = global_ubo.pt_wet_puddle_sky_least
+		* (global_ubo.q3_daytime_sky.w > 0.0 ? min(luminance(global_ubo.q3_daytime_sky.rgb), 1.0) : 1.0);
+	if (mean < least)
+		held = min(least / mean, 8.0);
 	return sky * held * pow(clamp(luminance(sky) / mean, 0.05, 4.0), global_ubo.pt_wet_puddle_contrast - 1.0);
 }
 

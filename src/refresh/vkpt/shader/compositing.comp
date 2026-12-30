@@ -190,15 +190,16 @@ main()
 		&& global_ubo.pt_q3_effect_numbers > 0.0 && global_ubo.pt_maxlight > 0.0 && global_ubo.pt_fullres_fields != 0
 		&& ipos.x < global_ubo.pt_field_offset;
 	vec4 fx_layer = vec4(0.0);
-	if(global_ubo.pt_dlss_particle_layer != 0 && global_ubo.pt_fog_q3_effects > 0 && ipos.x < global_ubo.pt_field_offset
-		&& q3_fog_exact_on())
+	// (the time of day, pt_q3_daytime: with or without a fog, and before it - its colour has gone with the sky)
+	if(global_ubo.pt_dlss_particle_layer != 0 && ipos.x < global_ubo.pt_field_offset
+		&& ((global_ubo.pt_fog_q3_effects > 0 && q3_fog_exact_on()) || global_ubo.q3_daytime_sky.w > 0.0))
 	{
 		vec4 layer = imageLoad(IMG_DLSS_PARTICLE_LAYER, ipos);
 		if(any(notEqual(layer, vec4(0.0))))
 		{
 			layer.rgb /= STORAGE_SCALE_HDR;
-			layer = q3_compose_fog_effects(layer, imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).w);
 			layer = q3_daytime_effects(layer);
+			layer = q3_compose_fog_effects(layer, imageLoad(IMG_DLSS_PARTICLE_MOTION, ipos).w);
 			layer.rgb *= STORAGE_SCALE_HDR;
 			imageStore(IMG_DLSS_PARTICLE_LAYER, ipos, layer);
 		}
@@ -276,7 +277,10 @@ main()
 	vec3 base_color = texelFetch(TEX_PT_BASE_COLOR_A, ipos, 0).rgb;
 	vec2 metal_rough = texelFetch(TEX_PT_METALLIC_A, ipos, 0).rg;
 	vec4 transparent = texelFetch(TEX_PT_TRANSPARENT, ipos, 0);
-	transparent = q3_daytime_effects(transparent);   // (pt_q3_daytime, offline)
+	// (pt_q3_daytime, offline: not the sky in it, which is dimmed where it is looked up)
+	if (global_ubo.q3_daytime_sky.w > 0.0)
+		transparent = q3_daytime_overlay(transparent, global_ubo.pt_dlss_bt_guide == 1
+			? imageLoad(IMG_PT_BEFORE_TRANSPARENT, ipos) : vec4(0.0));
 
 	// (pt_light_exact 2, to look at: the light alone, as in asvgf_atrous.comp)
 	if (global_ubo.pt_light_exact > 1.5 && abs(texelFetch(TEX_PT_VIEW_DEPTH_A, ipos, 0).x) < float(PRIMARY_RAY_T_MAX) - 1.0)

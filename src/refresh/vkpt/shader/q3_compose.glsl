@@ -1471,6 +1471,21 @@ vec4 q3_daytime_effects(vec4 effects)
 	return effects;
 }
 
+/* ... AND ON THE WHOLE OVERLAY (PT_TRANSPARENT), which has the drawn sky in it where the
+   path ends there (2026-12-30): env_map_sky dimmed that already, and dimmed again a
+   dusk's sky was a quarter of the day's instead of a half, a night's black. `sky` is
+   the overlay's opaque part (PT_BEFORE_TRANSPARENT, pt_dlss_bt_guide: alpha above 0
+   where the sky is seen): there only what lies over it in its own colour is dimmed. */
+vec4 q3_daytime_overlay(vec4 overlay, vec4 sky)
+{
+	if (global_ubo.q3_daytime_sky.w <= 0.0)
+		return overlay;
+	if (sky.a <= 0.0)
+		return q3_daytime_effects(overlay);
+	overlay.rgb -= max(overlay.rgb - sky.rgb, vec3(0.0)) * (1.0 - min(global_ubo.q3_daytime_sky.rgb, vec3(1.0)));
+	return overlay;
+}
+
 vec4 q3_compose_fog_effects(vec4 effects, float depth)
 {
 	if (global_ubo.pt_fog_q3_effects <= 0.0 || !q3_fog_exact_on() || depth <= 0.0 || all(equal(effects, vec4(0.0))))

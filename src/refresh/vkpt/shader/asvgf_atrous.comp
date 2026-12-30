@@ -411,6 +411,10 @@ main()
 
 		// Load the other image channels
 		vec4 transparent = texelFetch(TEX_PT_TRANSPARENT, ipos, 0);
+		// (pt_q3_daytime, offline: as compositing.comp)
+		if (global_ubo.q3_daytime_sky.w > 0.0)
+			transparent = q3_daytime_overlay(transparent, global_ubo.pt_dlss_bt_guide == 1
+				? imageLoad(IMG_PT_BEFORE_TRANSPARENT, ipos) : vec4(0.0));
 		vec3 throughput = texelFetch(TEX_PT_THROUGHPUT, ipos, 0).rgb;
 		// (... and no fog or glass in the way: the fog dims what is behind it through this)
 		if (q3_light_alone)
