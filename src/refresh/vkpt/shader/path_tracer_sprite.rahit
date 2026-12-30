@@ -63,18 +63,18 @@ void main()
 	else if (transparency.a < 0)
 	{
 		// a Doom 3 wound or pool (-1.25): only on the surface right behind it
-		// (pt_d3_wound_reach) - nothing commits here, so the ray's t max is
-		// still what the geometry ray hit
+		// (pt_d3_wound_reach). The payload's rayTmax, what the geometry ray hit: in
+		// an any-hit shader gl_RayTmaxEXT IS this hit's t (path_tracer.h)
 		if (transparency.a > -1.1 || global_ubo.pt_d3_wound_reach <= 0.0 ||
-		    gl_RayTmaxEXT - gl_HitTEXT <= global_ubo.pt_d3_wound_reach)
+		    ray_payload.rayTmax - gl_HitTEXT <= global_ubo.pt_d3_wound_reach)
 			update_payload_filter(ray_payload, transparency.rgb);
 	}
 	else if (transparency.a > 0)
 	{
-		// (plan 11.3, pt_q3_smoke_soft) a lit puff fading out in front of what is behind it: nothing
-		// commits here, so the ray's t max is still what the geometry ray hit
+		// (plan 11.3, pt_q3_smoke_soft) a lit puff fading out in front of what is behind it (the
+		// payload's rayTmax; gl_RayTmaxEXT here is gl_HitTEXT: every lit puff was gone, 2026-12-30)
 		if (pt_sprite_soft > 0.0)
-			transparency *= clamp((gl_RayTmaxEXT - gl_HitTEXT) / pt_sprite_soft, 0.0, 1.0);
+			transparency *= clamp((ray_payload.rayTmax - gl_HitTEXT) / pt_sprite_soft, 0.0, 1.0);
 		// (smoke2) ... and its light, gathered apart from its colour (q3_smoke_relit)
 		if (pt_sprite_light.w > 0.0)
 			update_payload_smoke_light(ray_payload, pt_sprite_light * transparency.a);

@@ -1960,6 +1960,9 @@ float q3_caustics(vec3 position, vec3 geo_normal, float footprint)
 	Ray sun_ray = get_shadow_ray(q + vec3(0, 0, 0.5), q + s * 16384.0, 0);
 	if (trace_shadow_ray(sun_ray, AS_FLAG_WORLD_STATIC) <= 0.0)
 		return Q3_CAUSTIC_OUT(7);
+	// (... through ET's smoke, where that is lit and shadows the ground: pt_q3_smoke_shadow, offline)
+	const float smoke_through = global_ubo.q3_smoke_info.x > 0.0
+		? 1.0 - clamp(global_ubo.q3_smoke_info.y, 0.0, 1.0) * (1.0 - q3_smoke_transmittance(q, s)) : 1.0;
 
 	// 4. the ripple's light there
 	const float size = max(global_ubo.pt_q3_caustics_size, 4.0);
@@ -1989,7 +1992,7 @@ float q3_caustics(vec3 position, vec3 geo_normal, float footprint)
 	const float light = clamp(1.0 / max(abs(determinant(J)), 0.25), 0.2, 4.0) / mean;
 
 	// 5. how much of it shows
-	const float amount = global_ubo.pt_q3_caustics_strength * sun * clamp(facing * 2.0, 0.0, 1.0)
+	const float amount = global_ubo.pt_q3_caustics_strength * sun * smoke_through * clamp(facing * 2.0, 0.0, 1.0)
 		* smoothstep(0.0, 8.0, depth) * exp(-depth / 256.0)
 		* clamp(1.5 - 0.5 * lod, 0.0, 1.0);   // (gone by mip 3: no far shimmer, and the mean's error there)
 	if (global_ubo.pt_q3_caustics > 2.5)
