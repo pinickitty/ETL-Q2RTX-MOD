@@ -13210,6 +13210,56 @@ hdr_screenshot_byte(uint16_t half, float white, float gamma)
 	return (byte)(v * 255.f + 0.5f);
 }
 
+/* ... WITHOUT THE HITCH (2026-12-30): a halfToFloat and a powf for each of 25 million
+   channels at 4K stood the game still for a third of a second and more. A half has
+   65536 values: their bytes in a table, as the D3D12 backend's (d3d12/swapchain.c THE
+   CAPTURE'S OWN HITCH), made again when the white or the gamma changes, and the rows
+   over the renderer's workers. The same bytes. */
+static byte hdr_shot_lut[65536];
+static float hdr_shot_white = -1.f, hdr_shot_gamma = -1.f;
+
+typedef struct {
+	const byte *src;
+	size_t src_pitch;
+	byte *dst;
+	int w, h;
+} hdr_shot_rows_t;
+
+#define HDR_SHOT_BAND 32	// rows a job
+
+static void
+hdr_shot_rows_job(void *ctx, int index)
+{
+	const hdr_shot_rows_t *r = ctx;
+	const int end = min((index + 1) * HDR_SHOT_BAND, r->h);
+
+	for (int row = index * HDR_SHOT_BAND; row < end; row++)
+	{
+		const uint16_t *src = (const uint16_t *)(r->src + r->src_pitch * row);
+		byte *dst = r->dst + (size_t)r->w * 3 * (r->h - row - 1);
+		for (int col = 0; col < r->w; col++, src += 4, dst += 3)
+		{
+			dst[0] = hdr_shot_lut[src[0]];
+			dst[1] = hdr_shot_lut[src[1]];
+			dst[2] = hdr_shot_lut[src[2]];
+		}
+	}
+}
+
+static void
+hdr_shot_convert(const byte *src, size_t src_pitch, byte *dst, int w, int h, float white, float gamma)
+{
+	if (white != hdr_shot_white || gamma != hdr_shot_gamma)
+	{
+		for (int i = 0; i < 65536; i++)
+			hdr_shot_lut[i] = hdr_screenshot_byte((uint16_t)i, white, gamma);
+		hdr_shot_white = white;
+		hdr_shot_gamma = gamma;
+	}
+	hdr_shot_rows_t rows = { .src = src, .src_pitch = src_pitch, .dst = dst, .w = w, .h = h };
+	vkpt_parallel_for((h + HDR_SHOT_BAND - 1) / HDR_SHOT_BAND, hdr_shot_rows_job, &rows);
+}
+
 // for screenshots
 byte *
 IMG_ReadPixels_RTX(int *width, int *height, int *rowbytes)
@@ -13308,25 +13358,17 @@ IMG_ReadPixels_RTX(int *width, int *height, int *rowbytes)
 	int pitch = qvk.extent_unscaled.width * 3;
 	byte *pixels = FS_AllocTempMem(pitch * qvk.extent_unscaled.height);
 
-	const float hdr_white = 80.f / max(vkpt_hdr_paper_white(), 1.f);
-	const float hdr_gamma = vkpt_draw_ui_hdr_gamma();
+	const bool hdr = qvk.surf_format.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+	if (hdr)
+		hdr_shot_convert(device_data, subresource_layout.rowPitch, pixels, qvk.extent_unscaled.width, qvk.extent_unscaled.height,
+			80.f / max(vkpt_hdr_paper_white(), 1.f), vkpt_draw_ui_hdr_gamma());
 
-	for (int row = 0; row < qvk.extent_unscaled.height; row++)
+	for (int row = 0; !hdr && row < qvk.extent_unscaled.height; row++)
 	{
 		byte* src_row = (byte*)device_data + subresource_layout.rowPitch * row;
 		byte* dst_row = pixels + pitch * (qvk.extent_unscaled.height - row - 1);
 
-		if (qvk.surf_format.format == VK_FORMAT_R16G16B16A16_SFLOAT)
-		{
-			const uint16_t *src = (const uint16_t *)src_row;
-			for (int col = 0; col < qvk.extent_unscaled.width; col++, src += 4, dst_row += 3)
-			{
-				dst_row[0] = hdr_screenshot_byte(src[0], hdr_white, hdr_gamma);
-				dst_row[1] = hdr_screenshot_byte(src[1], hdr_white, hdr_gamma);
-				dst_row[2] = hdr_screenshot_byte(src[2], hdr_white, hdr_gamma);
-			}
-		}
-		else if (qvk.surf_format.format == VK_FORMAT_B8G8R8A8_SRGB)
+		if (qvk.surf_format.format == VK_FORMAT_B8G8R8A8_SRGB)
 		{
 			for (int col = 0; col < qvk.extent_unscaled.width; col++)
 			{

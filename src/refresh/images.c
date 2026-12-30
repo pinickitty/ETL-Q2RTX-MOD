@@ -715,6 +715,14 @@ static void screenshot_done_cb(void *arg)
     }
 }
 
+// nothing to read (no swap chain while the window has no size): the file made for it goes again
+static void no_screenshot(FILE *fp, const char *path)
+{
+    fclose(fp);
+    remove(path);
+    Com_EPrintf("Couldn't write %s: there is no picture to read\n", path);
+}
+
 static void make_screenshot(const char *name, const char *ext,
                             int (*save_cb)(struct screenshot_s *),
                             bool async, int param)
@@ -748,6 +756,10 @@ static void make_screenshot(const char *name, const char *ext,
         Com_Printf("Taking async screenshot...\n");
 
     pixels = IMG_ReadPixels(&w, &h, &row_stride);
+    if (!pixels) {
+        no_screenshot(fp, buffer);
+        return;
+    }
 
     screenshot_t s = {
         .save_cb = save_cb,
@@ -795,6 +807,10 @@ static void make_screenshot_hdr(const char *name, bool async)
     }
 
     pixels = IMG_ReadPixelsHDR(&w, &h);
+    if (!pixels) {
+        no_screenshot(fp, buffer);
+        return;
+    }
 
     screenshot_t s = {
         .save_cb = IMG_SaveHDR,
