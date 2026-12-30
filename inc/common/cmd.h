@@ -137,6 +137,7 @@ unsigned Cmd_FairLockFiles(void);     // online: the install's files only (commo
 bool Cmd_FairLockMapLocked(void);       // the current map's registration ran under the lock
 void Cmd_FairLockMapStart(const char *map);     // (vkpt main.c) a map's registration starts
 void Cmd_FairLockFrame(void);
+void Cmd_FairLockAccepted(cvar_t *var);     // (cvar.c: a set of the player's own that the lock let through)
 void Cmd_FairLockRegistered(cvar_t *var);       // (cvar.c) the code registers a cvar the player made
 bool Cmd_FairLockRefuses(cvar_t *var, const char *value);
 bool Cmd_FairLockInRange(cvar_t *var, const char *value);

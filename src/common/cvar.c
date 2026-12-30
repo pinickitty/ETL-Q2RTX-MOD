@@ -482,8 +482,10 @@ void Cvar_SetByVar(cvar_t *var, const char *value, from_t from)
     // normally, and the next map load must not restore the old one.  Placed
     // here so a set that was rejected above does not count.  "mapcvar" sets
     // FROM_CODE, so a map never clears its own latch.
-    if (from == FROM_MENU || from == FROM_CONSOLE)
+    if (from == FROM_MENU || from == FROM_CONSOLE) {
         Cmd_ClearMapCvarOverride(var->name);
+        Cmd_FairLockAccepted(var);
+    }
 
     // free latched string, if any
     if (var->latched_string) {

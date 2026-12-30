@@ -2307,11 +2307,24 @@ static bool fair_lock_violates(const fair_lock_rule_t *r, const char *value, con
     return strcmp(value, def) != 0;
 }
 
-// the value a held cvar is put back to: its default, or for Ray Reconstruction on
-static const char *fair_lock_target(const fair_lock_rule_t *r, const cvar_t *var)
+// the value a held cvar is put back to: its default, or for Ray Reconstruction on, or - the
+// screen's own brightness and gamma - the nearest the range has to the player's `cur`: HDR's
+// game brightness at 500 (the menu's old end) is 480 online, not the default 203. (Not
+// pt_sharc: a debug view of it is no wish for its neighbour.)
+static const char *fair_lock_target(const fair_lock_rule_t *r, const cvar_t *var, const char *cur)
 {
+    static char nearest[32];
+
     if (r->kind == LOCK_RR)
         return !Q_stricmp(r->pattern, "pt_dlss_dldn") ? "1" : "5";    // (5: DLAA)
+    if (r->kind == LOCK_RANGE && !Q_strncasecmp(r->pattern, "tm_", 3)) {
+        char *e;
+        const double x = strtod(cur, &e);
+        if (e != cur && !*e && (x < r->min || x > r->max)) {    // (not a nan: the default)
+            Q_snprintf(nearest, sizeof(nearest), "%g", x < r->min ? r->min : r->max);
+            return nearest;
+        }
+    }
     return var->default_string;
 }
 
@@ -2417,7 +2430,7 @@ static void fair_lock_put_back(cvar_t *var, const fair_lock_rule_t *r)
         return;
     }
     fair_lock_save(var, cur);
-    const char *to = fair_lock_target(r, var);
+    const char *to = fair_lock_target(r, var, cur);
     if (++lock_reset_count <= 40)
         Com_Printf("etl_fair_lock: %s \"%s\" -> \"%s\" while online%s\n", var->name, cur, to,
                    r->kind == LOCK_RR ? " (Ray Reconstruction on)" : "");
@@ -2584,6 +2597,16 @@ bool Cmd_FairLockRefuses(cvar_t *var, const char *value)
     if (r->kind == LOCK_KEEP)
         return strcmp(value, var->latched_string ? var->latched_string : var->string) != 0;
     return fair_lock_violates(r, value, var->default_string);
+}
+
+/* (cvar.c) the player chose this value himself, in the menu or the console, and the
+   lock lets it be - a gamma or an HDR brightness within its range, a DLSS mode, fewer
+   bounces: it is his new value, and the one kept for after the game is out of date
+   (2026-12-30: it came back over his choice as he left, and into q2config.cfg) */
+void Cmd_FairLockAccepted(cvar_t *var)
+{
+    if (fair_locked)
+        fair_lock_unsave(var->name);
 }
 
 // the map hold gives way for this value (tm_gamma within stock's r_gamma range)
