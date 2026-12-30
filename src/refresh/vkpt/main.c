@@ -11206,6 +11206,55 @@ lat_gpu_shutdown(void)
 	lat_gpu.started = false;
 }
 
+#ifndef _WIN32
+/* THE WINDOW AND THE SWAPCHAIN, ONE SIZE (2026-12-30). unix/video.c tells the size SDL
+   says the window has as soon as it has asked for full screen. The X server may take a
+   moment, or (no window manager) not do it at all, and nothing need call the swapchain
+   out of date: then the 3D view was laid out for the screen while its picture stayed the
+   window's, a corner of it, also back in the window. So while the two differ: the
+   swapchain is made again if the surface has another size now, and if it has kept the
+   swapchain's, that is the size there is. */
+void R_ModeChanged_RTX(int width, int height, int flags, int rowbytes, void *pixels);
+
+static void
+settle_window_size(void)
+{
+	static int frames;
+
+	if (!qvk.swap_chain || ((int)qvk.extent_unscaled.width == r_config.width && (int)qvk.extent_unscaled.height == r_config.height))
+	{
+		frames = 0;
+		return;
+	}
+
+	VkSurfaceCapabilitiesKHR caps;
+	if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(qvk.physical_device, qvk.surface, &caps) != VK_SUCCESS)
+		return;
+	VkExtent2D now = caps.currentExtent;
+	if (now.width == ~0u)	// (Wayland: the window's size is ours to say)
+	{
+		int w = 0, h = 0;
+		SDL_GetWindowSize(qvk.window, &w, &h);
+		now.width = w;
+		now.height = h;
+	}
+	if (now.width == 0 || now.height == 0)
+		return;
+	if (!extents_equal(now, qvk.extent_unscaled))
+	{
+		swapchain_reason = "window size changed";
+		recreate_swapchain();
+	}
+	else if (++frames > 30)
+	{
+		frames = 0;
+		Com_Printf("The window stayed %ux%u (asked: %dx%d)\n", now.width, now.height, r_config.width, r_config.height);
+		R_ModeChanged_RTX(now.width, now.height, r_config.flags, 0, NULL);
+		SCR_ModeChanged();
+	}
+}
+#endif
+
 void
 R_BeginFrame_RTX(void)
 {
@@ -11247,6 +11296,10 @@ R_BeginFrame_RTX(void)
 			recreate_swapchain();
 		}
 	}
+
+#ifndef _WIN32
+	settle_window_size();
+#endif
 
 	drs_process();
 	if (vkpt_refdef.fd)
