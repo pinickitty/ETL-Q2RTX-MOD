@@ -3188,14 +3188,20 @@ main()
 
 	/* WET SURFACES WHILE IT RAINS (pt_wet, wet.glsl): the static world's faces open
 	   to the sky, before anything is stored - Ray Reconstruction's guides are made
-	   from these. global_ubo.pt_wet is 0 when it does not rain: one uniform branch. */
+	   from these. global_ubo.pt_wet is 0 when it does not rain: one uniform branch.
+	   Not what an eye in the water sees of its bed: no puddles or raindrops down there
+	   (pt_wet_under_water 1, as online: as before). */
 	if (global_ubo.pt_wet > 0.0)
 	{
+		const bool wet_here = global_ubo.medium == MEDIUM_NONE || global_ubo.pt_wet_under_water > 0.0;
 		const float wet_footprint = distance_curr * half_cone_angle * 2.0
 			/ max(abs(dot(direction, geo_normal)), 0.15);
-		vec3 wet_debug;
-		const float wetness = apply_wet(material_id, triangle.instance_index, triangle.cluster,
+		vec3 wet_debug = vec3(0.1);
+		float wetness = 0.0;
+		if (wet_here)
+			wetness = apply_wet(material_id, triangle.instance_index, triangle.cluster,
 			position, geo_normal, primary_emissive, wet_footprint, abs(dot(direction, geo_normal)),
+			q3_corner_vertex_alpha(dot(triangle.custom_w, bary)),
 			primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
 		if (global_ubo.pt_wet_debug > 0.0)
 		{

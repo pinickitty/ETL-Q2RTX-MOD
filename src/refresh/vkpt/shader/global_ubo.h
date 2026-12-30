@@ -573,7 +573,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 	UBO_CVAR_DO(pt_wet_puddle_chop, 0.035) /* small moving waves (~9 and ~4 units long) on puddles, a slope, so a reflected edge is broken up. 0 = none. Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_wet_puddle_depth, 0.15) /* the bed darkens to pt_wet_puddle_bed over this much of the noise from the shore in (0.15: some 25 units), as deeper water. 0 = with the shore. Live. APPENDED AT THE END. */ \
 	UBO_CVAR_DO(pt_wet_puddle_rim, 0.75) /* the soaked ground just outside a puddle, x the wet ground's albedo. Live. APPENDED AT THE END. */ \
-	UBO_CVAR_DO(pt_wet_puddle_sun, 0) /* the sun's own glare in a puddle, x this. The map's sun stands bright behind a sky that rains and made a white flat patch on the water (radar, etl_bergen from above). 1 = in full. Live. APPENDED AT THE END. */
+	UBO_CVAR_DO(pt_wet_puddle_sun, 0) /* the sun's own glare in a puddle, x this. The map's sun stands bright behind a sky that rains and made a white flat patch on the water (radar, etl_bergen from above). 1 = in full. Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_wet_puddle_grass, 1) /* GRASS HOLDS NO POOLS (2026-12-30, review_day/fixes/health/fix; wet.glsl wet_grass_share, material.c GRASS AND MOSS): how much of the puddles go where the ground's picture is grass or moss, faded with the blend of the terrain's two layers. The grass still gets wet. 0 = puddles on it as on stone (until then, with pt_wet_puddle_strong 0, and online). Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_wet_puddle_wall, 3) /* what a puddle mirrors that is not sky - a wall, a hill, a tree - x this, before the reflection's limit (indirect_lighting.rgen): over the darkened bed a dark wall's faint reflection left a dark stain. 1 = as it is (until 2026-12-30, with pt_wet_puddle_strong 0, and ALWAYS online: it would show a player in the water better). Live. APPENDED AT THE END. */ \
+	UBO_CVAR_DO(pt_wet_under_water, 0) /* 1 = the bed under Enemy Territory's water gets wet in the rain too, with puddles and raindrop rings on it, and so does the water's own face where it is drawn as a plain surface (until 2026-12-30, and online, where the picture is held). Live. APPENDED AT THE END. */
 
 /* FIELD LAYOUT of the path-tracer screen images (pt_fullres_fields / pt_field_offset).
  *

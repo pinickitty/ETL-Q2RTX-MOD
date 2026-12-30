@@ -220,6 +220,12 @@ typedef struct pbr_material_s {
 	// THAT THROWS RIPPLING LIGHT UNDER IT): what lies under it gets the sun's ripples
 	// (word 13 bit 25, MATERIAL_W13_ET_WATER; pt_q3_caustics)
 	bool et_water;
+	// an Enemy Territory surface whose colour is grass or moss (material.c GRASS AND
+	// MOSS): GRASS_LAYER* (word 13 bits 26-28, MATERIAL_W13_GRASS_*; pt_wet_puddle_grass)
+	byte grass_layers;
+#define GRASS_LAYER_FIRST   1
+#define GRASS_LAYER_SECOND  2
+#define GRASS_LAYERS_TWO    4	// (it has a layer blended by the vertex alpha at all)
 	// a hand-tuned surface ("tuned_shine 1" in baseq2/maps/et/<map>.mat, plan 11.6):
 	// offline its shine may reach pt_q3_tuned_shine of its own light instead of the
 	// map's shine limit (word 13 bit 24, MATERIAL_W13_TUNED_SHINE)

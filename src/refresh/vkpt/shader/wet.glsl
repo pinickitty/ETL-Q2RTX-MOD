@@ -41,6 +41,9 @@ GNU General Public License for more details.
 #ifndef _WET_GLSL_
 #define _WET_GLSL_
 
+#include "wet_puddle.glsl"      // WET_RIM_METALLIC_BIT
+#define WET_CODE_RIM 4u         // apply_wet's code: a puddle's soaked rim (with 2)
+
 float wet_hash(vec2 p)
 {
 	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -130,8 +133,12 @@ float wet_encode_metallic(float metallic, float code)
 {
 	if (global_ubo.pt_wet <= 0.0 || metallic >= 0.5)
 		return metallic;
+	const uint k = uint(max(code, 0.0));
 	uint c = uint(round(clamp(metallic, 0.0, 1.0) * 255.0)) & ~3u;
-	c |= uint(clamp(code, 0.0, 3.0));
+	c |= k & 3u;
+	// (the soaked rim round a puddle, WET_CODE_RIM: a bit of its own, on wet floors only)
+	if ((k & 3u) == 2u && global_ubo.pt_wet_puddle_sun != 1.0)
+		c = (c & ~WET_RIM_METALLIC_BIT) | ((k & WET_CODE_RIM) != 0u ? WET_RIM_METALLIC_BIT : 0u);
 	return float(c) / 255.0;
 }
 
@@ -150,7 +157,21 @@ float tuned_encode_metallic(float metallic, uint material_id)
 	return float(c) / 255.0;
 }
 
-/* Make the surface wet. Returns its code for wet_encode_metallic (0..3).
+/* GRASS HOLDS NO POOLS (pt_wet_puddle_grass, offline; 2026-12-30, review_day/fixes/health/fix):
+   how much of this place's colour is a grass or moss picture (material.c GRASS AND MOSS), from
+   the shader's two layers and the map's vertex alpha that blends them. The maps'
+   footsteps cannot say it: bremen's cobbles are "grasssteps". */
+float wet_grass_share(uint material_id, float vertex_alpha)
+{
+	const uint w13 = light_buffer.material_table[(material_id & MATERIAL_INDEX_MASK) * MATERIAL_UINTS + 13];
+	if ((w13 & (MATERIAL_W13_GRASS_FIRST | MATERIAL_W13_GRASS_SECOND)) == 0u)
+		return 0.0;
+	const float a = (w13 & MATERIAL_W13_TWO_LAYERS) != 0u ? clamp(vertex_alpha, 0.0, 1.0) : 0.0;
+	return ((w13 & MATERIAL_W13_GRASS_FIRST) != 0u ? 1.0 - a : 0.0) + ((w13 & MATERIAL_W13_GRASS_SECOND) != 0u ? a : 0.0);
+}
+
+/* Make the surface wet. Returns its code for wet_encode_metallic (0..3, + WET_CODE_RIM).
+   vertex_alpha: the map's there (q3_corner_vertex_alpha).
    footprint: the pixel's size on the surface, world units (puddle edges
    widen with it so far puddles do not alias); debug_color (pt_wet_debug 1):
    red = wet, blue = puddle, black = not open to the sky (dark grey: a surface
@@ -172,7 +193,7 @@ float tuned_encode_metallic(float metallic, uint material_id)
    and small waves. Online vkpt main.c wet_puddles_faint turns all of it off. */
 float apply_wet(
 	uint material_id, uint instance_index, int cluster,
-	vec3 position, vec3 geo_normal, vec3 emissive, float footprint, float NoV,
+	vec3 position, vec3 geo_normal, vec3 emissive, float footprint, float NoV, float vertex_alpha,
 	inout vec3 base_color, inout vec3 normal, inout float metallic,
 	inout float roughness, inout float specular_factor, out vec3 debug_color)
 {
@@ -188,6 +209,9 @@ float apply_wet(
 	if (any(greaterThan(emissive, vec3(0.0))))
 		return 0.0;
 	if (geo_normal.z < -0.3)
+		return 0.0;
+	// (nor a river or a lake itself, where it is drawn as a plain surface: stiglitz's lake had puddles)
+	if (global_ubo.pt_wet_under_water <= 0.0 && q3_et_water(material_id))
 		return 0.0;
 
 	debug_color = vec3(0.0);
@@ -209,7 +233,7 @@ float apply_wet(
 	specular_factor = max(specular_factor, mix(specular_factor, 1.0, w));
 
 	// puddles on flat ground, in its low spots
-	float puddle = 0.0;
+	float puddle = 0.0, rim = 0.0;
 	const bool water = global_ubo.pt_wet_puddle_water > 0.0;
 	const float flat_ground = smoothstep(0.96, 0.995, up);
 	if (flat_ground > 0.0 && global_ubo.pt_wet_puddles > 0.0)
@@ -231,7 +255,10 @@ float apply_wet(
 		n += (water ? 0.15 * min(shore / 0.09, 1.0) : 0.15) * clamp((1.0 - dot(normal, geo_normal)) * 8.0, 0.0, 1.0);
 		// (the two octaves' sum is bunched round 0.5: a share c of it lies above
 		// 0.5 + 0.47 x (0.5 - c), within 0.01 for c 0.15..0.5 - review_day/fixes/wet)
-		const float cover = clamp(global_ubo.pt_wet_puddles, 0.0, 1.0) * level * level;
+		float cover = clamp(global_ubo.pt_wet_puddles, 0.0, 1.0) * level * level;
+		// (fewer and smaller as the grass takes over, then none: no straight cut along an edge of the terrain)
+		if (global_ubo.pt_wet_puddle_grass > 0.0)
+			cover *= 1.0 - min(global_ubo.pt_wet_puddle_grass, 1.0) * smoothstep(0.2, 0.6, wet_grass_share(material_id, vertex_alpha));
 		// (three octaves: 0.445, from 0.02 lower and 0.09 wide - the same ground under water within 0.01)
 		const float t = 0.5 + (water ? 0.445 : 0.47) * (0.5 - cover) - (water ? 0.02 : 0.0);
 		// a soft shore, wider where a pixel covers more
@@ -239,7 +266,7 @@ float apply_wet(
 		const float grows = flat_ground * clamp(cover * 20.0, 0.0, 1.0);
 		puddle = smoothstep(t, t + edge, n) * grows;
 		// round it the ground soaked darker and smoother, the water's damp rim
-		const float rim = smoothstep(t - 0.1, t, n) * grows * (1.0 - puddle);
+		rim = smoothstep(t - 0.1, t, n) * grows * (1.0 - puddle);
 		if (rim > 0.0)
 		{
 			base_color *= mix(1.0, water ? clamp(global_ubo.pt_wet_puddle_rim, 0.0, 1.0) : 0.85, rim * clamp(1.0 - 2.0 * metallic, 0.0, 1.0));
@@ -275,7 +302,9 @@ float apply_wet(
 				if (global_ubo.pt_wet_puddle_chop > 0.0 && footprint > 0.0)
 				{
 					const float move = global_ubo.time * 0.9;
-					const vec2 chop = wet_value_noise_slope(position.xy * 0.11 + vec2(move, 0.6 * move))
+					// (the long ones low, 0.35: at full height they dragged dark islands of a roof's
+					// or wall's reflection across the water, 2026-12-30)
+					const vec2 chop = 0.35 * wet_value_noise_slope(position.xy * 0.11 + vec2(move, 0.6 * move))
 							* (1.0 - smoothstep(1.5, 5.0, footprint))
 						+ 0.5 * wet_value_noise_slope(position.yx * 0.27 + vec2(-1.3 * move, 1.1 * move)).yx
 							* (1.0 - smoothstep(0.7, 2.5, footprint));
@@ -305,7 +334,7 @@ float apply_wet(
 
 	debug_color = vec3(w, 0.0, puddle);
 	// (as water: the whole shore, whose share the roughness carries - wet_puddle.glsl)
-	return puddle > (water ? 0.05 : 0.5) ? 3.0 : (w >= 0.6 ? 2.0 : 1.0);
+	return puddle > (water ? 0.05 : 0.5) ? 3.0 : (w >= 0.6 ? 2.0 + (rim > 0.1 ? float(WET_CODE_RIM) : 0.0) : 1.0);
 }
 
 #endif // _WET_GLSL_

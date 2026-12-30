@@ -322,6 +322,13 @@ main()
 	const bool caustics_through = global_ubo.pt_q3_caustics > 0.0
 		&& (checkerboard_flags & CHECKERBOARD_FLAG_REFRACTION) != 0 && q3_et_water(material_id);
 
+	/* WET SURFACES (pt_wet, below): this leg is under such a water - it went in through its
+	   face, or was thrown back by it with the eye in it. Its kind is mostly TRANSPARENT,
+	   which leaves no medium behind, so the bed had puddles and raindrop rings on it
+	   (2026-12-30). pt_wet_under_water 1 (online): as before */
+	const bool wet_under_water = global_ubo.pt_wet > 0.0 && global_ubo.pt_wet_under_water <= 0.0 && q3_et_water(material_id)
+		&& (checkerboard_flags & (global_ubo.medium == MEDIUM_NONE ? CHECKERBOARD_FLAG_REFRACTION : CHECKERBOARD_FLAG_REFLECTION)) != 0;
+
 	/* LIT SMOKE (pt_q3_smoke_light, offline; pt_logic_sprite): this leg goes down through
 	   an Enemy Territory water that only lets the ray through (battery's sea: kind
 	   TRANSPARENT, so no liquid's medium is kept): the smoke has none of its puffs there */
@@ -2153,11 +2160,12 @@ main()
 	   wet street seen in a mirror or through a window; not under water */
 	if (global_ubo.pt_wet > 0.0)
 	{
-		vec3 wet_debug;
+		vec3 wet_debug = vec3(0.1);
 		float wetness = 0.0;
-		if (primary_medium == MEDIUM_NONE)
+		if (primary_medium == MEDIUM_NONE && !wet_under_water)
 			wetness = apply_wet(material_id, triangle.instance_index, int(cluster_idx),
 				position, geo_normal, primary_emissive, 0.0, abs(dot(direction, geo_normal)),
+				q3_corner_vertex_alpha(dot(triangle.custom_w, bary)),
 				primary_base_color, normal, primary_metallic, primary_roughness, primary_specular_factor, wet_debug);
 		if (global_ubo.pt_wet_debug > 0.0 && primary_medium == MEDIUM_NONE)
 		{

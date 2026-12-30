@@ -439,6 +439,12 @@ with this program; if not, write to the Free Software Foundation, Inc.,
 // (material.c et_water): the sun's ripples on what lies under it
 // (path_tracer_rgen.h q3_caustics, pt_q3_caustics)
 #define MATERIAL_W13_ET_WATER        0x02000000
+// bits 26-28: an Enemy Territory surface whose colour is grass or moss (material.c
+// GRASS AND MOSS): its first layer, the second one the map's vertex alpha blends over
+// it, and whether there is such a second one (wet.glsl wet_grass_share)
+#define MATERIAL_W13_GRASS_FIRST     0x04000000
+#define MATERIAL_W13_GRASS_SECOND    0x08000000
+#define MATERIAL_W13_TWO_LAYERS      0x10000000
 // ... which the G-buffer carries in bit 2 of a non-metal's stored metallic (4 of
 // 255, beside the wet code's bits 0-1: wet.glsl WET IN THE METALLIC)
 #define Q3_TUNED_SHINE_METALLIC_BIT  4u

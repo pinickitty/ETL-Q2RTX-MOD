@@ -7486,6 +7486,8 @@ wet_puddles_faint(QVKUniformBuffer_t *ubo)
 	ubo->pt_wet_puddle_rings = 0.f;
 	ubo->pt_wet_puddle_ring_light = 0.f;
 	ubo->pt_wet_puddle_chop = 0.f;
+	ubo->pt_wet_puddle_grass = 0.f;
+	ubo->pt_wet_puddle_wall = 1.f;
 }
 
 static void
@@ -7544,6 +7546,7 @@ wet_update(QVKUniformBuffer_t *ubo, const refdef_t *fd, bool render_world, float
 		ubo->pt_wet_puddle_shine = 1.75f;
 		ubo->pt_wet_puddle_rough = 0.05f;
 		ubo->pt_wet_puddle_scale = 0.00625f;
+		ubo->pt_wet_under_water = 1.f;  // (the bed under water as it was: nothing new to see online)
 		if (ubo->pt_wet > 0.f && ubo->pt_q3_shine_most <= 0.f)
 			ubo->pt_q3_shine_most = 0.1f;   // (maps/et.cfg's)
 	}

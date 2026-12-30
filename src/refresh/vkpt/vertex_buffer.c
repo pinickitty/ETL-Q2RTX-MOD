@@ -3218,6 +3218,13 @@ vkpt_light_buffer_upload_to_staging(bool render_world, bsp_mesh_t *bsp_mesh, bsp
 		// bit 25: an Enemy Territory water face (et_water, pt_q3_caustics)
 		if (material->et_water)
 			mat_data[13] |= MATERIAL_W13_ET_WATER;
+		// bits 26-28: grass or moss in its colour layers (grass_layers, pt_wet_puddle_grass)
+		if (material->grass_layers & GRASS_LAYER_FIRST)
+			mat_data[13] |= MATERIAL_W13_GRASS_FIRST;
+		if (material->grass_layers & GRASS_LAYER_SECOND)
+			mat_data[13] |= MATERIAL_W13_GRASS_SECOND;
+		if (material->grass_layers & GRASS_LAYERS_TWO)
+			mat_data[13] |= MATERIAL_W13_TWO_LAYERS;
 		if (material->d3_colored)
 			mat_data[13] |= MATERIAL_W13_D3_COLORED;
 

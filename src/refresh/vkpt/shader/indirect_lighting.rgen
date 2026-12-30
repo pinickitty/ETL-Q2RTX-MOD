@@ -1227,6 +1227,15 @@ indirect_lighting(
 		if(dot(bounce_direction, bounce_normal) > 0)
 			bounce_normal = -bounce_normal;
 
+		/* WHAT IS NOT SKY IN A PUDDLE, STRONGER (pt_wet_puddle_wall, offline; 2026-12-30): the
+		   water's bed is darkened whatever it mirrors, and only the sky had a lift to make up
+		   for it, so where a wall or a hill stands in the water the puddle was a dark stain.
+		   After the glow above (a lamp's reflection stays as it is); q3_shine_cap still
+		   limits it. Never online: a player in the water would show better too. */
+		if (is_specular_ray && spec_bounce_index == 0 && global_ubo.pt_wet_puddle_wall != 1.0)
+			bounce_throughput *= mix(1.0, max(global_ubo.pt_wet_puddle_wall, 0.0),
+				min(wet_puddle_share(primary_metallic, primary_roughness) * 3.0, 1.0));
+
 		// The specular part of the hit's direct light is not tinted by its
 		// diffuse albedo - its colour is in the Fresnel term.
 		vec3 bounce_specular_throughput = bounce_throughput * indirect_specular_weight;

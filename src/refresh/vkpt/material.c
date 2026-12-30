@@ -3645,6 +3645,7 @@ static void material_inherit_instance(pbr_material_t* mat, const pbr_material_t*
 	mat->q3_cutout = base->q3_cutout;
 	// (and what its shader says of the light through it: the same surface)
 	mat->light_filter = base->light_filter;
+	mat->grass_layers = base->grass_layers;
 	if (base->q3_program && MAT_IndexOf(mat) >= 0)
 	{
 		const q3shader_t* q3 = q3_shader_for(base->name, base->image_type);
@@ -4737,6 +4738,37 @@ static void apply_q3_shader(pbr_material_t* mat, const q3shader_t* q3, imagetype
 		const bool not_a_sheet = !Q_strHas(leaf, "fall") && !Q_strHas(leaf, "spray") && !Q_strHas(leaf, "fog");
 		mat->et_water = BSP_Q3_IsEnemyTerritory() && type == IT_WALL && !q3->sky && not_a_sheet
 			&& ((q3->content_flags & Q3_CONTENTS_WATER) || mat->light_filter || named_sea);
+	}
+
+	/* GRASS AND MOSS (2026-12-30; pt_wet_puddle_grass, shader/wet.glsl wet_grass_share): an
+	   Enemy Territory surface whose colour is a grass picture, by the picture's name -
+	   "grass" in it, or mxrock2, the mossy rock of the terrains - for its first colour
+	   layer and for the one the map's vertex alpha blends over it. (Not by the footsteps
+	   it states: bremen's cobbles, half its floor, are "grasssteps".) */
+	mat->grass_layers = 0;
+	if (BSP_Q3_IsEnemyTerritory() && type == IT_WALL && !q3->sky)
+	{
+		bool first = false;
+		for (int i = 0; i < q3->num_stages; i++)
+		{
+			const q3stage_t *st = &q3->stages[i];
+			if (st->lightmap || st->detail || st->white || st->video || st->env_map || !st->map[0])
+				continue;
+			const char *leaf = strrchr(st->map, '/');
+			leaf = leaf ? leaf + 1 : st->map;
+			const bool grass = Q_strHas(leaf, "grass") || !Q_strncasecmp(leaf, "mxrock2", 7);
+			if (!first)
+			{
+				first = true;
+				if (grass)
+					mat->grass_layers |= GRASS_LAYER_FIRST;
+			}
+			else if (st->alphagen == Q3ALPHAGEN_VERTEX)
+			{
+				mat->grass_layers |= GRASS_LAYERS_TWO | (grass ? GRASS_LAYER_SECOND : 0);
+				break;
+			}
+		}
 	}
 }
 

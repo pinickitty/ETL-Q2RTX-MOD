@@ -19,6 +19,10 @@ GNU General Public License for more details.
 #ifndef _WET_PUDDLE_GLSL_
 #define _WET_PUDDLE_GLSL_
 
+// The soaked rim round a puddle in a wet floor's stored metallic (code 2; bit 2 is a
+// hand-tuned surface's, Q3_TUNED_SHINE_METALLIC_BIT): wet.glsl wet_encode_metallic
+#define WET_RIM_METALLIC_BIT 8u
+
 /* How much of this surface is a puddle's water, 0..1, from what the G-buffer
    keeps: the wet code 3 in the stored metallic (wet.glsl WET IN THE METALLIC)
    and the roughness, which runs from the wet ground's to pt_wet_puddle_rough
@@ -34,14 +38,15 @@ float wet_puddle_share(float metallic, float roughness)
 }
 
 /* The share of the sun's glare left there (pt_wet_puddle_sun): the puddle,
-   all of its shore and the soaked rim round it (wet code 2 and as smooth as the rim),
-   or a white line of it stood along the water. 1 = in full. */
+   all of its shore and the soaked rim round it, or a white line of it stood along the
+   water. The rim by its own bit: taken for one by its smoothness alone, every polished
+   floor lost the sun's shine once wet, puddles or none (2026-12-30). 1 = in full. */
 float wet_puddle_sun_left(float metallic, float roughness)
 {
 	if (global_ubo.pt_wet <= 0.0 || global_ubo.pt_wet_puddle_sun == 1.0 || metallic >= 0.5)
 		return 1.0;
-	const uint code = uint(round(metallic * 255.0)) & 3u;
-	const float share = code == 3u ? 1.0 : code == 2u ? 1.0 - smoothstep(0.26, 0.36, roughness) : 0.0;
+	const uint stored = uint(round(metallic * 255.0)), code = stored & 3u;
+	const float share = code == 3u ? 1.0 : (code == 2u && (stored & WET_RIM_METALLIC_BIT) != 0u) ? 1.0 - smoothstep(0.26, 0.36, roughness) : 0.0;
 	return mix(1.0, max(global_ubo.pt_wet_puddle_sun, 0.0), share);
 }
 
