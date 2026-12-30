@@ -2044,14 +2044,36 @@ static void etl_rain_push(cvar_t *self)
    choice is kept for the next start (offline and online alike) even if the
    game is killed. Only a change of the engine's value is taken - the frames
    before our own change (console, etl_rain_push) reached it are not one. An
-   engine that lost its value (ET's cvar_restart) is told ours again. */
+   engine that lost its value (ET's cvar_restart) is told ours again.
+   ONLINE A SERVER CAN SET IT TOO (2026-12-30): the mods' sv_cvar has the client
+   game set any cvar it names, and an "sv_cvar etl_rain EQ 0" was taken for a
+   click: rain off and saved, for offline play as well. So online a change is the
+   player's only while ET's menu or console is up (ete_scene_t.menu_up), and the
+   value the server gave, put back over his click in the next frame, never is.
+   His last click is saved, as before. */
 static void etl_rain_choice_frame(void)
 {
-    static int seen = -1;
+    static int seen = -1, servers = -1, away;
     const ete_scene_t *scene = etl.api->scene();
 
     if (!scene)
         return;
+    // (a value away from the server's for longer than its client game takes to put it back:
+    // it has no such rule any more)
+    away = servers >= 0 && scene->rain_choice != servers ? away + 1 : 0;
+    if (!Cmd_FairLockOnline() || away > 30)
+        servers = -1;
+    if (!Cmd_FairLockOnline())
+        ;
+    else if (seen >= 0 && scene->rain_choice >= 0 && scene->rain_choice != seen &&
+             scene->rain_choice != etl_rain->integer) {
+        if (!scene->menu_up)
+            servers = scene->rain_choice;
+        if (scene->rain_choice == servers) {
+            seen = scene->rain_choice;
+            return;
+        }
+    }
     if (scene->rain_choice < 0) {
         if (seen >= 0)
             etl_rain_push(etl_rain);

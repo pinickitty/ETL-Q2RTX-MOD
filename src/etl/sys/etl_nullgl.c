@@ -62,6 +62,13 @@
 #include "../client/client.h"   /* ET: Legacy src/client (through src/sys on the include path): re, glconfig_t */
 #include "sys_local.h"          /* the GLimp_* prototypes */
 
+/* ET's own menus or its console have the keys (ete_scene_t.menu_up; here because this
+   file sees the client's cls) */
+int ETE_MenuUp(void)
+{
+	return (cls.keyCatchers & (KEYCATCH_UI | KEYCATCH_CONSOLE)) ? 1 : 0;
+}
+
 /* ---------------------------------------------------------------------
    the GL functions
    --------------------------------------------------------------------- */

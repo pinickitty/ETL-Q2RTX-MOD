@@ -33,7 +33,8 @@ extern "C" {
 // version 6: the 2D calls. version 7 (2026-12-26): the weather (ete_scene_t.weather)
 // version 8 (2026-12-27): the rain's switch as ET has it (ete_scene_t.rain_choice)
 // version 9 (2026-12-29): the lit smoke's (ete_scene_t.smoke_choice)
-#define ETE_API_VERSION     9
+// version 10 (2026-12-30): whether its menu or console is up (ete_scene_t.menu_up)
+#define ETE_API_VERSION     10
 
 // ete_scene_t.weather (version 7)
 #define ETE_WEATHER_NONE    0
@@ -417,6 +418,11 @@ typedef struct ete_scene_s {
     // the host's, offline only; the host takes a change as its own (saved)
     // pt_q3_smoke_light, and online sets the engine's back to 0.
     int         smoke_choice;
+
+    // version 10: 1 while ET's own menus or its console have the keys. A server can
+    // set etl_rain too (the mods' sv_cvar, by the client game): only with this is a
+    // change online the player's (client/etl.c etl_rain_choice_frame).
+    int         menu_up;
 } ete_scene_t;
 
 // version 6: a 2D call of the frame (the client's console, cgame's HUD, the

@@ -49,6 +49,7 @@ void ETE_R_Sun(float color[3], float dir[3]);
 int ETE_R_MDMBones(const refEntity_t *refent, float (*out)[12], int max);
 void ETE_R_SceneCounts(int out[6]);
 void ETE_R_ScreenSize(int *width, int *height);
+int ETE_MenuUp(void);   /* sys/etl_nullgl.c */
 
 static refexport_t ete_gl1;     /* GL1's table, as it gave it */
 static refexport_t ete_re;      /* what the client calls */
@@ -219,6 +220,7 @@ static void ETE_EndFrame(int *frontEndMsec, int *backEndMsec)
 	s->weather          = ETE_Weather();
 	s->rain_choice      = ETE_RainChoice();
 	s->smoke_choice     = ETE_SmokeChoice();
+	s->menu_up          = ETE_MenuUp();
 	{
 		int ref[6];
 
